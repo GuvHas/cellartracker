@@ -167,3 +167,60 @@ def test_progress_is_not_sent_once_per_chunk(node_file):
 def test_every_board_shares_the_same_labels():
     labels = {f.stem: load(f)["substitutions"]["ota_state_text"] for f in NODE_FILES}
     assert len(set(labels.values())) == 1, labels
+
+
+# --------------------------------------------------------------------------
+# The rack goes dark while an update is written, and comes back if it fails
+# --------------------------------------------------------------------------
+def global_var(node: dict, name: str) -> dict:
+    (var,) = [g for g in node["globals"] if g["id"] == name]
+    return var
+
+
+def lambda_sets(action: dict, value: str) -> bool:
+    return "lambda" in action and f"id(ota_active) = {value};" in action["lambda"]
+
+
+def render_body(node: dict) -> str:
+    (script,) = [s for s in node["script"] if s["id"] == "render"]
+    return script["then"][0]["lambda"]
+
+
+@nodes
+def test_the_board_remembers_an_update_is_running(node_file):
+    """Not restored: a board that boots is never mid-upload."""
+    var = global_var(load(node_file), "ota_active")
+    assert var["type"] == "bool"
+    assert var["restore_value"] is False
+    assert var["initial_value"] == "false"
+
+
+@nodes
+def test_an_update_darkens_the_rack(node_file):
+    """Strands off and the 12 V relay open while flash is erased and written:
+    no RMT interrupts competing with the upload, no LED current, and a dark
+    rack shows an update is running. The locator's hold timer is stopped so it
+    cannot fire mid-update."""
+    begin = network_ota(load(node_file))["on_begin"]
+    assert lambda_sets(begin[0], "true"), "flag first, so the render below paints dark"
+    assert {"script.stop": "hold_locator"} in begin
+    assert begin[-1] == {"script.execute": "render"}
+
+
+@nodes
+@pytest.mark.parametrize("hook", ["on_error", "on_abort"])
+def test_a_failed_update_brings_the_picture_back(node_file, hook):
+    """The board keeps running the old firmware, so it must look like it."""
+    actions = network_ota(load(node_file))[hook]
+    assert lambda_sets(actions[0], "false")
+    assert actions[-1] == {"script.execute": "render"}
+
+
+@nodes
+def test_render_paints_nothing_during_an_update(node_file):
+    """A dashboard click or a locator timeout mid-upload calls render too; it
+    must keep the rack dark, and leave cell_state alone for afterwards."""
+    body = render_body(load(node_file))
+    assert "id(ota_active)" in body
+    assert body.index("id(ota_active)") < body.index("bool any_lit")
+    assert "id(cell_state)[i] =" not in body
