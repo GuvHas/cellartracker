@@ -1,0 +1,119 @@
+"""How the rack controllers take firmware updates, and who can send one.
+
+Updates go one way only: ESPHome's native OTA, encrypted and authenticated
+with each node's API key. Home Assistant drives it through the ESPHome Device
+Builder's Firmware update entity; a laptop running `esphome run` goes through
+the same check. Nothing else on the board accepts firmware.
+
+The tests below read the YAML as written. The ones marked `requires_esphome`
+also ask ESPHome what it resolves the node to, because a component can load an
+upload path on its own: `captive_portal:` brings `ota: platform: web_server`
+with it, an HTTP upload form with no login.
+"""
+
+from __future__ import annotations
+
+import pathlib
+
+import pytest
+import yaml
+from esphome_config import NODE_FILES, requires_esphome, resolved
+
+nodes = pytest.mark.parametrize("node_file", NODE_FILES, ids=lambda p: p.stem)
+
+
+class _Loader(yaml.SafeLoader):
+    """The node as written, with `!secret` and `!lambda` kept as text."""
+
+
+_Loader.add_multi_constructor(
+    "!", lambda loader, suffix, node: loader.construct_scalar(node)  # type: ignore[arg-type]
+)
+
+
+def load(node_file: pathlib.Path) -> dict:
+    return yaml.load(node_file.read_text(), Loader=_Loader)
+
+
+def network_ota(node: dict) -> dict:
+    (ota,) = node["ota"]
+    return ota
+
+
+# --------------------------------------------------------------------------
+# One upload path, keyed by the API key
+# --------------------------------------------------------------------------
+@nodes
+def test_the_only_ota_platform_is_esphomes_own(node_file):
+    assert [o["platform"] for o in load(node_file)["ota"]] == ["esphome"]
+
+
+@nodes
+def test_uploads_are_encrypted_with_the_api_key(node_file):
+    """A bare `encryption:` reuses `api: encryption: key`, and the node then
+    refuses a plaintext upload outright."""
+    ota = network_ota(load(node_file))
+    assert "encryption" in ota
+    assert ota["encryption"] is None, "a bare `encryption:` inherits the API key"
+    assert "key" in load(node_file)["api"]["encryption"]
+
+
+@nodes
+def test_there_is_no_password_or_plaintext_fallback(node_file):
+    ota = network_ota(load(node_file))
+    assert "password" not in ota
+    assert "allow_plaintext_upload" not in (ota["encryption"] or {})
+
+
+@nodes
+def test_there_is_no_http_firmware_upload(node_file):
+    """`web_server` and `captive_portal` each bring an HTTP upload form. The
+    captive portal's has no login at all, only the hotspot's password."""
+    node = load(node_file)
+    assert "web_server" not in node
+    assert "captive_portal" not in node
+
+
+@nodes
+def test_the_fallback_hotspot_stays(node_file):
+    """Without the captive portal the hotspot still comes up when Wi-Fi is
+    lost, and an encrypted OTA to 192.168.4.1 can still reach the board."""
+    ap = load(node_file)["wifi"]["ap"]
+    assert {"ssid", "password"} <= set(ap)
+
+
+@nodes
+def test_rollback_and_safe_mode_are_left_on(node_file):
+    """A new image is only kept once it boots cleanly; until then a crash
+    loop goes back to the previous slot. Both are ESPHome's defaults, and
+    turning either off removes that."""
+    node = load(node_file)
+    advanced = node["esp32"].get("framework", {}).get("advanced", {})
+    assert advanced.get("enable_ota_rollback", True) is True
+    assert not (node.get("safe_mode") or {}).get("disabled", False)
+
+
+def test_every_node_takes_updates_the_same_way():
+    blocks = {f.stem: network_ota(load(f)) for f in NODE_FILES}
+    first = next(iter(blocks.values()))
+    assert all(block == first for block in blocks.values()), blocks
+
+
+# --------------------------------------------------------------------------
+# What ESPHome actually builds
+# --------------------------------------------------------------------------
+@requires_esphome
+@nodes
+def test_esphome_resolves_exactly_one_upload_path(node_file):
+    """Catches a component that loads an upload path the YAML never names."""
+    platforms = [o["platform"] for o in resolved(node_file)["ota"]]
+    assert platforms == ["esphome"]
+
+
+@requires_esphome
+@nodes
+def test_esphome_builds_with_rollback(node_file):
+    """ESPHome switches rollback off by itself when OTA or safe mode is
+    missing, so this one flag proves all three are there."""
+    config = resolved(node_file)
+    assert config["esp32"]["framework"]["advanced"]["enable_ota_rollback"] is True
