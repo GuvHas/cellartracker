@@ -430,7 +430,11 @@ wifi:
     ssid: !secret winerack1bled_ap_ssid
     password: !secret winerack1bled_ap_password
 
-captive_portal:
+# No `captive_portal:`. It would add an HTTP firmware upload form whose only
+# protection is the hotspot's password. Without it the hotspot above still
+# comes up when Wi-Fi is lost, and an encrypted OTA to 192.168.4.1 (the
+# hotspot's address) can still reach the board. The form could not fix Wi-Fi
+# anyway: the credentials are compiled in, so changing them means a new build.
 
 # --- DIAGNOSTICS -------------------------------------------------------------
 # Enough to tell, after the rack stops answering, whether the board rebooted
