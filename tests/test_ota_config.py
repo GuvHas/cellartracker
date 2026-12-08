@@ -117,3 +117,53 @@ def test_esphome_builds_with_rollback(node_file):
     missing, so this one flag proves all three are there."""
     config = resolved(node_file)
     assert config["esp32"]["framework"]["advanced"]["enable_ota_rollback"] is True
+
+
+# --------------------------------------------------------------------------
+# Home Assistant can see an update happen
+# --------------------------------------------------------------------------
+def firmware_sensor(node: dict) -> dict:
+    (sensor,) = [t for t in node["text_sensor"] if t.get("id") == "ota_status"]
+    return sensor
+
+
+@nodes
+def test_each_board_has_a_firmware_update_sensor(node_file):
+    """Covers what the Device Builder's update entity does not: an upload from
+    a laptop, and how a failed one ended."""
+    sensor = firmware_sensor(load(node_file))
+    assert sensor["platform"] == "template"
+    assert sensor["name"] == "Firmware update"
+    assert sensor["entity_category"] == "diagnostic"
+
+
+@nodes
+def test_the_sensor_reads_idle_after_every_boot(node_file):
+    """A successful update ends in a reboot; the sensor must not sit on
+    "In progress" or unknown afterwards."""
+    on_boot = load(node_file)["esphome"]["on_boot"]
+    actions = [a for step in on_boot for a in step.get("then", [])]
+    assert {"text_sensor.template.publish": {"id": "ota_status", "state": "Idle"}} in actions
+
+
+@nodes
+def test_state_changes_feed_the_sensor_through_the_shared_labels(node_file):
+    (step,) = network_ota(load(node_file))["on_state_change"]
+    body = step["lambda"]
+    assert "${ota_state_text}" in body, "paste the substitution, do not retype the labels"
+    assert "ota_state_text(state)" in body
+    assert "id(ota_status).publish_state(" in body
+
+
+@nodes
+def test_progress_is_not_sent_once_per_chunk(node_file):
+    """on_state_change fires In progress for every chunk of the upload. Sending
+    each to Home Assistant is the kind of message flood that dropped rack 2's
+    API connection in October (PR #38), so only a change is published."""
+    (step,) = network_ota(load(node_file))["on_state_change"]
+    assert "id(ota_status).state != " in step["lambda"]
+
+
+def test_every_board_shares_the_same_labels():
+    labels = {f.stem: load(f)["substitutions"]["ota_state_text"] for f in NODE_FILES}
+    assert len(set(labels.values())) == 1, labels

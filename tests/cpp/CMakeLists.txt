@@ -33,7 +33,8 @@ foreach(RACK 1a 1b 2)
     ${OUT_DIR}/bin_first_led.inc
     ${OUT_DIR}/row_extent.inc
     ${OUT_DIR}/paint_row.inc
-    ${OUT_DIR}/parse_bin_id.inc)
+    ${OUT_DIR}/parse_bin_id.inc
+    ${OUT_DIR}/ota_state_text.inc)
   add_custom_command(
     OUTPUT ${OUTS}
     COMMAND ${Python3_EXECUTABLE}

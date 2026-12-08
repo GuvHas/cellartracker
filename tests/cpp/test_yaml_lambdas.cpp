@@ -20,6 +20,7 @@
 #include <doctest/doctest.h>
 
 #include <set>
+#include <string>
 #include <stdexcept>
 
 #include "esphome_stubs.h"
@@ -750,3 +751,49 @@ TEST_SUITE("bin ids") {
     CHECK(rack2::led_of(row, column) == -1);
   }
 }
+
+// -----------------------------------------------------------------------------
+// The Firmware update sensor's label for each OTA state
+// -----------------------------------------------------------------------------
+// Each node lifts the same `ota_state_text`; all three are compiled and must
+// agree, so Home Assistant shows one vocabulary for every board.
+namespace ota_labels {
+
+const char *rack1a(ota::OTAState in) {
+#include "rack1a/ota_state_text.inc"
+  return ota_state_text(in);
+}
+const char *rack1b(ota::OTAState in) {
+#include "rack1b/ota_state_text.inc"
+  return ota_state_text(in);
+}
+const char *rack2(ota::OTAState in) {
+#include "rack2/ota_state_text.inc"
+  return ota_state_text(in);
+}
+
+TEST_SUITE("firmware update sensor") {
+  TEST_CASE("every OTA state has its own label") {
+    CHECK(std::string(rack1a(ota::OTA_STARTED)) == "Started");
+    CHECK(std::string(rack1a(ota::OTA_IN_PROGRESS)) == "In progress");
+    CHECK(std::string(rack1a(ota::OTA_COMPLETED)) == "Completed");
+    CHECK(std::string(rack1a(ota::OTA_ABORT)) == "Aborted");
+    CHECK(std::string(rack1a(ota::OTA_ERROR)) == "Error");
+  }
+
+  TEST_CASE("a state this firmware does not know is Unknown, not a crash") {
+    // 7 fits the enum's range, so the cast is defined behaviour.
+    CHECK(std::string(rack1a(static_cast<ota::OTAState>(7))) == "Unknown");
+  }
+
+  TEST_CASE("the three boards use the same labels") {
+    for (int s = 0; s <= 4; s++) {
+      const auto state = static_cast<ota::OTAState>(s);
+      CAPTURE(s);
+      CHECK(std::string(rack1a(state)) == rack1b(state));
+      CHECK(std::string(rack1a(state)) == rack2(state));
+    }
+  }
+}
+
+}  // namespace ota_labels
