@@ -439,6 +439,22 @@ ota:
           ${ota_state_text}
           const char *text = ota_state_text(state);
           if (id(ota_status).state != text) id(ota_status).publish_state(text);
+    # The rack goes dark while the new firmware is written: strands off and the
+    # 12 V relay open, so no RMT interrupts or LED current compete with the
+    # flash writes, and a dark rack shows that an update is running. Setting
+    # the flag first makes `render` paint nothing; cell_state is kept, so a
+    # failed or aborted update repaints exactly what was there. A successful
+    # one reboots, and the paint blueprint repaints the board when it is back.
+    on_begin:
+      - lambda: 'id(ota_active) = true;'
+      - script.stop: hold_locator
+      - script.execute: render
+    on_error:
+      - lambda: 'id(ota_active) = false;'
+      - script.execute: render
+    on_abort:
+      - lambda: 'id(ota_active) = false;'
+      - script.execute: render
 
 wifi:
   ssid: !secret wifi_ssid
@@ -530,6 +546,12 @@ button:
 # destroying it. This half keeps the other half's rows too and never draws
 # them - 182 bytes is cheaper than teaching Home Assistant where the seam is.
 globals:
+  # True from the start of a firmware upload until it fails or is aborted.
+  # Never restored: a board that has just booted is not mid-upload.
+  - id: ota_active
+    type: bool
+    restore_value: false
+    initial_value: 'false'
   - id: wifi_drops
     type: int
     restore_value: false
@@ -606,10 +628,14 @@ script:
 
           // A locator answers "which bin", so it blacks out everything else
           // rather than competing with the overview for your attention.
+          // Dark while a firmware update is written; see `ota:`.
+          const bool updating = id(ota_active);
           const int located = id(locate_cell);
           for (int i = 0; i < ${rack_cells}; i++) {
             Color c(0, 0, 0);
-            if (located >= 0) {
+            if (updating) {
+              // stays black
+            } else if (located >= 0) {
               if (i == located)
                 c = Color(id(locate_r), id(locate_g), id(locate_b));
             } else {
