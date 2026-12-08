@@ -390,9 +390,10 @@ ota:
     # the flag first makes `render` paint nothing; cell_state is kept, so a
     # failed or aborted update repaints exactly what was there. A successful
     # one reboots, and the paint blueprint repaints the board when it is back.
+    # A locator's hold timer is left running: it is the only thing that clears
+    # a timed locator, and it still expires on time across a failed update.
     on_begin:
       - lambda: 'id(ota_active) = true;'
-      - script.stop: hold_locator
       - script.execute: render
     on_error:
       - lambda: 'id(ota_active) = false;'

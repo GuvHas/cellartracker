@@ -199,12 +199,21 @@ def test_the_board_remembers_an_update_is_running(node_file):
 def test_an_update_darkens_the_rack(node_file):
     """Strands off and the 12 V relay open while flash is erased and written:
     no RMT interrupts competing with the upload, no LED current, and a dark
-    rack shows an update is running. The locator's hold timer is stopped so it
-    cannot fire mid-update."""
+    rack shows an update is running."""
     begin = network_ota(load(node_file))["on_begin"]
     assert lambda_sets(begin[0], "true"), "flag first, so the render below paints dark"
-    assert {"script.stop": "hold_locator"} in begin
     assert begin[-1] == {"script.execute": "render"}
+
+
+@nodes
+def test_a_locator_hold_still_expires_across_an_update(node_file):
+    """The hold timer is the only thing that clears a timed locator. Stopping
+    it at the start of an update that then fails would leave the locator lit
+    for good and the rest of the rack dark. Left running, it expires on time;
+    the render it triggers mid-upload paints dark anyway."""
+    ota = network_ota(load(node_file))
+    for hook in ("on_begin", "on_error", "on_abort"):
+        assert {"script.stop": "hold_locator"} not in ota[hook], hook
 
 
 @nodes
