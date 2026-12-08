@@ -243,6 +243,21 @@ substitutions:
   # How often a strand redraws itself. The picture is static between action
   # calls, so this is only how long a change takes to appear - 200 ms is
   # instant to a human and costs a fifth of the refreshes 100 ms would.
+  # The Firmware update sensor's label for each OTA state. Matched by name,
+  # so a reordered enum upstream cannot shift the labels, and anything new is
+  # "Unknown" rather than a crash. tests/cpp compiles this text.
+  ota_state_text: |-
+    auto ota_state_text = [](ota::OTAState state) -> const char * {
+      switch (state) {
+        case ota::OTA_STARTED: return "Started";
+        case ota::OTA_IN_PROGRESS: return "In progress";
+        case ota::OTA_COMPLETED: return "Completed";
+        case ota::OTA_ABORT: return "Aborted";
+        case ota::OTA_ERROR: return "Error";
+      }
+      return "Unknown";
+    };
+
   redraw_interval: 200ms
 
   # --- Palette -------------------------------------------------------------
@@ -259,6 +274,14 @@ substitutions:
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
+  # A successful update ends in a reboot, so the Firmware update sensor starts
+  # each boot at Idle rather than unknown or a stale "In progress".
+  on_boot:
+    - priority: -100
+      then:
+        - text_sensor.template.publish:
+            id: ota_status
+            state: Idle
   # No `includes:`. The coordinate map is the `${...}` C++ in the substitutions
   # above, so this node is one file with nothing beside it to copy or forget.
 
@@ -408,6 +431,14 @@ ota:
     # No key here: OTA uploads are encrypted with the api: encryption key
     # above, and plaintext uploads are refused.
     encryption:
+    # Feeds the Firmware update sensor. This fires "In progress" for every
+    # chunk of an upload, so only a change of label is sent: one message per
+    # chunk is the kind of flood that dropped rack 2's API in October.
+    on_state_change:
+      - lambda: |-
+          ${ota_state_text}
+          const char *text = ota_state_text(state);
+          if (id(ota_status).state != text) id(ota_status).publish_state(text);
 
 wifi:
   ssid: !secret wifi_ssid
@@ -469,6 +500,14 @@ sensor:
     lambda: 'return id(api_drops);'
 
 text_sensor:
+  # How the last firmware update went: Idle, Started, In progress, Completed,
+  # Aborted or Error. Home Assistant's update entity only shows installs it
+  # starts itself; this also covers an upload from a laptop, and why one failed.
+  - platform: template
+    id: ota_status
+    name: Firmware update
+    icon: mdi:update
+    entity_category: diagnostic
   - platform: debug
     reset_reason:
       name: Reset reason
