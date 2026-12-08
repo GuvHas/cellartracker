@@ -473,6 +473,12 @@ text_sensor:
     bssid:
       name: Access point
 
+# A Restart button in Home Assistant, to reboot the board without power
+# cycling it (for example when the API connection is stuck).
+button:
+  - platform: restart
+    name: Restart
+
 # --- STATE -------------------------------------------------------------------
 # Two arrays over the whole 14 x 13 envelope, both row-major and both indexed
 # by cell: row * rack_cols + column. cell_state is what Home Assistant said;

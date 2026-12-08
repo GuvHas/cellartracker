@@ -406,6 +406,12 @@ text_sensor:
     bssid:
       name: Access point
 
+# A Restart button in Home Assistant, to reboot the board without power
+# cycling it (for example when the API connection is stuck).
+button:
+  - platform: restart
+    name: Restart
+
 # --- STATE -------------------------------------------------------------------
 globals:
   - id: wifi_drops
