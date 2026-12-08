@@ -239,9 +239,14 @@ class ServiceCall:
         self.return_response = return_response
 
 
+class _Event(typing.Generic[_DataT]):  # noqa: UP046
+    """Stub of homeassistant.core.Event, generic over its data like upstream."""
+
+
 _module(
     "homeassistant.core",
     HomeAssistant=object,
+    Event=_Event,
     callback=lambda func: func,
     SupportsResponse=SupportsResponse,
     ServiceCall=ServiceCall,

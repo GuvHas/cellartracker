@@ -274,6 +274,14 @@ substitutions:
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
+  # Which cellartracker release this configuration comes from. Home Assistant
+  # shows it as the board's firmware version, and the integration raises a
+  # Repairs issue when a board reports an older one than it expects - HACS
+  # updates the integration but cannot re-flash the boards. Changed only in a
+  # release whose notes say to re-flash.
+  project:
+    name: guvhas.cellartracker
+    version: "0.0.36"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:

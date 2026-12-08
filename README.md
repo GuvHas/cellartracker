@@ -951,6 +951,42 @@ no RAM at all. Runtime entities would buy re-shaping a rack without reflashing �
 which happens roughly never — at the price of heap and a new failure mode where
 an unavailable entity leaves the rack dark.
 
+### Updating the rack controllers
+
+HACS updates the integration, but it cannot touch the ESPHome configurations in your Device
+Builder: those are your copies of the files in `examples/esphome/`. When a release's notes say
+**Re-flash**, bring each board's configuration up to that release and press **Install** in the
+Device Builder (or on the board's Firmware update entity in Home Assistant). Do rack 1A, then 1B,
+then rack 2.
+
+- **Home Assistant tells you which boards are behind.** Each configuration declares
+  `esphome: project: name: guvhas.cellartracker` with the release it comes from. The integration
+  compares that with the release it expects and raises a Repairs issue for every board that is
+  behind. The issue goes away once the re-flashed board reconnects. Home Assistant's own Firmware
+  update entity cannot do this: it only compares ESPHome versions.
+- **Optional: pull the configuration from a release tag.** Instead of pasting each new file, make
+  each board's file in the Device Builder a stub that names the release:
+
+  ```yaml
+  packages:
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.36
+  ```
+
+  `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.
+  For a later release, change the tag and press Install. Pin a tag rather than following `main`,
+  so a board only changes when you decide it should.
+- **Only encrypted OTA is accepted.** Uploads are encrypted and authenticated with each board's
+  API key. There is no web upload form: the boards leave out `captive_portal:` because it adds
+  one guarded only by the hotspot password. If a board loses Wi-Fi it still opens its fallback
+  hotspot, and you can join it and upload to `192.168.4.1` the same way.
+- **What you see during an update.** The rack goes dark while the new firmware is written, and
+  each board's **Firmware update** sensor goes Started, In progress, Completed. A failed or
+  interrupted upload leaves the old firmware running and repaints the rack. A new image that
+  crash-loops is rolled back to the previous one, provided the board's bootloader supports it.
+  Look at the log in the first minute after an update: `Bootloader rollback: supported` means it
+  does, `not supported` means a USB flash with a recent ESPHome is needed once to install a
+  bootloader that does.
+
 ### Before you build it
 
 [`examples/HARDWARE.md`](examples/HARDWARE.md) is the full build document — every part with

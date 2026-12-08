@@ -14,13 +14,13 @@ FIRMWARE_VERSION and raises a Repairs issue per board that is behind.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import pathlib
 import re
 
 import pytest
 import yaml
-from conftest import ConfigEntry, FakeBus, SetupHass
 
 from cellar_tracker import async_setup_entry
 from cellar_tracker.const import DOMAIN, FIRMWARE_VERSION, PROJECT_NAME
@@ -30,6 +30,7 @@ from cellar_tracker.firmware import (
     board_version,
     is_older,
 )
+from conftest import ConfigEntry, FakeBus, SetupHass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 NODE_FILES = sorted((REPO_ROOT / "examples" / "esphome").glob("winerack*led.yaml"))
@@ -189,6 +190,8 @@ def setup_hass(monkeypatch):
             return None
 
     monkeypatch.setattr(cellar_tracker, "WineCellarData", lambda hass, entry: _Coordinator())
+    # Putting the racks out at startup is another test's subject.
+    monkeypatch.setattr(cellar_tracker, "async_at_started", lambda hass, action: lambda: None)
     return SetupHass()
 
 
@@ -212,8 +215,11 @@ def test_unloading_stops_listening(setup_hass):
     entry = ConfigEntry()
     asyncio.run(async_setup_entry(setup_hass, entry))
     assert [kind for kind, _ in setup_hass.bus.listeners] == [REGISTRY_UPDATED]
+    # The update listener is registered the same way but takes arguments;
+    # what Home Assistant calls at unload are the argument-free callbacks.
     for unload in entry.unload_callbacks:
-        unload()
+        if not inspect.signature(unload).parameters:
+            unload()
     assert setup_hass.bus.listeners == []
 
 
@@ -260,3 +266,11 @@ def test_the_issue_has_text(strings_file):
     assert issue["title"]
     for placeholder in ("{name}", "{installed}", "{expected}"):
         assert placeholder in issue["description"]
+
+
+def test_the_issue_links_to_the_readme_section():
+    from cellar_tracker.firmware import LEARN_MORE_URL
+
+    anchor = LEARN_MORE_URL.split("#", 1)[1]
+    headings = re.findall(r"^#+ (.+)$", (REPO_ROOT / "README.md").read_text(), re.MULTILINE)
+    assert anchor in {h.lower().replace(" ", "-") for h in headings}
