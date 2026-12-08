@@ -145,5 +145,11 @@
     "not_on_a_rack": {
       "message": "There is no LED rack for bin {bin} in {location}. Add the location under the integration's LED racks option."
     }
+  },
+  "issues": {
+    "firmware_outdated": {
+      "title": "Re-flash {name}",
+      "description": "The rack controller **{name}** runs the cellartracker {installed} configuration, but this release expects {expected}. Update its configuration in the ESPHome Device Builder to the {expected} example (or move its `packages:` tag to {expected}), then press Install. This notice goes away once the board reconnects with the new firmware."
+    }
   }
 }

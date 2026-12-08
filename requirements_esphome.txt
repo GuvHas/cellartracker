@@ -1,0 +1,3 @@
+# The ESPHome the example nodes are validated against in CI
+# (tests/test_esphome_config.py). Validation only: nothing is compiled.
+esphome==2026.11.2

@@ -10,6 +10,7 @@ from homeassistant.helpers.typing import ConfigType
 
 from .cellar_data import CellarTrackerConfigEntry, WineCellarData, async_remove_cache
 from .const import DASHBOARD_FILENAME, DASHBOARD_URL, DOMAIN, PLATFORMS
+from .firmware import async_setup_firmware_check
 from .services import async_put_racks_out, async_setup_services
 from .views import (
     CellarTrackerDashboardView,
@@ -92,6 +93,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: CellarTrackerConfigEntry
             async_put_racks_out(hass, coordinator)
 
     entry.async_on_unload(async_at_started(hass, put_racks_out))
+
+    # A Repairs issue for each rack controller behind this release.
+    entry.async_on_unload(async_setup_firmware_check(hass))
 
     return True
 

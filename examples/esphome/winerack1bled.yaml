@@ -243,6 +243,21 @@ substitutions:
   # How often a strand redraws itself. The picture is static between action
   # calls, so this is only how long a change takes to appear - 200 ms is
   # instant to a human and costs a fifth of the refreshes 100 ms would.
+  # The Firmware update sensor's label for each OTA state. Matched by name,
+  # so a reordered enum upstream cannot shift the labels, and anything new is
+  # "Unknown" rather than a crash. tests/cpp compiles this text.
+  ota_state_text: |-
+    auto ota_state_text = [](ota::OTAState state) -> const char * {
+      switch (state) {
+        case ota::OTA_STARTED: return "Started";
+        case ota::OTA_IN_PROGRESS: return "In progress";
+        case ota::OTA_COMPLETED: return "Completed";
+        case ota::OTA_ABORT: return "Aborted";
+        case ota::OTA_ERROR: return "Error";
+      }
+      return "Unknown";
+    };
+
   redraw_interval: 200ms
 
   # --- Palette -------------------------------------------------------------
@@ -259,6 +274,22 @@ substitutions:
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
+  # Which cellartracker release this configuration comes from. Home Assistant
+  # shows it as the board's firmware version, and the integration raises a
+  # Repairs issue when a board reports an older one than it expects - HACS
+  # updates the integration but cannot re-flash the boards. Changed only in a
+  # release whose notes say to re-flash.
+  project:
+    name: guvhas.cellartracker
+    version: "0.0.36"
+  # A successful update ends in a reboot, so the Firmware update sensor starts
+  # each boot at Idle rather than unknown or a stale "In progress".
+  on_boot:
+    - priority: -100
+      then:
+        - text_sensor.template.publish:
+            id: ota_status
+            state: Idle
   # No `includes:`. The coordinate map is the `${...}` C++ in the substitutions
   # above, so this node is one file with nothing beside it to copy or forget.
 
@@ -408,6 +439,31 @@ ota:
     # No key here: OTA uploads are encrypted with the api: encryption key
     # above, and plaintext uploads are refused.
     encryption:
+    # Feeds the Firmware update sensor. This fires "In progress" for every
+    # chunk of an upload, so only a change of label is sent: one message per
+    # chunk is the kind of flood that dropped rack 2's API in October.
+    on_state_change:
+      - lambda: |-
+          ${ota_state_text}
+          const char *text = ota_state_text(state);
+          if (id(ota_status).state != text) id(ota_status).publish_state(text);
+    # The rack goes dark while the new firmware is written: strands off and the
+    # 12 V relay open, so no RMT interrupts or LED current compete with the
+    # flash writes, and a dark rack shows that an update is running. Setting
+    # the flag first makes `render` paint nothing; cell_state is kept, so a
+    # failed or aborted update repaints exactly what was there. A successful
+    # one reboots, and the paint blueprint repaints the board when it is back.
+    # A locator's hold timer is left running: it is the only thing that clears
+    # a timed locator, and it still expires on time across a failed update.
+    on_begin:
+      - lambda: 'id(ota_active) = true;'
+      - script.execute: render
+    on_error:
+      - lambda: 'id(ota_active) = false;'
+      - script.execute: render
+    on_abort:
+      - lambda: 'id(ota_active) = false;'
+      - script.execute: render
 
 wifi:
   ssid: !secret wifi_ssid
@@ -430,7 +486,11 @@ wifi:
     ssid: !secret winerack1bled_ap_ssid
     password: !secret winerack1bled_ap_password
 
-captive_portal:
+# No `captive_portal:`. It would add an HTTP firmware upload form whose only
+# protection is the hotspot's password. Without it the hotspot above still
+# comes up when Wi-Fi is lost, and an encrypted OTA to 192.168.4.1 (the
+# hotspot's address) can still reach the board. The form could not fix Wi-Fi
+# anyway: the credentials are compiled in, so changing them means a new build.
 
 # --- DIAGNOSTICS -------------------------------------------------------------
 # Enough to tell, after the rack stops answering, whether the board rebooted
@@ -465,6 +525,14 @@ sensor:
     lambda: 'return id(api_drops);'
 
 text_sensor:
+  # How the last firmware update went: Idle, Started, In progress, Completed,
+  # Aborted or Error. Home Assistant's update entity only shows installs it
+  # starts itself; this also covers an upload from a laptop, and why one failed.
+  - platform: template
+    id: ota_status
+    name: Firmware update
+    icon: mdi:update
+    entity_category: diagnostic
   - platform: debug
     reset_reason:
       name: Reset reason
@@ -487,6 +555,12 @@ button:
 # destroying it. This half keeps the other half's rows too and never draws
 # them - 182 bytes is cheaper than teaching Home Assistant where the seam is.
 globals:
+  # True from the start of a firmware upload until it fails or is aborted.
+  # Never restored: a board that has just booted is not mid-upload.
+  - id: ota_active
+    type: bool
+    restore_value: false
+    initial_value: 'false'
   - id: wifi_drops
     type: int
     restore_value: false
@@ -563,10 +637,14 @@ script:
 
           // A locator answers "which bin", so it blacks out everything else
           // rather than competing with the overview for your attention.
+          // Dark while a firmware update is written; see `ota:`.
+          const bool updating = id(ota_active);
           const int located = id(locate_cell);
           for (int i = 0; i < ${rack_cells}; i++) {
             Color c(0, 0, 0);
-            if (located >= 0) {
+            if (updating) {
+              // stays black
+            } else if (located >= 0) {
               if (i == located)
                 c = Color(id(locate_r), id(locate_g), id(locate_b));
             } else {

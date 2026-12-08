@@ -239,9 +239,14 @@ class ServiceCall:
         self.return_response = return_response
 
 
+class _Event(typing.Generic[_DataT]):  # noqa: UP046
+    """Stub of homeassistant.core.Event, generic over its data like upstream."""
+
+
 _module(
     "homeassistant.core",
     HomeAssistant=object,
+    Event=_Event,
     callback=lambda func: func,
     SupportsResponse=SupportsResponse,
     ServiceCall=ServiceCall,
@@ -306,10 +311,92 @@ class DeviceInfo(dict):
 # Attached after definition: the helpers.entity stub is registered above.
 sys.modules["homeassistant.helpers.entity"].EntityDescription = EntityDescription
 
+class FakeDeviceRegistry:
+    """Stub of the device registry: ``devices`` keyed by device id, as upstream.
+
+    Each device carries only what the firmware check reads. An ESPHome board
+    built with ``esphome: project:`` is registered with the project's two
+    halves as manufacturer and model, and "<project version> (ESPHome x)" as
+    its software version.
+    """
+
+    def __init__(self):
+        self.devices = {}
+
+    def add(
+        self,
+        device_id,
+        *,
+        name,
+        manufacturer="guvhas",
+        model="cellartracker",
+        sw_version=None,
+        name_by_user=None,
+    ):
+        self.devices[device_id] = types.SimpleNamespace(
+            id=device_id,
+            name=name,
+            name_by_user=name_by_user,
+            manufacturer=manufacturer,
+            model=model,
+            sw_version=sw_version,
+        )
+        return self.devices[device_id]
+
+
+def _device_registry(hass):
+    if getattr(hass, "device_registry", None) is None:
+        hass.device_registry = FakeDeviceRegistry()
+    return hass.device_registry
+
+
 _module(
     "homeassistant.helpers.device_registry",
     DeviceEntryType=DeviceEntryType,
     DeviceInfo=DeviceInfo,
+    EVENT_DEVICE_REGISTRY_UPDATED="device_registry_updated",
+    async_get=_device_registry,
+)
+
+
+# --- homeassistant.helpers.issue_registry -------------------------------------
+class IssueSeverity(enum.StrEnum):
+    """Stub of homeassistant.helpers.issue_registry.IssueSeverity."""
+
+    CRITICAL = "critical"
+    ERROR = "error"
+    WARNING = "warning"
+
+
+class FakeIssueRegistry:
+    """Stub of the issue registry: ``issues`` keyed by (domain, issue_id)."""
+
+    def __init__(self):
+        self.issues = {}
+
+
+def _issue_registry(hass):
+    if getattr(hass, "issue_registry", None) is None:
+        hass.issue_registry = FakeIssueRegistry()
+    return hass.issue_registry
+
+
+def _async_create_issue(hass, domain, issue_id, **kwargs):
+    _issue_registry(hass).issues[(domain, issue_id)] = types.SimpleNamespace(
+        domain=domain, issue_id=issue_id, **kwargs
+    )
+
+
+def _async_delete_issue(hass, domain, issue_id):
+    _issue_registry(hass).issues.pop((domain, issue_id), None)
+
+
+_module(
+    "homeassistant.helpers.issue_registry",
+    IssueSeverity=IssueSeverity,
+    async_get=_issue_registry,
+    async_create_issue=_async_create_issue,
+    async_delete_issue=_async_delete_issue,
 )
 
 _module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
@@ -716,6 +803,7 @@ class SetupHass:
         self.http = FakeHttp()
         self.config_entries = _SetupEntries(unload_ok)
         self.services = FakeServices(self)
+        self.bus = FakeBus()
 
     async def async_add_executor_job(self, func, *args):
         return func(*args)
@@ -767,13 +855,30 @@ class FakeServices:
 
 
 class FakeBus:
-    """Records the events the integration fires."""
+    """Records the events the integration fires, and the listeners it adds."""
 
     def __init__(self):
         self.events = []
+        self.listeners = []
 
     def async_fire(self, event_type, event_data=None, **kwargs):
         self.events.append((event_type, dict(event_data or {})))
+
+    def async_listen(self, event_type, listener):
+        entry = (event_type, listener)
+        self.listeners.append(entry)
+
+        def remove():
+            self.listeners.remove(entry)
+
+        return remove
+
+    def deliver(self, event_type, data=None):
+        """Call the listeners for `event_type`, as an event bus would."""
+        event = types.SimpleNamespace(event_type=event_type, data=dict(data or {}))
+        for kind, listener in list(self.listeners):
+            if kind == event_type:
+                listener(event)
 
 
 class FakeHass:

@@ -65,6 +65,29 @@ jobs:
       - name: Test
         run: ctest --test-dir build/cpp --output-on-failure
 
+  esphome:
+    name: ESPHome (the example nodes as ESPHome resolves them)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      # The integration's own test requirements too: the OTA tests share the
+      # suite's conftest, which imports the integration.
+      - run: pip install -r requirements_test.txt -r requirements_esphome.txt
+
+      # `esphome config` only: it resolves and validates without compiling, so
+      # it needs no toolchain download. REQUIRE_ESPHOME turns a missing install
+      # into a failure rather than a skip.
+      - name: Validate the nodes and their OTA settings
+        env:
+          REQUIRE_ESPHOME: "1"
+        run: python -m pytest -q tests/test_esphome_config.py tests/test_ota_config.py
+
   lint:
     name: Ruff
     runs-on: ubuntu-latest

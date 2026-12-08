@@ -76,3 +76,17 @@ class FakeLight {
 // `id(cell_rgb)` in the YAML is ESPHome's accessor for a global. Here the
 // global is just a global.
 #define id(name) (name)
+
+// ESPHome's ota::OTAState, which an `ota: on_state_change:` lambda is handed as
+// `state`. Inside a lambda `esphome::` is already open, so `ota::` names it.
+// The labels are matched by name, never by number, so the order here does not
+// have to track ESPHome's.
+namespace ota {
+enum OTAState {
+  OTA_COMPLETED = 0,
+  OTA_STARTED,
+  OTA_IN_PROGRESS,
+  OTA_ABORT,
+  OTA_ERROR,
+};
+}  // namespace ota
