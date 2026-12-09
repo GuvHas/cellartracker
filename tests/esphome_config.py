@@ -74,13 +74,20 @@ _Resolved.add_multi_constructor(
 )
 
 
+def prepare(node_file: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
+    """Copy the node into `directory` beside a dummy secrets.yaml."""
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / node_file.name
+    target.write_text(node_file.read_text())
+    (directory / "secrets.yaml").write_text(yaml.safe_dump(dummy_secrets(node_file)))
+    return target
+
+
 @functools.cache
 def run(node_file: pathlib.Path) -> subprocess.CompletedProcess[str]:
     """`esphome config` on a copy of the node beside a dummy secrets.yaml."""
     with tempfile.TemporaryDirectory() as tmp:
-        target = pathlib.Path(tmp) / node_file.name
-        target.write_text(node_file.read_text())
-        (pathlib.Path(tmp) / "secrets.yaml").write_text(yaml.safe_dump(dummy_secrets(node_file)))
+        target = prepare(node_file, pathlib.Path(tmp))
         return subprocess.run(
             [sys.executable, "-m", "esphome", "config", str(target)],
             capture_output=True,
@@ -95,3 +102,9 @@ def resolved(node_file: pathlib.Path) -> dict:
     result = run(node_file)
     assert result.returncode == 0, result.stdout + result.stderr
     return yaml.load(result.stdout, Loader=_Resolved)
+
+
+if __name__ == "__main__":
+    # `python tests/esphome_config.py NODE.yaml DIR`: what CI's firmware job
+    # compiles - the node, with dummy secrets beside it.
+    print(prepare(pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])))

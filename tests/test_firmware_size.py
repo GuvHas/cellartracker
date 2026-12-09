@@ -39,7 +39,9 @@ def test_reads_both_lines():
 
 
 def test_a_build_with_room_passes():
-    assert check(LOG) == {"flash": pytest.approx(0.586, abs=0.001), "ram": pytest.approx(0.17, abs=0.001)}
+    used = check(LOG)
+    assert used["flash"] == pytest.approx(0.586, abs=0.001)
+    assert used["ram"] == pytest.approx(0.17, abs=0.001)
 
 
 def test_the_last_report_counts():
