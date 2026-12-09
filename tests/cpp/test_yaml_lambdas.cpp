@@ -19,8 +19,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <cstring>
 #include <set>
 #include <string>
+#include <vector>
 #include <stdexcept>
 
 #include "esphome_stubs.h"
@@ -797,3 +799,191 @@ TEST_SUITE("firmware update sensor") {
 }
 
 }  // namespace ota_labels
+
+// -----------------------------------------------------------------------------
+// The locator's colour: what light_bin stores from the r, g, b it is sent
+// -----------------------------------------------------------------------------
+// The action's r, g and b are ints and a Color channel is a byte, so an
+// unchecked 300 used to land as 44 and -1 as 255. Home Assistant's blueprint
+// bounds them, but anything can call the action directly.
+namespace locator {
+
+Color rack1a(int red, int green, int blue) {
+#include "rack1a/locate_colour.inc"
+  return locate_colour(red, green, blue);
+}
+Color rack1b(int red, int green, int blue) {
+#include "rack1b/locate_colour.inc"
+  return locate_colour(red, green, blue);
+}
+Color rack2(int red, int green, int blue) {
+#include "rack2/locate_colour.inc"
+  return locate_colour(red, green, blue);
+}
+
+const Color kDefault(150, 120, 0);  // colour_locate
+
+TEST_SUITE("locator colour") {
+  TEST_CASE("a colour inside 0-255 is used as sent") {
+    CHECK(rack1a(10, 20, 30) == Color(10, 20, 30));
+    CHECK(rack1a(255, 255, 255) == Color(255, 255, 255));
+    CHECK(rack1a(0, 0, 1) == Color(0, 0, 1));
+  }
+
+  TEST_CASE("a channel above 255 is full, not wrapped") {
+    CHECK(rack1a(300, 0, 0) == Color(255, 0, 0));
+    CHECK(rack1a(0, 256, 1000) == Color(0, 255, 255));
+  }
+
+  TEST_CASE("a negative channel is off, not wrapped") {
+    CHECK(rack1a(-1, 40, 0) == Color(0, 40, 0));
+  }
+
+  TEST_CASE("all zero asks for the default locator colour") {
+    CHECK(rack1a(0, 0, 0) == kDefault);
+  }
+
+  TEST_CASE("nothing left after clamping is the default too, not a dark locator") {
+    CHECK(rack1a(-5, -5, -5) == kDefault);
+    CHECK(rack1a(-5, 0, 0) == kDefault);
+  }
+
+  TEST_CASE("the three boards agree") {
+    const int samples[][3] = {{0, 0, 0}, {300, -1, 7}, {12, 34, 56}, {-9, -9, -9}};
+    for (const auto &s : samples) {
+      CAPTURE(s[0]);
+      CAPTURE(s[1]);
+      CAPTURE(s[2]);
+      CHECK(rack1a(s[0], s[1], s[2]) == rack1b(s[0], s[1], s[2]));
+      CHECK(rack1a(s[0], s[1], s[2]) == rack2(s[0], s[1], s[2]));
+    }
+  }
+}
+
+}  // namespace locator
+
+// -----------------------------------------------------------------------------
+// light_row's input: which row, and which states
+// -----------------------------------------------------------------------------
+// light_rack refused a grid holding an unknown state; light_row stored one and
+// took "AB" or "A7" for row A. Both now read their input through these.
+namespace row_input {
+
+int row1a(const char *written) {
+#include "rack1a/parse_row.inc"
+  return parse_row(written);
+}
+int row2(const char *written) {
+#include "rack2/parse_row.inc"
+  return parse_row(written);
+}
+bool state1a(char letter) {
+#include "rack1a/state_ok.inc"
+  return state_ok(letter);
+}
+bool state2(char letter) {
+#include "rack2/state_ok.inc"
+  return state_ok(letter);
+}
+
+TEST_SUITE("light_row input") {
+  TEST_CASE("a row is one letter, either case") {
+    CHECK(row1a("A") == 0);
+    CHECK(row1a("a") == 0);
+    CHECK(row1a("N") == 13);
+    CHECK(row1a("z") == 25);  // the action checks it against the rack
+  }
+
+  TEST_CASE("anything else is not a row") {
+    for (const char *bad : {"", "AB", "A7", "7", "-", " A", "A ", "\xC3\x85"}) {
+      CAPTURE(bad);
+      CHECK(row1a(bad) == -1);
+    }
+    CHECK(row1a(nullptr) == -1);
+  }
+
+  TEST_CASE("the states are the six the boards draw, either case") {
+    for (char ch : std::string(".NARUPnarup")) {
+      CAPTURE(ch);
+      CHECK(state1a(ch));
+    }
+    for (char ch : {'x', 'G', ' ', '0', '\0', static_cast<char>(0xC3)}) {
+      CAPTURE(static_cast<int>(ch));
+      CHECK_FALSE(state1a(ch));
+    }
+  }
+
+  TEST_CASE("both racks read input alike") {
+    for (const char *text : {"A", "g", "AB", ""}) CHECK(row1a(text) == row2(text));
+    for (int c = -128; c < 128; c++) {
+      const char ch = static_cast<char>(c);
+      CHECK(state1a(ch) == state2(ch));
+    }
+  }
+}
+
+}  // namespace row_input
+
+// -----------------------------------------------------------------------------
+// When the Firmware update sensor sends Home Assistant a new value
+// -----------------------------------------------------------------------------
+// on_state_change fires In progress for every chunk of an upload. Only a
+// change of label is sent: one message per chunk is the kind of flood that
+// dropped rack 2's API connection in October. nullptr means "send nothing".
+namespace ota_publish {
+
+const char *rack1a(ota::OTAState now, const std::string &showing) {
+#include "rack1a/ota_state_text.inc"
+#include "rack1a/ota_label_to_publish.inc"
+  return ota_label_to_publish(now, showing);
+}
+const char *rack2(ota::OTAState now, const std::string &showing) {
+#include "rack2/ota_state_text.inc"
+#include "rack2/ota_label_to_publish.inc"
+  return ota_label_to_publish(now, showing);
+}
+
+std::string sent(const char *label) { return label == nullptr ? "(nothing)" : label; }
+
+TEST_SUITE("firmware update sensor publishing") {
+  TEST_CASE("an upload is reported once per stage, not once per chunk") {
+    std::string showing = "Idle";
+    std::vector<std::string> messages;
+    const ota::OTAState upload[] = {ota::OTA_STARTED,     ota::OTA_IN_PROGRESS,
+                                    ota::OTA_IN_PROGRESS, ota::OTA_IN_PROGRESS,
+                                    ota::OTA_IN_PROGRESS, ota::OTA_COMPLETED};
+    for (ota::OTAState state : upload) {
+      if (const char *label = rack1a(state, showing)) {
+        messages.emplace_back(label);
+        showing = label;
+      }
+    }
+    CHECK(messages == std::vector<std::string>{"Started", "In progress", "Completed"});
+  }
+
+  TEST_CASE("the same state again sends nothing") {
+    CHECK(rack1a(ota::OTA_IN_PROGRESS, "In progress") == nullptr);
+    CHECK(rack1a(ota::OTA_ERROR, "Error") == nullptr);
+  }
+
+  TEST_CASE("a retry after a failure is reported") {
+    CHECK(sent(rack1a(ota::OTA_STARTED, "Error")) == "Started");
+    CHECK(sent(rack1a(ota::OTA_STARTED, "Aborted")) == "Started");
+  }
+
+  TEST_CASE("a failure mid-upload is reported") {
+    CHECK(sent(rack1a(ota::OTA_ERROR, "In progress")) == "Error");
+    CHECK(sent(rack1a(ota::OTA_ABORT, "In progress")) == "Aborted");
+  }
+
+  TEST_CASE("both racks publish alike") {
+    for (int s = 0; s <= 4; s++) {
+      const auto state = static_cast<ota::OTAState>(s);
+      for (const char *showing : {"Idle", "Started", "In progress", "Completed"}) {
+        CHECK(sent(rack1a(state, showing)) == sent(rack2(state, showing)));
+      }
+    }
+  }
+}
+
+}  // namespace ota_publish

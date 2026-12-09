@@ -30,6 +30,10 @@ CPP_BLOCKS = (
     "paint_row",
     "parse_bin_id",
     "ota_state_text",
+    "locate_colour",
+    "parse_row",
+    "state_ok",
+    "ota_label_to_publish",
 )
 
 

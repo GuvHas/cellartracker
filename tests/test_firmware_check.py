@@ -274,3 +274,34 @@ def test_the_issue_links_to_the_readme_section():
     anchor = LEARN_MORE_URL.split("#", 1)[1]
     headings = re.findall(r"^#+ (.+)$", (REPO_ROOT / "README.md").read_text(), re.MULTILINE)
     assert anchor in {h.lower().replace(" ", "-") for h in headings}
+
+
+def _unload(entry):
+    for unload in entry.unload_callbacks:
+        if not inspect.signature(unload).parameters:
+            unload()
+
+
+def test_unloading_takes_the_issues_with_it(setup_hass):
+    """Removing or disabling the integration must not leave Repairs notices
+    behind that nothing will ever clear."""
+    board(setup_hass, "dev1", "0.0.30")
+    entry = ConfigEntry()
+    asyncio.run(async_setup_entry(setup_hass, entry))
+    assert issues(setup_hass)
+    _unload(entry)
+    assert issues(setup_hass) == {}
+
+
+def test_unloading_leaves_other_issues_alone(setup_hass):
+    from homeassistant.helpers import issue_registry as ir
+
+    entry = ConfigEntry()
+    asyncio.run(async_setup_entry(setup_hass, entry))
+    ir.async_create_issue(setup_hass, DOMAIN, "something_else", is_fixable=False)
+    ir.async_create_issue(setup_hass, "esphome", f"{ISSUE_PREFIX}x", is_fixable=False)
+    _unload(entry)
+    assert set(ir.async_get(setup_hass).issues) == {
+        (DOMAIN, "something_else"),
+        ("esphome", f"{ISSUE_PREFIX}x"),
+    }

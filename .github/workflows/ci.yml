@@ -88,6 +88,46 @@ jobs:
           REQUIRE_ESPHOME: "1"
         run: python -m pytest -q tests/test_esphome_config.py tests/test_ota_config.py
 
+  firmware:
+    name: Firmware build (${{ matrix.node }})
+    runs-on: ubuntu-latest
+    # A cold build downloads the ESP-IDF toolchain; later runs reuse the cache.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [winerack1aled, winerack1bled, winerack2led]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - run: pip install -r requirements_esphome.txt pytest
+
+      # Toolchains and framework downloads, keyed on the pinned ESPHome.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.esphome
+            ~/.cache/esphome
+          key: esphome-toolchain-${{ hashFiles('requirements_esphome.txt') }}
+
+      # The real build, with dummy secrets: this catches what `esphome config`
+      # cannot - a lambda that does not compile against the real ESPHome
+      # headers - and measures the image against its OTA slot.
+      - name: Compile
+        run: |
+          set -o pipefail
+          node=$(python tests/esphome_config.py examples/esphome/${{ matrix.node }}.yaml build/firmware)
+          esphome compile "$node" 2>&1 | tee build/${{ matrix.node }}.log
+
+      - name: Check flash and RAM headroom
+        run: python tests/firmware_size.py build/${{ matrix.node }}.log
+
   lint:
     name: Ruff
     runs-on: ubuntu-latest

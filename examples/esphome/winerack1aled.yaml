@@ -243,6 +243,39 @@ substitutions:
   # How often a strand redraws itself. The picture is static between action
   # calls, so this is only how long a change takes to appear - 200 ms is
   # instant to a human and costs a fifth of the refreshes 100 ms would.
+  # light_row's row: exactly one letter, either case, as a zero-based index,
+  # or -1. "AB" and "A7" used to be taken for row A. The action checks the
+  # index against the rack. tests/cpp compiles this text.
+  parse_row: |-
+    auto parse_row = [](const char *text) -> int {
+      if (text == nullptr || text[0] == '\0' || text[1] != '\0') return -1;
+      const char letter = text[0];
+      if (letter >= 'A' && letter <= 'Z') return letter - 'A';
+      if (letter >= 'a' && letter <= 'z') return letter - 'a';
+      return -1;
+    };
+
+  # Whether `ch` is a state the boards draw: the five drinking-window letters
+  # and '.', either case. Shared by light_rack and light_row.
+  state_ok: |-
+    auto state_ok = [](char ch) -> bool {
+      return ch != '\0' && strchr(".NARUPnarup", ch) != nullptr;
+    };
+
+  # The locator's colour from the r, g, b light_bin is sent. Those are ints
+  # and a channel is a byte, so each is clamped to 0-255 first - unchecked,
+  # 300 lands as 44 and -1 as 255. All zero, before or after clamping, means
+  # the default `colour_locate`. tests/cpp compiles this text.
+  locate_colour: |-
+    auto locate_colour = [](int want_r, int want_g, int want_b) -> Color {
+      auto to_byte = [](int v) -> int { return v < 0 ? 0 : (v > 255 ? 255 : v); };
+      const int lit_r = to_byte(want_r);
+      const int lit_g = to_byte(want_g);
+      const int lit_b = to_byte(want_b);
+      if ((lit_r | lit_g | lit_b) == 0) return Color(${colour_locate});
+      return Color(lit_r, lit_g, lit_b);
+    };
+
   # The Firmware update sensor's label for each OTA state. Matched by name,
   # so a reordered enum upstream cannot shift the labels, and anything new is
   # "Unknown" rather than a crash. tests/cpp compiles this text.
@@ -256,6 +289,17 @@ substitutions:
         case ota::OTA_ERROR: return "Error";
       }
       return "Unknown";
+    };
+
+  # What the Firmware update sensor should send for `state`, given what it
+  # shows now: the new label, or nullptr to send nothing. on_state_change
+  # fires In progress for every chunk of an upload, and one message per chunk
+  # is the kind of flood that dropped rack 2's API in October. Needs
+  # ota_state_text declared ahead of it. tests/cpp compiles this text.
+  ota_label_to_publish: |-
+    auto ota_label_to_publish = [&](ota::OTAState state, const std::string &shown) -> const char * {
+      const char *label = ota_state_text(state);
+      return shown == label ? nullptr : label;
     };
 
   redraw_interval: 200ms
@@ -281,7 +325,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.36"
+    version: "0.0.37"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -329,8 +373,9 @@ api:
                        (unsigned) grid.length(), ${rack_cells});
               return;
             }
+            ${state_ok}
             for (char ch : grid) {
-              if (strchr(".NARUPnarup", ch) == nullptr || ch == '\0') {
+              if (!state_ok(ch)) {
                 ESP_LOGW("winerack", "light_rack: grid holds an unknown state");
                 return;
               }
@@ -350,14 +395,26 @@ api:
         states: string
       then:
         - lambda: |-
-            if (row.empty()) {
-              ESP_LOGW("winerack", "light_row: no row given");
-              return;
-            }
-            const int r = toupper((unsigned char) row[0]) - 'A';
+            ${parse_row}
+            ${state_ok}
+            // Checked whole before any cell changes, like light_rack: a bad
+            // row or state leaves the rack as it was. Fewer states than bins
+            // leave the rest of the row empty.
+            const int r = parse_row(row.c_str());
             if (r < 0 || r >= ${rack_rows}) {
               ESP_LOGW("winerack", "light_row: '%s' is not a row between A and N", row.c_str());
               return;
+            }
+            if (states.length() > (size_t) ${rack_cols}) {
+              ESP_LOGW("winerack", "light_row: %u states for a row of %d bins",
+                       (unsigned) states.length(), ${rack_cols});
+              return;
+            }
+            for (char ch : states) {
+              if (!state_ok(ch)) {
+                ESP_LOGW("winerack", "light_row: states hold an unknown state");
+                return;
+              }
             }
             for (int c = 0; c < ${rack_cols}; c++) {
               id(cell_state)[r * ${rack_cols} + c] =
@@ -409,11 +466,12 @@ api:
               ESP_LOGI("winerack", "light_bin: '%s' is a bin this rack no longer has",
                        bin_id.c_str());
             }
-            const Color fallback(${colour_locate});
+            ${locate_colour}
+            const Color colour = locate_colour(r, g, b);
             id(locate_cell) = row * ${rack_cols} + col;
-            id(locate_r) = (r | g | b) ? r : fallback.r;
-            id(locate_g) = (r | g | b) ? g : fallback.g;
-            id(locate_b) = (r | g | b) ? b : fallback.b;
+            id(locate_r) = colour.r;
+            id(locate_g) = colour.g;
+            id(locate_b) = colour.b;
         - script.execute: render
         - if:
             condition:
@@ -439,14 +497,14 @@ ota:
     # No key here: OTA uploads are encrypted with the api: encryption key
     # above, and plaintext uploads are refused.
     encryption:
-    # Feeds the Firmware update sensor. This fires "In progress" for every
-    # chunk of an upload, so only a change of label is sent: one message per
-    # chunk is the kind of flood that dropped rack 2's API in October.
+    # Feeds the Firmware update sensor, sending only a change of label; see
+    # ota_label_to_publish.
     on_state_change:
       - lambda: |-
           ${ota_state_text}
-          const char *text = ota_state_text(state);
-          if (id(ota_status).state != text) id(ota_status).publish_state(text);
+          ${ota_label_to_publish}
+          const char *label = ota_label_to_publish(state, id(ota_status).state);
+          if (label != nullptr) id(ota_status).publish_state(label);
     # The rack goes dark while the new firmware is written: strands off and the
     # 12 V relay open, so no RMT interrupts or LED current compete with the
     # flash writes, and a dark rack shows that an update is running. Setting
