@@ -77,6 +77,9 @@ and error semantics; its own `requests`-based transport sets no timeout and is n
   grid sensor an ESPHome LED node can paint, so every bin lights in its drinking-window colour.
   Two Home Assistant blueprints drive the LEDs, and the ESPHome configurations, the hardware build and a printable
   controller enclosure are in [`examples/`](examples/). See [Lighting the rack](#lighting-the-rack).
+- **Tells you when a rack controller needs re-flashing.** A board running an older release's
+  configuration gets a Repairs notice, and its firmware only accepts encrypted, authenticated
+  updates. See [Updating the rack controllers](#updating-the-rack-controllers).
 
 ---
 
@@ -839,8 +842,12 @@ Each node exposes four actions and knows nothing about wine:
 |---|---|
 | `esphome.winerack1aled_light_rack` | `grid`: 182 state characters, row-major — the whole envelope in one call |
 | `esphome.winerack1aled_light_row` | `row`: one letter `A`-`N`, `states`: up to 13 of `.NARUP` (the rest of the row is empty); anything else is refused |
-| `esphome.winerack1aled_light_bin` | `bin_id`: `A2`, `r`/`g`/`b`, `seconds` to hold it |
+| `esphome.winerack1aled_light_bin` | `bin_id`: `A2`, `r`/`g`/`b` (0-255; anything outside is clamped, all zero is the default locator colour), `seconds` to hold it |
 | `esphome.winerack1aled_clear_all` | nothing |
+
+Each board also shows up in Home Assistant with a **Restart** button, a **Firmware update**
+sensor, and diagnostics for uptime, Wi-Fi signal, the access point it is on, Wi-Fi and API
+disconnects, and why it last restarted.
 
 Rack 1's other board, `winerack1bled`, takes exactly the same actions with the same data. Both
 halves keep the whole 14 × 13 envelope and draw only their own rows, so the blueprints send every
@@ -865,7 +872,7 @@ rebuild does not quietly swallow bottles.
 
 ### Changing the shape of a rack
 
-Neither node's YAML knows how big its rack is up front, and neither needs a file
+No node's YAML knows how big its rack is up front, and none needs a file
 beside it. The rack's shape and the arithmetic that turns a bin into a run of
 pixels are both `substitutions:` at the top of the node's own configuration:
 
@@ -876,11 +883,12 @@ pixels are both `substitutions:` at the top of the node's own configuration:
   rack_table: >-
     {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0},
     {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0},
-    {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0}
+    {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0}, {0, 13, 0, 0}
 
   bin_first_led: |-
     auto bin_first_led = [](int col, int first_a, int bins_a, int first_b, int bins_b,
                             int *count) -> int {
+      if (${din_column} != 1) col = ${rack_cols} - 1 - col;
       auto edge = [](int k) -> int {
         return (2 * k * ${bin_width_mm} * ${strip_density} + 999) / 2000;
       };
@@ -924,15 +932,17 @@ inside wrappers that supply the same names a lambda has in scope:
 
 ```cpp
 void paint(FakeLight &it, int kRow) {
-#include "rack1/row_extent.inc"
-#include "rack1/bin_first_led.inc"
-#include "rack1/paint_row.inc"
+#include "rack1a/row_extent.inc"
+#include "rack1a/bin_first_led.inc"
+#include "rack1a/paint_row.inc"
 }
 ```
 
 Those three lines are the strand's lambda, in the order the YAML has them. The
 text under test is the text that ships, so a test cannot pass against a copy
-that has drifted. `FakeLight::operator[]` goes through `std::vector::at`, which
+that has drifted. The same harness tests the other C++ the boards carry: the bin-id
+and row parsers, the locator colour, and the Firmware update sensor's labels and when it sends
+them. `FakeLight::operator[]` goes through `std::vector::at`, which
 turns the bug this whole arrangement exists to catch — a row indexed as
 longer than its strand, writing past the end of it — into a thrown exception
 a test can assert on rather than a flickering row somewhere else on the rack.
@@ -997,9 +1007,10 @@ decisions still open. The rest of this section is the short version.
   the nodes' actions. (Earlier versions read the inventory endpoint back over HTTP with a
   long-lived access token; if you set one up for that, you can revoke it.)
 - **Power.** Rack 1 draws 4.8 A for a fully green overview and 8.0 A worst case; rack 2 adds
-  2.2 A. One 12 V 12.5 A supply runs both if they can share a bus, and a single feed at the fed
-  end of each row is enough at 0.6 A per strand — the same end the data line enters, so power and
-  signal share one run up the riser. Halve the lit part by halving the palette.
+  2.2 A. One Mean Well XLG-200-12 (12 V, 16 A) runs both at 63 % load in that worst case, and a
+  single feed at the fed end of each row is enough at 0.6 A per strand — the same end the data
+  line enters, so power and signal share one run up the riser. Halve the lit part by halving the
+  palette.
 - **WS2815, not WS2812B.** The backup data line means one dead pixel is one dark bin rather than a
   dark row, which matters behind a rack you cannot get at. It costs a second rail: 12 V for the
   LEDs, 5 V from a buck for the ESP32 and the level shifters.
