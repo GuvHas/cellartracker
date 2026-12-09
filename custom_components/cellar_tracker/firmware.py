@@ -81,18 +81,36 @@ def async_check_firmware(hass: HomeAssistant) -> None:
                 "expected": FIRMWARE_VERSION,
             },
         )
+    _async_delete_issues(hass, keep=wanted)
+
+
+@callback
+def _async_delete_issues(hass: HomeAssistant, keep: set[str]) -> None:
+    """Delete this integration's firmware issues, except those in `keep`."""
     for domain, issue_id in list(ir.async_get(hass).issues):
-        if domain == DOMAIN and issue_id.startswith(ISSUE_PREFIX) and issue_id not in wanted:
+        if domain == DOMAIN and issue_id.startswith(ISSUE_PREFIX) and issue_id not in keep:
             ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
 @callback
 def async_setup_firmware_check(hass: HomeAssistant) -> Callable[[], None]:
-    """Check now and whenever a device changes; returns the unsubscribe."""
+    """Check now and whenever a device changes.
+
+    Returns what to call on unload: it stops listening and takes the issues
+    with it, so removing or disabling the integration leaves no notice behind
+    that nothing would ever clear.
+    """
     async_check_firmware(hass)
 
     @callback
     def _device_changed(_event: Event[dr.EventDeviceRegistryUpdatedData]) -> None:
         async_check_firmware(hass)
 
-    return hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, _device_changed)
+    stop_listening = hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, _device_changed)
+
+    @callback
+    def _unload() -> None:
+        stop_listening()
+        _async_delete_issues(hass, keep=set())
+
+    return _unload
