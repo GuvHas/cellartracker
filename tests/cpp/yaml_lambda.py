@@ -31,6 +31,8 @@ CPP_BLOCKS = (
     "parse_bin_id",
     "ota_state_text",
     "locate_colour",
+    "parse_row",
+    "state_ok",
 )
 
 

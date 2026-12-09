@@ -1078,3 +1078,23 @@ def test_the_locator_colour_comes_from_the_tested_function():
         assert "${locate_colour}" in body, name
         assert "locate_colour(r, g, b)" in body, name
         assert "fallback" not in body, f"{name}: the colour logic is retyped inline"
+
+
+def test_both_grid_actions_check_states_with_the_same_function():
+    for name, node in NODES.items():
+        for action in ("light_rack", "light_row"):
+            body = _node_action_lambda(node, action)
+            assert "${state_ok}" in body, f"{name} {action}"
+            assert "state_ok(" in body, f"{name} {action}"
+            assert "strchr(" not in body, f"{name} {action}: retyped, not the shared check"
+
+
+def test_light_row_refuses_rather_than_guesses():
+    """A row that is not exactly one letter, a state the boards do not draw or
+    more states than the row has bins leaves the rack as it was, as
+    light_rack does for a bad grid."""
+    for name, node in NODES.items():
+        body = _node_action_lambda(node, "light_row")
+        assert "${parse_row}" in body and "parse_row(row.c_str())" in body, name
+        assert "states.length() > (size_t) ${rack_cols}" in body, name
+        assert body.index("return;") < body.index("id(cell_state)["), name

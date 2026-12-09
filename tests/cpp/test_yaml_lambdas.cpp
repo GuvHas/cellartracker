@@ -19,6 +19,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <cstring>
 #include <set>
 #include <string>
 #include <stdexcept>
@@ -859,3 +860,65 @@ TEST_SUITE("locator colour") {
 }
 
 }  // namespace locator
+
+// -----------------------------------------------------------------------------
+// light_row's input: which row, and which states
+// -----------------------------------------------------------------------------
+// light_rack refused a grid holding an unknown state; light_row stored one and
+// took "AB" or "A7" for row A. Both now read their input through these.
+namespace row_input {
+
+int row1a(const char *text) {
+#include "rack1a/parse_row.inc"
+  return parse_row(text);
+}
+int row2(const char *text) {
+#include "rack2/parse_row.inc"
+  return parse_row(text);
+}
+bool state1a(char ch) {
+#include "rack1a/state_ok.inc"
+  return state_ok(ch);
+}
+bool state2(char ch) {
+#include "rack2/state_ok.inc"
+  return state_ok(ch);
+}
+
+TEST_SUITE("light_row input") {
+  TEST_CASE("a row is one letter, either case") {
+    CHECK(row1a("A") == 0);
+    CHECK(row1a("a") == 0);
+    CHECK(row1a("N") == 13);
+    CHECK(row1a("z") == 25);  // the action checks it against the rack
+  }
+
+  TEST_CASE("anything else is not a row") {
+    for (const char *bad : {"", "AB", "A7", "7", "-", " A", "A ", "\xC3\x85"}) {
+      CAPTURE(bad);
+      CHECK(row1a(bad) == -1);
+    }
+    CHECK(row1a(nullptr) == -1);
+  }
+
+  TEST_CASE("the states are the six the boards draw, either case") {
+    for (char ch : std::string(".NARUPnarup")) {
+      CAPTURE(ch);
+      CHECK(state1a(ch));
+    }
+    for (char ch : {'x', 'G', ' ', '0', '\0', static_cast<char>(0xC3)}) {
+      CAPTURE(static_cast<int>(ch));
+      CHECK_FALSE(state1a(ch));
+    }
+  }
+
+  TEST_CASE("both racks read input alike") {
+    for (const char *text : {"A", "g", "AB", ""}) CHECK(row1a(text) == row2(text));
+    for (int c = -128; c < 128; c++) {
+      const char ch = static_cast<char>(c);
+      CHECK(state1a(ch) == state2(ch));
+    }
+  }
+}
+
+}  // namespace row_input
