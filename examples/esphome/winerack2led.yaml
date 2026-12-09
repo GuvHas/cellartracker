@@ -212,6 +212,25 @@ substitutions:
         it[base + i] = Color(rgb[0], rgb[1], rgb[2]);
     }
 
+  # light_row's row: exactly one letter, either case, as a zero-based index,
+  # or -1. "AB" and "A7" used to be taken for row A. The action checks the
+  # index against the rack. tests/cpp compiles this text.
+  parse_row: |-
+    auto parse_row = [](const char *text) -> int {
+      if (text == nullptr || text[0] == '\0' || text[1] != '\0') return -1;
+      const char letter = text[0];
+      if (letter >= 'A' && letter <= 'Z') return letter - 'A';
+      if (letter >= 'a' && letter <= 'z') return letter - 'a';
+      return -1;
+    };
+
+  # Whether `ch` is a state the boards draw: the five drinking-window letters
+  # and '.', either case. Shared by light_rack and light_row.
+  state_ok: |-
+    auto state_ok = [](char ch) -> bool {
+      return ch != '\0' && strchr(".NARUPnarup", ch) != nullptr;
+    };
+
   # The locator's colour from the r, g, b light_bin is sent. Those are ints
   # and a channel is a byte, so each is clamped to 0-255 first - unchecked,
   # 300 lands as 44 and -1 as 255. All zero, before or after clamping, means
@@ -307,8 +326,9 @@ api:
                        (unsigned) grid.length(), ${rack_cells});
               return;
             }
+            ${state_ok}
             for (char ch : grid) {
-              if (strchr(".NARUPnarup", ch) == nullptr || ch == '\0') {
+              if (!state_ok(ch)) {
                 ESP_LOGW("winerack", "light_rack: grid holds an unknown state");
                 return;
               }
@@ -324,14 +344,26 @@ api:
         states: string
       then:
         - lambda: |-
-            if (row.empty()) {
-              ESP_LOGW("winerack", "light_row: no row given");
-              return;
-            }
-            const int r = toupper((unsigned char) row[0]) - 'A';
+            ${parse_row}
+            ${state_ok}
+            // Checked whole before any cell changes, like light_rack: a bad
+            // row or state leaves the rack as it was. Fewer states than bins
+            // leave the rest of the row empty.
+            const int r = parse_row(row.c_str());
             if (r < 0 || r >= ${rack_rows}) {
               ESP_LOGW("winerack", "light_row: '%s' is not a row between A and G", row.c_str());
               return;
+            }
+            if (states.length() > (size_t) ${rack_cols}) {
+              ESP_LOGW("winerack", "light_row: %u states for a row of %d bins",
+                       (unsigned) states.length(), ${rack_cols});
+              return;
+            }
+            for (char ch : states) {
+              if (!state_ok(ch)) {
+                ESP_LOGW("winerack", "light_row: states hold an unknown state");
+                return;
+              }
             }
             for (int c = 0; c < ${rack_cols}; c++) {
               id(cell_state)[r * ${rack_cols} + c] =

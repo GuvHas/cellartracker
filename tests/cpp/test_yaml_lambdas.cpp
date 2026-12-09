@@ -868,21 +868,21 @@ TEST_SUITE("locator colour") {
 // took "AB" or "A7" for row A. Both now read their input through these.
 namespace row_input {
 
-int row1a(const char *text) {
+int row1a(const char *written) {
 #include "rack1a/parse_row.inc"
-  return parse_row(text);
+  return parse_row(written);
 }
-int row2(const char *text) {
+int row2(const char *written) {
 #include "rack2/parse_row.inc"
-  return parse_row(text);
+  return parse_row(written);
 }
-bool state1a(char ch) {
+bool state1a(char letter) {
 #include "rack1a/state_ok.inc"
-  return state_ok(ch);
+  return state_ok(letter);
 }
-bool state2(char ch) {
+bool state2(char letter) {
 #include "rack2/state_ok.inc"
-  return state_ok(ch);
+  return state_ok(letter);
 }
 
 TEST_SUITE("light_row input") {
