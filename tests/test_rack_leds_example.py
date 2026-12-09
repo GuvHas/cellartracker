@@ -1063,3 +1063,18 @@ def test_automations_saved_with_a_list_of_names_keep_working():
             "winerack1aled",
             "winerack1b_led",
         ]
+
+
+def _action(node: dict, name: str) -> str:
+    (action,) = [a for a in node["api"]["actions"] if a["action"] == name]
+    return "\n".join(step["lambda"] for step in action["then"] if "lambda" in step)
+
+
+def test_the_locator_colour_comes_from_the_tested_function():
+    """light_bin's r, g, b go through locate_colour, which tests/cpp compiles:
+    clamped to 0-255, and all zero meaning the default colour."""
+    for name, node in NODES.items():
+        body = _action(node, "light_bin")
+        assert "${locate_colour}" in body, name
+        assert "locate_colour(r, g, b)" in body, name
+        assert "fallback" not in body, f"{name}: the colour logic is retyped inline"

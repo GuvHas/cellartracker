@@ -797,3 +797,65 @@ TEST_SUITE("firmware update sensor") {
 }
 
 }  // namespace ota_labels
+
+// -----------------------------------------------------------------------------
+// The locator's colour: what light_bin stores from the r, g, b it is sent
+// -----------------------------------------------------------------------------
+// The action's r, g and b are ints and a Color channel is a byte, so an
+// unchecked 300 used to land as 44 and -1 as 255. Home Assistant's blueprint
+// bounds them, but anything can call the action directly.
+namespace locator {
+
+Color rack1a(int red, int green, int blue) {
+#include "rack1a/locate_colour.inc"
+  return locate_colour(red, green, blue);
+}
+Color rack1b(int red, int green, int blue) {
+#include "rack1b/locate_colour.inc"
+  return locate_colour(red, green, blue);
+}
+Color rack2(int red, int green, int blue) {
+#include "rack2/locate_colour.inc"
+  return locate_colour(red, green, blue);
+}
+
+const Color kDefault(150, 120, 0);  // colour_locate
+
+TEST_SUITE("locator colour") {
+  TEST_CASE("a colour inside 0-255 is used as sent") {
+    CHECK(rack1a(10, 20, 30) == Color(10, 20, 30));
+    CHECK(rack1a(255, 255, 255) == Color(255, 255, 255));
+    CHECK(rack1a(0, 0, 1) == Color(0, 0, 1));
+  }
+
+  TEST_CASE("a channel above 255 is full, not wrapped") {
+    CHECK(rack1a(300, 0, 0) == Color(255, 0, 0));
+    CHECK(rack1a(0, 256, 1000) == Color(0, 255, 255));
+  }
+
+  TEST_CASE("a negative channel is off, not wrapped") {
+    CHECK(rack1a(-1, 40, 0) == Color(0, 40, 0));
+  }
+
+  TEST_CASE("all zero asks for the default locator colour") {
+    CHECK(rack1a(0, 0, 0) == kDefault);
+  }
+
+  TEST_CASE("nothing left after clamping is the default too, not a dark locator") {
+    CHECK(rack1a(-5, -5, -5) == kDefault);
+    CHECK(rack1a(-5, 0, 0) == kDefault);
+  }
+
+  TEST_CASE("the three boards agree") {
+    const int samples[][3] = {{0, 0, 0}, {300, -1, 7}, {12, 34, 56}, {-9, -9, -9}};
+    for (const auto &s : samples) {
+      CAPTURE(s[0]);
+      CAPTURE(s[1]);
+      CAPTURE(s[2]);
+      CHECK(rack1a(s[0], s[1], s[2]) == rack1b(s[0], s[1], s[2]));
+      CHECK(rack1a(s[0], s[1], s[2]) == rack2(s[0], s[1], s[2]));
+    }
+  }
+}
+
+}  // namespace locator
