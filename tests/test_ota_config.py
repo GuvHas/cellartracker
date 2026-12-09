@@ -151,7 +151,7 @@ def test_state_changes_feed_the_sensor_through_the_shared_labels(node_file):
     (step,) = network_ota(load(node_file))["on_state_change"]
     body = step["lambda"]
     assert "${ota_state_text}" in body, "paste the substitution, do not retype the labels"
-    assert "ota_state_text(state)" in body
+    assert "ota_label_to_publish(state," in body, "the labels reach the sensor through it"
     assert "id(ota_status).publish_state(" in body
 
 

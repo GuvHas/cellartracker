@@ -260,6 +260,17 @@ substitutions:
       return "Unknown";
     };
 
+  # What the Firmware update sensor should send for `state`, given what it
+  # shows now: the new label, or nullptr to send nothing. on_state_change
+  # fires In progress for every chunk of an upload, and one message per chunk
+  # is the kind of flood that dropped rack 2's API in October. Needs
+  # ota_state_text declared ahead of it. tests/cpp compiles this text.
+  ota_label_to_publish: |-
+    auto ota_label_to_publish = [&](ota::OTAState state, const std::string &shown) -> const char * {
+      const char *label = ota_state_text(state);
+      return shown == label ? nullptr : label;
+    };
+
   redraw_interval: 200ms
 
   # --- Palette -------------------------------------------------------------
@@ -423,14 +434,14 @@ ota:
     # No key here: OTA uploads are encrypted with the api: encryption key
     # above, and plaintext uploads are refused.
     encryption:
-    # Feeds the Firmware update sensor. This fires "In progress" for every
-    # chunk of an upload, so only a change of label is sent: one message per
-    # chunk is the kind of flood that dropped rack 2's API in October.
+    # Feeds the Firmware update sensor, sending only a change of label; see
+    # ota_label_to_publish.
     on_state_change:
       - lambda: |-
           ${ota_state_text}
-          const char *text = ota_state_text(state);
-          if (id(ota_status).state != text) id(ota_status).publish_state(text);
+          ${ota_label_to_publish}
+          const char *label = ota_label_to_publish(state, id(ota_status).state);
+          if (label != nullptr) id(ota_status).publish_state(label);
     # The rack goes dark while the new firmware is written: strands off and the
     # 12 V relay open, so no RMT interrupts or LED current compete with the
     # flash writes, and a dark rack shows that an update is running. Setting
