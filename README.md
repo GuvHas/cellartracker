@@ -838,7 +838,7 @@ Each node exposes four actions and knows nothing about wine:
 | Action | Takes |
 |---|---|
 | `esphome.winerack1aled_light_rack` | `grid`: 182 state characters, row-major — the whole envelope in one call |
-| `esphome.winerack1aled_light_row` | `row`: `A`-`N`, `states`: 13 characters |
+| `esphome.winerack1aled_light_row` | `row`: one letter `A`-`N`, `states`: up to 13 of `.NARUP` (the rest of the row is empty); anything else is refused |
 | `esphome.winerack1aled_light_bin` | `bin_id`: `A2`, `r`/`g`/`b`, `seconds` to hold it |
 | `esphome.winerack1aled_clear_all` | nothing |
 
@@ -969,7 +969,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.36
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.37
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.
@@ -1159,6 +1159,23 @@ worse than not running it: every
 The configuration refuses to do that, so it will fail loudly rather than mislead you.
 
 CI runs the suite on Python 3.12 and 3.13, plus `ruff`, `mypy`, `hassfest` and HACS validation.
+It also runs `esphome config` on the three rack nodes, and compiles each of them with
+`esphome compile`. The build fails if an image takes more than 80% of its 1.75 MB OTA slot or
+static RAM goes above 75% (`tests/firmware_size.py`); the numbers appear in each run's summary.
+
+### Testing a real board
+
+`tests/test_board_hil.py` checks who a rack controller lets in: an API client without the key and
+one with the wrong key are refused, the right key gets in and the board reports this release, a
+plaintext OTA upload is refused with "encryption required", and nothing answers on port 80. It
+sends no firmware and changes nothing on the board. It is skipped unless you point it at one, from
+a computer on the boards' network:
+
+```bash
+pip install -r requirements_test.txt -r requirements_esphome.txt
+WINERACK_HOST=winerack2led.local WINERACK_API_KEY='<its api key>' \
+  python -m pytest -q tests/test_board_hil.py
+```
 
 ### Cutting a release
 
