@@ -33,6 +33,7 @@ CPP_BLOCKS = (
     "locate_colour",
     "parse_row",
     "state_ok",
+    "ota_label_to_publish",
 )
 
 

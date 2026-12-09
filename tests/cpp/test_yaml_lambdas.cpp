@@ -22,6 +22,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <vector>
 #include <stdexcept>
 
 #include "esphome_stubs.h"
@@ -922,3 +923,67 @@ TEST_SUITE("light_row input") {
 }
 
 }  // namespace row_input
+
+// -----------------------------------------------------------------------------
+// When the Firmware update sensor sends Home Assistant a new value
+// -----------------------------------------------------------------------------
+// on_state_change fires In progress for every chunk of an upload. Only a
+// change of label is sent: one message per chunk is the kind of flood that
+// dropped rack 2's API connection in October. nullptr means "send nothing".
+namespace ota_publish {
+
+const char *rack1a(ota::OTAState now, const std::string &showing) {
+#include "rack1a/ota_state_text.inc"
+#include "rack1a/ota_label_to_publish.inc"
+  return ota_label_to_publish(now, showing);
+}
+const char *rack2(ota::OTAState now, const std::string &showing) {
+#include "rack2/ota_state_text.inc"
+#include "rack2/ota_label_to_publish.inc"
+  return ota_label_to_publish(now, showing);
+}
+
+std::string sent(const char *label) { return label == nullptr ? "(nothing)" : label; }
+
+TEST_SUITE("firmware update sensor publishing") {
+  TEST_CASE("an upload is reported once per stage, not once per chunk") {
+    std::string showing = "Idle";
+    std::vector<std::string> messages;
+    const ota::OTAState upload[] = {ota::OTA_STARTED,     ota::OTA_IN_PROGRESS,
+                                    ota::OTA_IN_PROGRESS, ota::OTA_IN_PROGRESS,
+                                    ota::OTA_IN_PROGRESS, ota::OTA_COMPLETED};
+    for (ota::OTAState state : upload) {
+      if (const char *label = rack1a(state, showing)) {
+        messages.emplace_back(label);
+        showing = label;
+      }
+    }
+    CHECK(messages == std::vector<std::string>{"Started", "In progress", "Completed"});
+  }
+
+  TEST_CASE("the same state again sends nothing") {
+    CHECK(rack1a(ota::OTA_IN_PROGRESS, "In progress") == nullptr);
+    CHECK(rack1a(ota::OTA_ERROR, "Error") == nullptr);
+  }
+
+  TEST_CASE("a retry after a failure is reported") {
+    CHECK(sent(rack1a(ota::OTA_STARTED, "Error")) == "Started");
+    CHECK(sent(rack1a(ota::OTA_STARTED, "Aborted")) == "Started");
+  }
+
+  TEST_CASE("a failure mid-upload is reported") {
+    CHECK(sent(rack1a(ota::OTA_ERROR, "In progress")) == "Error");
+    CHECK(sent(rack1a(ota::OTA_ABORT, "In progress")) == "Aborted");
+  }
+
+  TEST_CASE("both racks publish alike") {
+    for (int s = 0; s <= 4; s++) {
+      const auto state = static_cast<ota::OTAState>(s);
+      for (const char *showing : {"Idle", "Started", "In progress", "Completed"}) {
+        CHECK(sent(rack1a(state, showing)) == sent(rack2(state, showing)));
+      }
+    }
+  }
+}
+
+}  // namespace ota_publish

@@ -161,7 +161,10 @@ def test_progress_is_not_sent_once_per_chunk(node_file):
     each to Home Assistant is the kind of message flood that dropped rack 2's
     API connection in October (PR #38), so only a change is published."""
     (step,) = network_ota(load(node_file))["on_state_change"]
-    assert "id(ota_status).state != " in step["lambda"]
+    body = step["lambda"]
+    assert "${ota_label_to_publish}" in body, "paste the tested rule, do not retype it"
+    assert "ota_label_to_publish(state, id(ota_status).state)" in body
+    assert "!= text" not in body and ".state !=" not in body
 
 
 def test_every_board_shares_the_same_labels():
