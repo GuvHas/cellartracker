@@ -212,6 +212,20 @@ substitutions:
         it[base + i] = Color(rgb[0], rgb[1], rgb[2]);
     }
 
+  # The locator's colour from the r, g, b light_bin is sent. Those are ints
+  # and a channel is a byte, so each is clamped to 0-255 first - unchecked,
+  # 300 lands as 44 and -1 as 255. All zero, before or after clamping, means
+  # the default `colour_locate`. tests/cpp compiles this text.
+  locate_colour: |-
+    auto locate_colour = [](int want_r, int want_g, int want_b) -> Color {
+      auto to_byte = [](int v) -> int { return v < 0 ? 0 : (v > 255 ? 255 : v); };
+      const int lit_r = to_byte(want_r);
+      const int lit_g = to_byte(want_g);
+      const int lit_b = to_byte(want_b);
+      if ((lit_r | lit_g | lit_b) == 0) return Color(${colour_locate});
+      return Color(lit_r, lit_g, lit_b);
+    };
+
   # The Firmware update sensor's label for each OTA state. Matched by name,
   # so a reordered enum upstream cannot shift the labels, and anything new is
   # "Unknown" rather than a crash. tests/cpp compiles this text.
@@ -347,11 +361,12 @@ api:
               ESP_LOGW("winerack", "light_bin: '%s' is not a bin in this rack", bin_id.c_str());
               return;
             }
-            const Color fallback(${colour_locate});
+            ${locate_colour}
+            const Color colour = locate_colour(r, g, b);
             id(locate_cell) = row * ${rack_cols} + col;
-            id(locate_r) = (r | g | b) ? r : fallback.r;
-            id(locate_g) = (r | g | b) ? g : fallback.g;
-            id(locate_b) = (r | g | b) ? b : fallback.b;
+            id(locate_r) = colour.r;
+            id(locate_g) = colour.g;
+            id(locate_b) = colour.b;
         - script.execute: render
         - if:
             condition:
