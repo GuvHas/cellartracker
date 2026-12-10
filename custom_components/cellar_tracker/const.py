@@ -153,4 +153,4 @@ PROJECT_NAME = "guvhas.cellartracker"
 # `esphome: project: version:`, only in a release whose notes say to re-flash;
 # a release that leaves the boards alone keeps it, so nobody is told to
 # re-flash for nothing. tests/test_firmware_check.py holds the three together.
-FIRMWARE_VERSION = "0.0.37"
+FIRMWARE_VERSION = "0.0.38"
