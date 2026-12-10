@@ -979,7 +979,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.37
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.38
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.
@@ -996,6 +996,38 @@ then rack 2.
   Look at the log in the first minute after an update: `Bootloader rollback: supported` means it
   does, `not supported` means a USB flash with a recent ESPHome is needed once to install a
   bootloader that does.
+
+- **Check the bootloader before an OTA update to 0.0.38 or later.** From 0.0.38 the boards build
+  with `sram1_as_iram: true` (40 KB more IRAM), which needs a bootloader from ESP-IDF 5.1 or
+  later. OTA never replaces the bootloader, and on an older one the new firmware does not boot
+  until the board is flashed over USB. So look at the board's log first: `Bootloader supports
+  SRAM1 as IRAM` means OTA is safe, and `Bootloader too old` means use USB, as in the next
+  section. The builds also set `minimum_chip_revision: "3.1"` and `flash_chip: generic` for the
+  E8's chip. A board with an older chip refuses the upload and keeps running what it had.
+
+#### Moving a board to 8 MB
+
+The E8's ESP32-WROOM-32UE module has 8 MB of flash, and from 0.0.38 the configurations say so
+(`esp32: flash_size: 8MB`). That doubles each OTA slot from 1.75 MB to 3.75 MB, so the firmware
+has room to grow. The slots live in the partition table, and an OTA update only writes the app,
+so a board keeps its old 4 MB layout until it is flashed once over USB:
+
+1. In the Device Builder, open the board's **⋮** menu, choose **Install**, then **Manual
+   download** and **Factory format**. This image holds the bootloader, the partition table and
+   the app.
+2. Connect the board to your computer with USB, open [web.esphome.io](https://web.esphome.io)
+   in Chrome or Edge, press **Connect**, pick the board's serial port and choose **Install**.
+   Tick **Erase device** if offered: it clears the old settings area, which the new layout moves.
+3. The board joins Wi-Fi with the credentials from your `secrets.yaml`, as before. To check,
+   choose **Logs** in web.esphome.io while the board is still on USB and press its reset button:
+   the bootloader's partition table lists `app0` and `app1` with a size of `003c0000` (it was
+   `001c0000`), and `Bootloader rollback: supported` still appears once ESPHome starts.
+
+From then on OTA updates work as before, into the larger slots. Do this when it suits you: until
+then the 8 MB build still installs over OTA and runs in the old 1.75 MB slots, which today's
+firmware (about 0.8 MB) fits with room to spare. The boards leave
+`ota: allow_partition_access` off on purpose. It would let an OTA upload rewrite the partition
+table, but a power cut during that leaves a board that only a USB flash can revive.
 
 ### Before you build it
 
@@ -1171,7 +1203,7 @@ The configuration refuses to do that, so it will fail loudly rather than mislead
 
 CI runs the suite on Python 3.12 and 3.13, plus `ruff`, `mypy`, `hassfest` and HACS validation.
 It also runs `esphome config` on the three rack nodes, and compiles each of them with
-`esphome compile`. The build fails if an image takes more than 80% of its 1.75 MB OTA slot or
+`esphome compile`. The build fails if an image takes more than 80% of its 3.75 MB OTA slot or
 static RAM goes above 75% (`tests/firmware_size.py`); the numbers appear in each run's summary.
 
 ### Testing a real board

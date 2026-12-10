@@ -93,6 +93,33 @@ def test_rollback_and_safe_mode_are_left_on(node_file):
     assert not (node.get("safe_mode") or {}).get("disabled", False)
 
 
+@nodes
+def test_the_board_uses_all_8_mb_of_its_flash(node_file):
+    """The E8's ESP32-WROOM-32UE has 8 MB of flash. ESPHome assumes 4 MB unless
+    told, which gives each OTA slot 1.75 MB instead of 3.75 MB."""
+    assert load(node_file)["esp32"]["flash_size"] == "8MB"
+
+
+@nodes
+def test_the_partition_table_cannot_be_rewritten_over_the_network(node_file):
+    """`allow_partition_access` lets an OTA upload replace the partition table
+    and the bootloader. A power cut during that leaves a board that only a USB
+    flash brings back, so the move to 8 MB is a one-time USB flash instead."""
+    assert "allow_partition_access" not in network_ota(load(node_file))
+
+
+@nodes
+def test_the_build_is_trimmed_for_the_e8s_chip(node_file):
+    """What rack 2's boot log suggested: the E8's ESP32 is rev 3.1 and its
+    flash needs only the generic driver, so the build leaves out the
+    workarounds for older chips and the other vendors' drivers, and uses
+    SRAM1 as 40 KB more IRAM."""
+    advanced = load(node_file)["esp32"]["framework"]["advanced"]
+    assert advanced["flash_chip"] == "generic"
+    assert advanced["minimum_chip_revision"] == "3.1"
+    assert advanced["sram1_as_iram"] is True
+
+
 def test_every_node_takes_updates_the_same_way():
     blocks = {f.stem: network_ota(load(f)) for f in NODE_FILES}
     first = next(iter(blocks.values()))
@@ -117,6 +144,12 @@ def test_esphome_builds_with_rollback(node_file):
     missing, so this one flag proves all three are there."""
     config = resolved(node_file)
     assert config["esp32"]["framework"]["advanced"]["enable_ota_rollback"] is True
+
+
+@requires_esphome
+@nodes
+def test_esphome_builds_for_8_mb(node_file):
+    assert resolved(node_file)["esp32"]["flash_size"] == "8MB"
 
 
 # --------------------------------------------------------------------------

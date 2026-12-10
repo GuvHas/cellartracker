@@ -293,7 +293,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.37"
+    version: "0.0.38"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -307,11 +307,34 @@ esphome:
 
 esp32:
   board: esp32dev
+  # The E8's ESP32-WROOM-32UE has 8 MB, which gives each OTA slot 3.75 MB
+  # instead of 1.75 MB. OTA does not rewrite the partition table, so a board
+  # first moves to this layout with one USB flash; see "Moving a board to
+  # 8 MB" in the README. Until then an OTA update still works, in its old
+  # 1.75 MB slots.
+  flash_size: 8MB
   framework:
     # Seven strands fits inside the ESP32's eight RMT channels, so this node
     # uses esp32_rmt_led_strip and needs no Arduino - as do both halves of
     # rack 1.
     type: esp-idf
+    # Trimmed for the E8's own chip, as its boot log suggests. A build that
+    # does not match the board fails safely or not at all, except one: see
+    # sram1_as_iram.
+    advanced:
+      # Only the generic SPI flash driver; the vendor-specific ones go.
+      flash_chip: generic
+      # The E8's ESP32 is rev 3.1, so the fixes for older silicon go. On an
+      # older chip an OTA upload of this build is refused, and the board
+      # keeps running what it had.
+      minimum_chip_revision: "3.1"
+      # 40 KB more IRAM. Needs a bootloader from ESP-IDF 5.1 or later, and OTA
+      # never updates the bootloader: on an older one this build does not
+      # boot until the board is flashed over USB. Before an OTA update, check
+      # the board's log says "Bootloader supports SRAM1 as IRAM" (or that the
+      # board already runs this setting); the one-time USB flash in the
+      # README's "Moving a board to 8 MB" installs a bootloader that does.
+      sram1_as_iram: true
 
 logger:
 
