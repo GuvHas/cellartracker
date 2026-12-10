@@ -108,6 +108,18 @@ def test_the_partition_table_cannot_be_rewritten_over_the_network(node_file):
     assert "allow_partition_access" not in network_ota(load(node_file))
 
 
+@nodes
+def test_the_build_is_trimmed_for_the_e8s_chip(node_file):
+    """What rack 2's boot log suggested: the E8's ESP32 is rev 3.1 and its
+    flash needs only the generic driver, so the build leaves out the
+    workarounds for older chips and the other vendors' drivers, and uses
+    SRAM1 as 40 KB more IRAM."""
+    advanced = load(node_file)["esp32"]["framework"]["advanced"]
+    assert advanced["flash_chip"] == "generic"
+    assert advanced["minimum_chip_revision"] == "3.1"
+    assert advanced["sram1_as_iram"] is True
+
+
 def test_every_node_takes_updates_the_same_way():
     blocks = {f.stem: network_ota(load(f)) for f in NODE_FILES}
     first = next(iter(blocks.values()))

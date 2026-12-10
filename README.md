@@ -997,6 +997,14 @@ then rack 2.
   does, `not supported` means a USB flash with a recent ESPHome is needed once to install a
   bootloader that does.
 
+- **Check the bootloader before an OTA update to 0.0.38 or later.** From 0.0.38 the boards build
+  with `sram1_as_iram: true` (40 KB more IRAM), which needs a bootloader from ESP-IDF 5.1 or
+  later. OTA never replaces the bootloader, and on an older one the new firmware does not boot
+  until the board is flashed over USB. So look at the board's log first: `Bootloader supports
+  SRAM1 as IRAM` means OTA is safe, and `Bootloader too old` means use USB, as in the next
+  section. The builds also set `minimum_chip_revision: "3.1"` and `flash_chip: generic` for the
+  E8's chip. A board with an older chip refuses the upload and keeps running what it had.
+
 #### Moving a board to 8 MB
 
 The E8's ESP32-WROOM-32UE module has 8 MB of flash, and from 0.0.38 the configurations say so
