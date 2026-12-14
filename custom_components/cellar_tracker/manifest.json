@@ -1,6 +1,9 @@
 {
   "domain": "cellar_tracker",
   "name": "CellarTracker",
+  "categories": [
+    "productivity_information"
+  ],
   "codeowners": [
     "@GuvHas"
   ],
