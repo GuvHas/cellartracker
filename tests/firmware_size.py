@@ -4,8 +4,10 @@ Reads the RAM and Flash lines `esphome compile` prints at the end of a build
 (the same PlatformIO format on both ESP32 toolchains) and exits non-zero when:
 
 - the image uses more than FLASH_LIMIT of its app slot. Each board has two
-  1.75 MB slots and an update is written into the spare one, so the image has
-  to fit there with room for the next release to grow;
+  3.75 MB slots (8 MB of flash) and an update is written into the spare one,
+  so the image has to fit there with room for the next release to grow. A
+  board not yet moved to 8 MB over USB still has 1.75 MB slots; the summary
+  shows the image size, so check it against that until every board is moved;
 - static RAM is above RAM_LIMIT, which is what is left for the heap that an
   OTA upload, the API and the LED buffers share;
 - either line is missing, so a build check that cannot read its numbers
