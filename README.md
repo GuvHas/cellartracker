@@ -317,6 +317,18 @@ aspect_ratio: 100%
 title: My Wine Collection
 ```
 
+A square card leaves little room on a phone: the rack status and the lighting controls take most
+of the first screen. On a **Sections** dashboard, a full-width card a good deal taller than it is
+wide shows the list too (a tall phone has room for more rows):
+
+```yaml
+type: iframe
+url: /cellartracker/cellar.html
+grid_options:
+  columns: full
+  rows: 14
+```
+
 The page reads your live Home Assistant session from the parent frame, so it needs no token or
 credential of its own. Open it embedded in a dashboard, not as a standalone browser tab.
 

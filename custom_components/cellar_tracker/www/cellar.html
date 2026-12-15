@@ -1610,22 +1610,34 @@
 
     // Read what the racks are showing, then again every few seconds while
     // the page is on screen. Reading never asks the racks for anything.
+    //
+    // Reads can cross: a slow one started before a button press may answer
+    // after the read that follows it. Each read and each request takes the
+    // next number, and only the newest read's answer is used - or its
+    // failure - and only it sets up the next poll.
+    let lightingGeneration = 0;
     function refreshLighting() {
         clearTimeout(lightingPoll);
         if (ledRacks.length === 0) return Promise.resolve();
+        lightingGeneration += 1;
+        const generation = lightingGeneration;
         return fetchJson('lighting')
             .then((data) => {
+                if (generation !== lightingGeneration) return;
                 rackLighting = Array.isArray(data && data.racks) ? data.racks : [];
                 lightingAt = Date.now();
             }, () => {
+                if (generation !== lightingGeneration) return;
                 // An integration from before 0.0.44 has no such endpoint:
                 // the buttons still work, there is just nothing to show.
                 rackLighting = null;
             })
             .then(() => {
+                if (generation !== lightingGeneration) return;
                 applyTheme();
                 renderLighting();
                 followLocated();
+                clearTimeout(lightingPoll);
                 lightingPoll = quietTimeout(pollLighting, LIGHTING_POLL_MS);
             });
     }
@@ -1638,8 +1650,11 @@
         refreshLighting();
     }
 
-    // Soon after a request, once the rack's automation has had a moment.
+    // Soon after a request, once the rack's automation has had a moment. A
+    // read still on its way was started before the request, so its answer
+    // is already out of date: it is dropped.
     function lightingSoon() {
+        lightingGeneration += 1;
         clearTimeout(lightingPoll);
         lightingPoll = quietTimeout(refreshLighting, 600);
     }
@@ -1666,15 +1681,16 @@
         });
     }
 
-    // Draw the map again when the located bin changes, and bring it into
-    // view on a zoomed rack.
+    // When the located bin changes, the open drawers and the map's bins
+    // follow it where they are: nothing is redrawn, so a bottle someone is
+    // reading stays open when somebody else locates another.
     let locatedKey = '';
     function followLocated() {
         const key = JSON.stringify(locatedBins());
         if (key === locatedKey) return;
         locatedKey = key;
         litRows.forEach(showLit);
-        if (mapOpen) renderMap();
+        if (mapOpen) markLocated();
     }
 
     function buildBottle(wine) {
@@ -1776,7 +1792,7 @@
         for (let col = 0; col < shape.cols; col += 1) {
             grid.appendChild(element('span', 'axis col-axis', String(col + 1)));
         }
-        const lit = locatedBins()[locationKey(shape.location)] || null;
+        mapGrids[shape.location] = grid;
         let picked = null;
         cells.forEach((cell) => {
             if (cell.col === 0) {
@@ -1794,11 +1810,7 @@
                 grid.appendChild(button);
                 return;
             }
-            const located = lit === cell.bin;
-            if (located) {
-                button.classList.add('located');
-                locatedButton = button;
-            }
+            mapCells.push({ shape, cell, button });
             const isPick = mapPick && mapPick.location === shape.location
                 && mapPick.bin === cell.bin;
             if (isPick) picked = cell;
@@ -1806,8 +1818,6 @@
                 mapFocusButton = button;
             }
             button.setAttribute('aria-pressed', isPick ? 'true' : 'false');
-            button.setAttribute('aria-label', cellLabel(shape, cell, located));
-            button.title = cellLabel(shape, cell, located);
             button.addEventListener('click', () => pickBin(shape, cell));
             grid.appendChild(button);
         });
@@ -1841,8 +1851,32 @@
         return legend;
     }
 
-    // The bin lit on the rack, as drawn by the last renderMap.
+    // The bin lit on the rack, every bin drawn by the last renderMap, and
+    // each rack's grid, by location.
     let locatedButton = null;
+    let mapCells = [];
+    let mapGrids = {};
+
+    // Mark the located bin on the map as it stands, in words too. A newly
+    // located bin on a zoomed rack is scrolled into view, once: a poll that
+    // finds the same bin leaves the map where you put it.
+    function markLocated() {
+        const lit = locatedBins();
+        locatedButton = null;
+        mapCells.forEach(({ shape, cell, button }) => {
+            const located = (lit[locationKey(shape.location)] || null) === cell.bin;
+            button.classList.toggle('located', located);
+            button.setAttribute('aria-label', cellLabel(shape, cell, located));
+            button.title = cellLabel(shape, cell, located);
+            if (located) locatedButton = button;
+        });
+        const target = locatedButton ? locatedKey : null;
+        if (target && target !== mapScrolledTo && mapZoom
+                && typeof locatedButton.scrollIntoView === 'function') {
+            locatedButton.scrollIntoView({ block: 'nearest', inline: 'center' });
+        }
+        mapScrolledTo = target;
+    }
 
     function renderMap() {
         const map = document.getElementById('rack-map');
@@ -1852,10 +1886,20 @@
         if (tools) tools.hidden = map.hidden;
         if (map.hidden) {
             map.replaceChildren();
+            mapCells = [];
+            mapGrids = {};
+            locatedButton = null;
             return;
         }
         renderMapTools();
-        locatedButton = null;
+        // Where each rack was scrolled to, so a redraw - a filter, a search,
+        // a tapped bin - leaves you looking at the same columns.
+        const scrolled = {};
+        Object.keys(mapGrids).forEach((location) => {
+            scrolled[location] = mapGrids[location].scrollLeft;
+        });
+        mapCells = [];
+        mapGrids = {};
         const filtered = view.filter !== 'all' || String(view.term || '').trim() !== '';
         const shown = filtered
             ? new Set(selectWines(allWines, { filter: view.filter, term: view.term, year: currentYear }))
@@ -1868,14 +1912,12 @@
         drawn.forEach((shape) => fragment.appendChild(buildRack(shape, shown, widest)));
         fragment.appendChild(buildLegend());
         map.replaceChildren(fragment);
-        // A newly located bin on a zoomed rack is scrolled into view, once:
-        // a poll that finds the same bin leaves the map where you put it.
-        const target = locatedButton ? locatedKey : null;
-        if (target && target !== mapScrolledTo && mapZoom
-                && typeof locatedButton.scrollIntoView === 'function') {
-            locatedButton.scrollIntoView({ block: 'nearest', inline: 'center' });
-        }
-        mapScrolledTo = target;
+        Object.keys(mapGrids).forEach((location) => {
+            if (typeof scrolled[location] === 'number') {
+                mapGrids[location].scrollLeft = scrolled[location];
+            }
+        });
+        markLocated();
     }
 
     function renderMapTools() {

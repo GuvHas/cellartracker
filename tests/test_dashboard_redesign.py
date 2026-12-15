@@ -657,3 +657,181 @@ def test_an_open_drawer_says_lit_now_once_its_bin_is_located():
         + check("!litShown(card)", "the open drawer still says lit after lights off")
         + equals("card.getAttribute('data-open')", "true", "the drawer was closed")
     )
+
+
+# --------------------------------------------------------------------------
+# Reads that cross: only the newest answer counts
+# --------------------------------------------------------------------------
+# Every /lighting read waits until the test answers it, and every timer the
+# page sets is tracked, so a test can deliver answers out of order and count
+# the polls left behind.
+SLOW = """
+const reads = [];
+const passThrough = globalThis.fetch;
+globalThis.fetch = (url, options) => {
+    if (String(url).indexOf('/lighting') === -1) return passThrough(url, options);
+    return new Promise((resolve, reject) => reads.push({
+        answer(racks) { resolve({ ok: true, status: 200, json: async () => ({ racks }) }); },
+        fail() { reject(new Error('network')); },
+    }));
+};
+const live = new Map();
+const realSet = globalThis.setTimeout;
+const realClear = globalThis.clearTimeout;
+globalThis.setTimeout = (fn, ms) => {
+    const timer = realSet(() => { live.delete(timer); fn(); }, ms);
+    live.set(timer, fn);
+    return timer;
+};
+globalThis.clearTimeout = (timer) => { live.delete(timer); realClear(timer); };
+const pollsWaiting = () => [...live.values()].filter(
+    (fn) => fn === pollLighting || fn === refreshLighting).length;
+const shownState = () => (rackLighting || []).map((rack) => rack.state).join(',');
+const until = (ms, js) => realSet(() => { js(); if (failures) process.exit(1); }, ms);
+"""
+
+
+def until(ms: int, js: str) -> str:
+    """Run `js` after `ms` of real time, on the page's own clock."""
+    return f"until({ms}, () => {{\n{js}\n}});\n"
+
+
+STALE_LOCATE = [status("Rack 1", "locate", bin="A1", seconds_left=60), status("Rack 2", "overview")]
+
+
+@pytest.mark.parametrize(
+    ("press", "fresh"),
+    [
+        ("document.getElementById('lights-off').dispatch('click')", "off"),
+        ("document.getElementById('overview-racks').dispatch('click')", "overview"),
+        ("locate({ Location: 'Rack 1', Bin: 'B2' })", "locate"),
+    ],
+    ids=["lights-off", "overview", "locate"],
+)
+def test_a_read_started_before_a_button_cannot_overwrite_the_newer_one(press, fresh):
+    racks = [
+        status("Rack 1", fresh, bin="B2" if fresh == "locate" else None),
+        status("Rack 2", fresh),
+    ]
+    page(
+        SLOW
+        + "refreshLighting();\n"
+        + f"{press};\n"
+        + until(
+            700,
+            equals("reads.length", 2, "the button was not followed by a read")
+            + f"reads[1].answer({json.dumps(racks)});\n"
+            + until(
+                20,
+                "reads[0].answer("
+                + json.dumps(STALE_LOCATE)
+                + ");\n"
+                + until(
+                    20,
+                    equals(
+                        "shownState()",
+                        f"{fresh},{fresh}",
+                        "the older answer replaced the newer one",
+                    )
+                    + equals("pollsWaiting()", 1, "more than one poll is waiting"),
+                ),
+            ),
+        )
+    )
+
+
+def test_a_failed_older_read_does_not_blank_the_newer_answer():
+    page(
+        SLOW
+        + "refreshLighting();\n"
+        + "refreshLighting();\n"
+        + "reads[1].answer("
+        + json.dumps(OVERVIEW["racks"])
+        + ");\n"
+        + until(
+            20,
+            "reads[0].fail();\n"
+            + until(
+                20,
+                equals("shownState()", "overview,overview", "an older failure blanked the status")
+                + equals("pollsWaiting()", 1, "more than one poll is waiting"),
+            ),
+        )
+    )
+
+
+def test_crossing_reads_leave_one_poll_waiting():
+    page(
+        SLOW
+        + "refreshLighting(); refreshLighting(); refreshLighting();\n"
+        + "reads.forEach((read) => read.answer("
+        + json.dumps(OVERVIEW["racks"])
+        + "));\n"
+        + until(20, equals("pollsWaiting()", 1, "more than one poll is waiting"))
+    )
+
+
+# --------------------------------------------------------------------------
+# The map follows the lighting without being rebuilt
+# --------------------------------------------------------------------------
+def test_an_open_bottle_on_the_map_stays_open_when_its_bin_is_located():
+    page(
+        MAP
+        + LIT_ROW
+        + "mapOpen = true; renderMap();\n"
+        + "cellButton(0, 'A1').dispatch('click');\n"
+        + "const detail = map().children[0].children[2];\n"
+        + "const card = detail.children[1];\n"
+        + "card.children[0].dispatch('click');\n"
+        + equals("card.getAttribute('data-open')", "true", "the bottle did not open")
+        + f"lightingIs({json.dumps([status('Rack 1', 'locate', bin='A1')])});\n"
+        + check("map().children[0].children[2] === detail", "the bin's bottles were redrawn")
+        + check("detail.children[1] === card", "the open bottle was replaced")
+        + equals("card.getAttribute('data-open')", "true", "the open bottle was closed")
+        + check("litShown(card)", "the open bottle does not say lit now")
+        + check("cellButton(0, 'A1').classList.contains('located')", "A1 is not marked located")
+        + check(
+            "/lit now/.test(cellButton(0, 'A1').getAttribute('aria-label'))",
+            "A1 does not say lit now to a screen reader",
+        )
+        + f"lightingIs({json.dumps([status('Rack 1', 'locate', bin='B2')])});\n"
+        + check("!cellButton(0, 'A1').classList.contains('located')", "A1 is still marked")
+        + check(
+            "!/lit now/.test(cellButton(0, 'A1').getAttribute('aria-label'))",
+            "A1 still says lit now",
+        )
+        + check("cellButton(0, 'B2').classList.contains('located')", "B2 is not marked")
+        + check("!litShown(card)", "the open bottle still says lit now")
+        + equals("card.getAttribute('data-open')", "true", "the open bottle was closed")
+    )
+
+
+def test_the_zoomed_map_keeps_its_sideways_scroll_across_a_filter():
+    page(
+        MAP
+        + "mapOpen = true; setZoom(true);\n"
+        + "rackGrid(0).scrollLeft = 300;\n"
+        + "rackGrid(1).scrollLeft = 40;\n"
+        + "setFilter('aging');\n"
+        + equals("rackGrid(0).scrollLeft", 300, "rack 1 scrolled back to the start")
+        + equals("rackGrid(1).scrollLeft", 40, "rack 2 scrolled back to the start")
+        + "setFilter('all');\n"
+        + equals("rackGrid(0).scrollLeft", 300, "rack 1 lost its place on the second redraw")
+    )
+
+
+def test_a_newly_located_bin_still_scrolls_into_view_on_the_zoomed_map():
+    page(
+        MAP
+        + LIT_ROW
+        + "mapOpen = true; setZoom(true);\n"
+        + "rackGrid(0).scrollLeft = 300;\n"
+        + "let scrolled = null;\n"
+        + "const button = cellButton(0, 'A1');\n"
+        + "button.scrollIntoView = (how) => { scrolled = how; };\n"
+        + f"lightingIs({json.dumps([status('Rack 1', 'locate', bin='A1')])});\n"
+        + check("scrolled !== null", "the newly located bin was not scrolled to")
+        + "scrolled = null;\n"
+        + f"lightingIs({json.dumps([status('Rack 1', 'locate', bin='A1')])});\n"
+        + check("scrolled === null", "the same located bin pulled the map back")
+    )
