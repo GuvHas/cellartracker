@@ -1380,7 +1380,8 @@ def test_render_feeds_the_tested_functions_the_boards_real_state():
     render = next(s for s in NODE1A["script"] if s["id"] == "render")["then"][0]["lambda"]
     assert "hands_off(id(manual_control), id(ota_active))" in render
     assert "if (!leave_strands) {" in render
-    assert "id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active));" in render
+    breathes = "id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active));"
+    assert breathes in render
     for wired in (
         "strand_effect(id(pulse_cell), ${node_first_row} + s)",
         'call.set_effect(wanted == kEffectLocate ? "Locate" : "Rack");',
