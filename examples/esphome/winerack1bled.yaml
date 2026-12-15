@@ -658,9 +658,11 @@ sensor:
   - platform: debug
     min_free:
       name: Lowest free memory
-  # What the strands' current limit estimates this board's rows draw. An
-  # upper bound (see `power_estimation:` on the strands), and 0 while no
-  # strand holds the LED rail.
+  # A software calculation, not a measurement: what the strands' current
+  # limit estimates this board's rows draw, an upper bound by design (see
+  # `power_estimation:` on the strands). Reads 0 while no strand requests the
+  # LED rail, including the keep_on_time after the last one lets go, when the
+  # strips still draw their idle current.
   - platform: template
     name: LED current estimate
     unit_of_measurement: A
@@ -678,11 +680,12 @@ sensor:
       for (auto *light : strands) ma += light->get_estimated_current_ma();
       return ma / 1000.0f;
 
-# On while any strand holds the LED rail. The relay itself opens up to
-# keep_on_time later; see `power_supply:`.
+# On while any strand requests the LED rail. It is the request, not the relay
+# output: the relay opens up to keep_on_time after this goes off (see
+# `power_supply:`), and with no relay fitted nothing switches at all.
 binary_sensor:
   - platform: template
-    name: LED power
+    name: LED power requested
     device_class: power
     entity_category: diagnostic
     lambda: 'return id(led_rail)->is_enabled();'
@@ -935,8 +938,10 @@ script:
   # goes out and scales the whole strand down if it would pass
   # max_current_ma. That covers every way a row lights: the rack picture, the
   # locator, and a colour or effect picked by hand in Home Assistant. Manual
-  # control stays; every row at full white no longer overloads the supply. It
-  # is not a fuse, and the fuses stay.
+  # control stays. It limits each strand, and so each board's feed, by an
+  # estimate; it does not limit the three boards together to the shared 16 A
+  # supply (HARDWARE.md, "Current limit"). It is not a fuse, and the fuses
+  # stay.
   #
   # The estimate is linear in each channel, and each channel is costed at
   # ${led_ma_per_channel} mA, as if it alone drew a whole pixel's current.

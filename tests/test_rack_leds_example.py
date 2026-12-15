@@ -566,7 +566,7 @@ def test_nodes_keep_the_radio_awake_and_report_why_they_restarted():
 
 def test_nodes_report_memory_and_led_power():
     """Lowest free heap tells a leak or an out-of-memory restart from a
-    network drop; LED power and the current estimate tell a dark row with no
+    network drop; LED power requested and the current estimate tell a dark row with no
     rail from one that is powered and blank."""
     for name, node in NODES.items():
         debug = [s for s in node["sensor"] if s["platform"] == "debug"]
@@ -575,7 +575,7 @@ def test_nodes_report_memory_and_led_power():
         assert "${strand_ids}" in estimate["lambda"], name
         assert "id(led_rail)->is_enabled()" in estimate["lambda"], name
         (power,) = node["binary_sensor"]
-        assert power["name"] == "LED power", name
+        assert power["name"] == "LED power requested", name
         assert power["lambda"] == "return id(led_rail)->is_enabled();", name
 
 

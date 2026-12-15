@@ -849,12 +849,15 @@ Each node exposes four actions and knows nothing about wine:
 
 Each board also shows up in Home Assistant with a **Restart** button, a **Firmware update**
 sensor, and diagnostics for uptime, Wi-Fi signal, the access point it is on, Wi-Fi and API
-disconnects, why it last restarted, the lowest free memory since boot, whether its LED rail is
-powered (**LED power**) and an **LED current estimate** for its rows.
+disconnects, why it last restarted, the lowest free memory since boot, whether any row is
+requesting its LED rail (**LED power requested**: the request, not the relay itself) and an
+**LED current estimate** for its rows (a software calculation, not a measurement).
 
 The row lights stay yours to control from Home Assistant, but each strand has a current limit
-(ESPHome's `power_estimation`), so a colour picked by hand is dimmed when it would draw more than
-the strand's share of the supply. The rack's own colours are never dimmed. See
+(ESPHome's `power_estimation`), so a colour picked by hand is dimmed when its estimated draw would
+pass the strand's limit. The rack's own colours are never dimmed. The limit keeps each board's
+feed inside its fuse by estimate; it does not cap the three boards together at the shared 16 A
+supply until the strips have been measured. See
 [HARDWARE.md, "Current limit"](examples/HARDWARE.md#current-limit) for the numbers and how to
 calibrate them. Every way a row lights, by hand included, also switches the board's LED relay
 on, through ESPHome's `power_supply`.
