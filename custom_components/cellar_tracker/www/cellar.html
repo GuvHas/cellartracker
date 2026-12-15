@@ -6,12 +6,13 @@
 <title>Wine Cellar</title>
 <style>
     :root {
+        color-scheme: light;
         --app-bg: #ffffff;
         --card-bg: #f5f5f5;
         --card-raised: #ffffff;
         --input-bg: #ffffff;
         --text-primary: #212121;
-        --text-secondary: #757575;
+        --text-secondary: #6b6b6b;
         --divider: #e0e0e0;
         --accent-color: #03a9f4;
         --accent-contrast: #ffffff;
@@ -22,6 +23,8 @@
         --status-amber: #ef6c00;
         --status-red: #d32f2f;
         --status-grey: #9e9e9e;
+        /* The locator: gold, which no drinking-window colour is. */
+        --locate: #c79100;
 
         /* Tap targets. Home Assistant's own rows sit at 48px and the Companion
            app is used one-handed, so nothing interactive goes below this. */
@@ -29,8 +32,32 @@
         --radius: 12px;
     }
 
+    /* Dark: Home Assistant's own theme when the page is in its frame (the
+       script sets data-theme from it), the system's otherwise. The two blocks
+       are the same palette; CSS has no way to share it between a selector and
+       a media query. */
+    :root[data-theme="dark"] {
+        color-scheme: dark;
+        --app-bg: #111111;
+        --card-bg: #1c1c1c;
+        --card-raised: #242424;
+        --input-bg: #2c2c2c;
+        --text-primary: #e1e1e1;
+        --text-secondary: #b0b0b0;
+        --divider: #3a3a3a;
+        --accent-color: #29b6f6;
+        --accent-contrast: #06232e;
+        --row-hover: #292929;
+        --track: #3a3a3a;
+        --status-green: #66bb6a;
+        --status-amber: #ffa726;
+        --status-red: #ef5350;
+        --status-grey: #8a8a8a;
+        --locate: #ffd54f;
+    }
     @media (prefers-color-scheme: dark) {
-        :root {
+        :root:not([data-theme="light"]) {
+            color-scheme: dark;
             --app-bg: #111111;
             --card-bg: #1c1c1c;
             --card-raised: #242424;
@@ -42,15 +69,16 @@
             --accent-contrast: #06232e;
             --row-hover: #292929;
             --track: #3a3a3a;
-
             --status-green: #66bb6a;
             --status-amber: #ffa726;
             --status-red: #ef5350;
             --status-grey: #8a8a8a;
+            --locate: #ffd54f;
         }
     }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
     body {
         font-family: 'Roboto', 'Segoe UI', Helvetica, Arial, sans-serif;
@@ -65,9 +93,82 @@
         overflow-x: clip;
     }
 
+    button { font: inherit; }
+    button:focus-visible, select:focus-visible, a:focus-visible {
+        outline: 2px solid var(--accent-color);
+        outline-offset: 2px;
+    }
+
+    /* ---------------------------------------------------------------- *
+     * What each rack is showing. Above the controls, not stuck to the
+     * top: it is the first thing you see, and scrolls away with the page.
+     * ---------------------------------------------------------------- */
+    #rack-status-card {
+        background-color: var(--card-bg);
+        border-radius: var(--radius);
+        padding: 4px 12px;
+        margin-bottom: 8px;
+    }
+    #rack-status { display: flex; flex-direction: column; }
+    .rack-status {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 44px;
+        padding: 6px 0;
+    }
+    .rack-status + .rack-status { border-top: 1px solid var(--divider); }
+    .status-dot {
+        flex: 0 0 10px;
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background-color: var(--status-grey);
+    }
+    .rack-status[data-state="overview"] .status-dot { background-color: var(--status-green); }
+    .rack-status[data-state="highlight"] .status-dot { background-color: var(--accent-color); }
+    .rack-status[data-state="locate"] .status-dot { background-color: var(--locate); }
+    .rack-status[data-state="manual"] .status-dot { background-color: var(--status-amber); }
+    .rack-status[data-state="off"] .status-dot {
+        background-color: transparent;
+        border: 2px solid var(--status-grey);
+    }
+    .status-text {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0 8px;
+        font-size: 0.875rem;
+    }
+    .status-text strong { font-weight: 600; }
+    .status-label { font-weight: 500; }
+    .status-detail {
+        flex: 1 0 100%;
+        color: var(--text-secondary);
+        font-size: 0.8125rem;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+    }
+    .status-detail:empty { display: none; }
+    .rack-status[data-state="locate"] .status-label { color: var(--text-primary); }
+    .back-auto {
+        flex: 0 0 auto;
+        min-height: 40px;
+        padding: 0 12px;
+        color: var(--text-primary);
+        background-color: var(--input-bg);
+        border: 1px solid var(--status-amber);
+        border-radius: 8px;
+        cursor: pointer;
+        font-size: 0.8125rem;
+    }
+
     /* ---------------------------------------------------------------- *
      * Controls: sticky, because a 150-bottle list is a long scroll and
-     * losing the filter row at the top of it is what made this painful.
+     * losing the filter row - or the Lights off button - at the top of it
+     * is what made this painful.
      * ---------------------------------------------------------------- */
     #controls {
         position: sticky;
@@ -78,13 +179,8 @@
         margin-bottom: 4px;
     }
 
-    /* The search box, and the Light racks switch beside it as one square
-       button: as a labelled chip on the sort row it made that row wider
-       than a phone with large text. */
-    #searchbar { display: flex; gap: 8px; }
     input#search {
-        flex: 1 1 auto;
-        min-width: 0;
+        display: block;
         width: 100%;
         height: var(--touch);
         padding: 0 14px;
@@ -102,7 +198,7 @@
     }
 
     /* Chips scroll sideways rather than wrapping: one predictable row, and
-       the fourth chip stays reachable on a narrow phone. */
+       the last chip stays reachable on a narrow phone. */
     #chips {
         display: flex;
         gap: 8px;
@@ -120,7 +216,6 @@
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        font: inherit;
         font-size: 0.875rem;
         color: var(--text-primary);
         background-color: var(--card-bg);
@@ -141,49 +236,144 @@
         font-size: 0.8125rem;
     }
     .chip[aria-pressed="true"] .count { opacity: 0.9; }
+    /* The drinking-window colour beside the words, never instead of them. */
+    .chip .swatch {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        flex: 0 0 10px;
+    }
+    .swatch.state-ready { background-color: var(--status-green); }
+    .swatch.state-urgent { background-color: var(--status-amber); }
+    .swatch.state-past { background-color: var(--status-red); }
+    .swatch.state-aging { background-color: var(--accent-color); }
+    .swatch.state-unknown { background-color: var(--status-grey); }
+    .chip[aria-pressed="true"] .swatch { box-shadow: 0 0 0 2px var(--accent-contrast); }
+
+    /* List | Map on the left, the rack controls on the right. */
+    #toolbar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+    }
+    .segmented {
+        display: inline-flex;
+        flex: 0 0 auto;
+        border: 1px solid var(--divider);
+        border-radius: var(--radius);
+        overflow: hidden;
+    }
+    .segmented button {
+        min-height: 44px;
+        min-width: 56px;
+        padding: 0 12px;
+        border: 0;
+        background-color: var(--card-bg);
+        color: var(--text-primary);
+        cursor: pointer;
+        font-size: 0.875rem;
+    }
+    .segmented button + button { border-left: 1px solid var(--divider); }
+    .segmented button[aria-pressed="true"] {
+        background-color: var(--accent-color);
+        color: var(--accent-contrast);
+        font-weight: 600;
+    }
+    #lighting {
+        margin-left: auto;
+        display: inline-flex;
+        gap: 6px;
+    }
+    .rack-action {
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 10px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        color: var(--text-primary);
+        background-color: var(--card-bg);
+        border: 1px solid var(--divider);
+        border-radius: var(--radius);
+        cursor: pointer;
+        font-size: 0.875rem;
+        white-space: nowrap;
+    }
+    .rack-action svg { width: 22px; height: 22px; flex: 0 0 22px; }
+    /* Labels only where they fit; the icon, the tooltip and the accessible
+       name say the same on a phone. */
+    .rack-action .label { display: none; }
+    #light-racks[aria-pressed="true"] {
+        background-color: var(--accent-color);
+        border-color: var(--accent-color);
+        color: var(--accent-contrast);
+    }
+    .rack-action[data-feedback] { border-color: var(--accent-color); }
+    #lighting-feedback {
+        min-height: 0;
+        font-size: 0.8125rem;
+        color: var(--text-secondary);
+        margin-top: 4px;
+    }
+    #lighting-feedback:empty { display: none; }
 
     #sortbar {
         display: flex;
         align-items: center;
         gap: 8px;
-        margin-top: 8px;
+        margin: 0 0 8px;
         font-size: 0.8125rem;
         color: var(--text-secondary);
     }
     #sortbar label { flex: 0 0 auto; }
-    /* Shown only once the settings say there are LED racks. Coloured like a
-       chip when on, because like the chips it is a state you switch. */
-    #light-racks {
-        flex: 0 0 var(--touch);
-        width: var(--touch);
-        height: var(--touch);
-        padding: 0;
-        justify-content: center;
-        border-radius: var(--radius);
-        color: var(--text-secondary);
+    #sort {
+        /* A select is otherwise as wide as its longest option and refuses
+           to shrink, which pushed the row past the edge of a narrow phone. */
+        flex: 1 1 auto;
+        min-width: 0;
+        max-width: 240px;
+        height: 40px;
+        font: inherit;
+        font-size: 0.8125rem;
+        color: var(--text-primary);
+        background-color: var(--input-bg);
+        border: 1px solid var(--divider);
+        border-radius: 8px;
+        padding: 0 8px;
     }
-    #light-racks svg { width: 24px; height: 24px; }
-    #light-racks[aria-pressed="true"] { color: var(--accent-contrast); }
-    #light-racks[hidden] { display: none; }
-    #map-toggle {
-        flex: 0 0 var(--touch);
-        width: var(--touch);
-        height: var(--touch);
-        padding: 0;
-        justify-content: center;
-        border-radius: var(--radius);
-        color: var(--text-secondary);
+    #direction {
+        flex: 0 0 auto;
+        min-width: 44px;
+        height: 40px;
+        color: var(--text-primary);
+        background-color: var(--input-bg);
+        border: 1px solid var(--divider);
+        border-radius: 8px;
+        cursor: pointer;
     }
-    #map-toggle svg { width: 24px; height: 24px; }
-    #map-toggle[aria-pressed="true"] { color: var(--accent-contrast); }
-    #map-toggle[hidden] { display: none; }
 
     /* ---------------------------------------------------------------- *
      * The rack map: each rack as the grid of bins it is, coloured the way
      * its LEDs are. Tap a bin to see what is in it and light it.
      * ---------------------------------------------------------------- */
+    #map-tools {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 8px;
+    }
+    #map-racks { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+    #map-racks::-webkit-scrollbar { display: none; }
+    #map-zoom { margin-left: auto; }
+    #map-zoom[aria-pressed="true"] {
+        background-color: var(--accent-color);
+        border-color: var(--accent-color);
+        color: var(--accent-contrast);
+    }
     #rack-map { margin-bottom: 12px; }
-    #rack-map[hidden] { display: none; }
     .rack {
         background-color: var(--card-bg);
         border-radius: var(--radius);
@@ -205,6 +395,22 @@
         color: var(--text-secondary);
         font-variant-numeric: tabular-nums;
     }
+    /* Zoomed: every bin a thumb wide, and the rack scrolls sideways inside
+       its card. The row letters stay put while it does. */
+    .rack-grid.zoomed {
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        padding: 4px 2px 6px;
+        grid-auto-rows: 44px;
+        font-size: 0.75rem;
+    }
+    .rack-grid.zoomed .axis.row-axis {
+        position: sticky;
+        left: 0;
+        z-index: 2;
+        background-color: var(--card-bg);
+    }
+    .rack-grid.zoomed .axis.col-axis { height: 18px; }
     .rack-grid .axis {
         display: flex;
         align-items: center;
@@ -219,23 +425,46 @@
         border-radius: 4px;
         background-color: transparent;
         cursor: pointer;
+        position: relative;
     }
+    .rack-grid.zoomed .cell { aspect-ratio: auto; width: 44px; height: 44px; border-radius: 6px; }
     .cell:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 1px; }
-    .cell.gap { visibility: hidden; cursor: default; }
+    /* Not a bin on this rack: drawn, so the shape reads, but hatched and
+       untappable. */
+    .cell.gap {
+        cursor: default;
+        border-style: dotted;
+        background: repeating-linear-gradient(
+            45deg, var(--track) 0 2px, transparent 2px 6px);
+    }
     .cell.state-past { background-color: var(--status-red); border-color: var(--status-red); }
     .cell.state-urgent { background-color: var(--status-amber); border-color: var(--status-amber); }
     .cell.state-ready { background-color: var(--status-green); border-color: var(--status-green); }
     .cell.state-aging { background-color: var(--accent-color); border-color: var(--accent-color); }
     .cell.state-unknown { background-color: var(--status-grey); border-color: var(--status-grey); }
-    /* Holds bottles, none of them in the list on screen: dark on the rack. */
+    /* Holds bottles, none of them in the list on screen: dark on the rack.
+       Drawn in its own colour, faint and dashed, so you still see what is
+       there. */
     .cell.state-other {
         background-color: var(--track);
         border-color: var(--text-secondary);
         border-style: dashed;
     }
+    .cell.state-other.was-past { background-color: color-mix(in srgb, var(--status-red) 28%, transparent); }
+    .cell.state-other.was-urgent { background-color: color-mix(in srgb, var(--status-amber) 28%, transparent); }
+    .cell.state-other.was-ready { background-color: color-mix(in srgb, var(--status-green) 28%, transparent); }
+    .cell.state-other.was-aging { background-color: color-mix(in srgb, var(--accent-color) 28%, transparent); }
+    .cell.state-other.was-unknown { background-color: color-mix(in srgb, var(--status-grey) 28%, transparent); }
     .cell[aria-pressed="true"] {
         outline: 2px solid var(--text-primary);
         outline-offset: 1px;
+    }
+    /* The bin lit on the rack: a gold double ring, which breathes with the
+       board's own two-second pulse where motion is welcome. */
+    .cell.located {
+        outline: 3px double var(--locate);
+        outline-offset: 2px;
+        z-index: 1;
     }
     .legend {
         display: flex;
@@ -246,35 +475,11 @@
         color: var(--text-secondary);
     }
     .legend span { display: inline-flex; align-items: center; gap: 4px; }
-    .legend .cell { width: 12px; cursor: default; }
+    .legend .cell { width: 12px; height: 12px; cursor: default; }
+    .legend .cell.located { outline-width: 2px; outline-style: solid; outline-offset: 1px; }
     .bin-detail { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
     .bin-detail h3 { margin: 0; font-size: 0.875rem; font-weight: 600; }
     .bin-detail p { margin: 0; font-size: 0.8125rem; color: var(--text-secondary); }
-    #sort {
-        /* A select is otherwise as wide as its longest option and refuses
-           to shrink, which pushed the row past the edge of a narrow phone. */
-        flex: 1 1 auto;
-        min-width: 0;
-        height: 36px;
-        font: inherit;
-        font-size: 0.8125rem;
-        color: var(--text-primary);
-        background-color: var(--input-bg);
-        border: 1px solid var(--divider);
-        border-radius: 8px;
-        padding: 0 8px;
-    }
-    #direction {
-        flex: 0 0 auto;
-        min-width: 40px;
-        height: 36px;
-        font: inherit;
-        color: var(--text-primary);
-        background-color: var(--input-bg);
-        border: 1px solid var(--divider);
-        border-radius: 8px;
-        cursor: pointer;
-    }
 
     /* ---------------------------------------------------------------- *
      * The list
@@ -299,7 +504,6 @@
         width: 100%;
         min-height: var(--touch);
         padding: 10px 12px;
-        font: inherit;
         color: inherit;
         background: none;
         border: 0;
@@ -326,8 +530,9 @@
     .meta {
         grid-column: 1 / -1;
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 8px;
+        gap: 0 8px;
         font-size: 0.8125rem;
         color: var(--text-secondary);
     }
@@ -376,16 +581,25 @@
         border-top: 1px solid var(--divider);
         font-size: 0.8125rem;
     }
-    .facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 8px 0 12px; }
+    .facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 10px 0 12px; }
     .facts dt { color: var(--text-secondary); }
-    .facts dd { margin: 0; font-variant-numeric: tabular-nums; }
+    .facts dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .facts dd.lit { color: var(--text-primary); font-weight: 600; }
+    .facts dd.lit::before {
+        content: '';
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        margin-right: 6px;
+        border-radius: 50%;
+        background-color: var(--locate);
+    }
     .actions { display: flex; flex-wrap: wrap; gap: 8px; }
     .action {
-        min-height: 40px;
+        min-height: 44px;
         padding: 0 14px;
         display: inline-flex;
         align-items: center;
-        font: inherit;
         font-size: 0.8125rem;
         color: var(--text-primary);
         background-color: var(--input-bg);
@@ -395,8 +609,23 @@
         text-decoration: none;
     }
     .action:hover { border-color: var(--accent-color); color: var(--accent-color); }
+    .action.primary {
+        background-color: var(--accent-color);
+        border-color: var(--accent-color);
+        color: var(--accent-contrast);
+        font-weight: 600;
+    }
+    .action.primary:hover { color: var(--accent-contrast); filter: brightness(1.05); }
 
     #status { padding: 32px 12px; text-align: center; color: var(--text-secondary); }
+
+    /* Wider than a phone: the rack controls get their words back. */
+    @media (min-width: 600px) {
+        .rack-action .label { display: inline; }
+        #rack-status { flex-direction: row; flex-wrap: wrap; gap: 0 24px; }
+        .rack-status { flex: 1 1 260px; }
+        .rack-status + .rack-status { border-top: 0; }
+    }
 
     /* Desktop earns one dense line per bottle: the four blocks sit side by
        side rather than stacking, so a screenful shows twice as many. Each is
@@ -417,32 +646,30 @@
     }
 
     @media (prefers-reduced-motion: no-preference) {
-        .chip, .summary, .action { transition: background-color .15s, border-color .15s, color .15s; }
+        .chip, .summary, .action, .rack-action, .segmented button {
+            transition: background-color .15s, border-color .15s, color .15s;
+        }
+        .cell.located { animation: locate-breathe 2s ease-in-out infinite; }
+        @keyframes locate-breathe {
+            0%, 100% { outline-color: var(--locate); box-shadow: 0 0 0 0 transparent; }
+            50% {
+                outline-color: color-mix(in srgb, var(--locate) 35%, transparent);
+                box-shadow: 0 0 0 4px color-mix(in srgb, var(--locate) 30%, transparent);
+            }
+        }
     }
 </style>
 </head>
 <body>
 
+<section id="rack-status-card" aria-label="What the racks are showing" hidden>
+    <div id="rack-status" role="status" aria-live="polite"></div>
+</section>
+
 <div id="controls">
-    <div id="searchbar">
-        <input type="text" id="search" placeholder="Search wines, vintage, bin…"
-               autocomplete="off" autocorrect="off" spellcheck="false"
-               aria-label="Search the cellar">
-        <button type="button" id="light-racks" class="chip" aria-pressed="true" hidden
-                aria-label="Light racks"
-                title="Light racks: show the list on the wine racks, and tap a bottle to light its bin">
-            <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
-                <path d="M12 2a7 7 0 0 0-4 12.74V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26A7 7 0 0 0 12 2zm-3 18h6v1a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-1z"/>
-            </svg>
-        </button>
-        <button type="button" id="map-toggle" class="chip" aria-pressed="false" hidden
-                aria-label="Rack map" aria-controls="rack-map"
-                title="Rack map: see the racks bin by bin, and tap a bin to see what is in it">
-            <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
-                <path d="M3 3h8v8H3V3zm2 2v4h4V5H5zm8-2h8v8h-8V3zm2 2v4h4V5h-4zM3 13h8v8H3v-8zm2 2v4h4v-4H5zm8-2h8v8h-8v-8zm2 2v4h4v-4h-4z"/>
-            </svg>
-        </button>
-    </div>
+    <input type="text" id="search" placeholder="Search wines, vintage, bin…"
+           autocomplete="off" autocorrect="off" spellcheck="false"
+           aria-label="Search the cellar">
 
     <!-- Static markup rather than generated: the chips are the page's primary
          navigation, so they paint before any data arrives. Only the counts are
@@ -452,33 +679,82 @@
             All wines <span class="count" data-count="all"></span>
         </button>
         <button type="button" class="chip" data-filter="ready" aria-pressed="false">
+            <span class="swatch state-ready" aria-hidden="true"></span>
             Ready to drink <span class="count" data-count="ready"></span>
         </button>
+        <button type="button" class="chip" data-filter="urgent" aria-pressed="false">
+            <span class="swatch state-urgent" aria-hidden="true"></span>
+            Drink this year <span class="count" data-count="urgent"></span>
+        </button>
         <button type="button" class="chip" data-filter="past" aria-pressed="false">
+            <span class="swatch state-past" aria-hidden="true"></span>
             Past window <span class="count" data-count="past"></span>
         </button>
         <button type="button" class="chip" data-filter="aging" aria-pressed="false">
+            <span class="swatch state-aging" aria-hidden="true"></span>
             Needs aging <span class="count" data-count="aging"></span>
+        </button>
+        <button type="button" class="chip" data-filter="unknown" aria-pressed="false">
+            <span class="swatch state-unknown" aria-hidden="true"></span>
+            No window <span class="count" data-count="unknown"></span>
         </button>
     </div>
 
-    <div id="sortbar">
-        <label for="sort">Sort</label>
-        <select id="sort">
-            <option value="Wine">Wine</option>
-            <option value="Vintage">Vintage</option>
-            <option value="Valuation">Value</option>
-            <option value="EndConsume">Drink by</option>
-            <option value="Bin">Bin</option>
-            <option value="Location">Location</option>
-        </select>
-        <button type="button" id="direction" aria-label="Reverse sort order">▲</button>
+    <div id="toolbar">
+        <div id="view-switch" class="segmented" role="group" aria-label="Show as" hidden>
+            <button type="button" id="view-list" aria-pressed="true">List</button>
+            <button type="button" id="view-map" aria-pressed="false" aria-controls="rack-map">Map</button>
+        </div>
+        <div id="lighting" role="group" aria-label="Rack lighting" hidden>
+            <button type="button" id="overview-racks" class="rack-action"
+                    aria-label="Overview" title="Overview: show the whole cellar on the racks">
+                <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+                    <path d="M3 3h8v8H3V3zm2 2v4h4V5H5zm8-2h8v8h-8V3zm2 2v4h4V5h-4zM3 13h8v8H3v-8zm2 2v4h4v-4H5zm8-2h8v8h-8v-8zm2 2v4h4v-4h-4z"/>
+                </svg>
+                <span class="label">Overview</span>
+            </button>
+            <button type="button" id="lights-off" class="rack-action"
+                    aria-label="Lights off" title="Lights off: turn the racks dark">
+                <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+                    <path d="M12 2a7 7 0 0 0-5.6 11.2l1.4-1.4A5 5 0 0 1 16.2 6.2L17.6 4.8A7 7 0 0 0 12 2zm6.7 4.1-1.4 1.4A5 5 0 0 1 14 14v1h-4v-1l-.3-.3-1.4 1.4.1.2V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26A7 7 0 0 0 18.7 6.1zM9 20h6v1a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-1zM3.7 2.3 2.3 3.7l18 18 1.4-1.4-18-18z"/>
+                </svg>
+                <span class="label">Lights off</span>
+            </button>
+            <button type="button" id="light-racks" class="rack-action" aria-pressed="true"
+                    aria-label="Link lighting"
+                    title="Link lighting: the racks follow the list, and tapping a bottle lights its bin">
+                <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+                    <path d="M10.6 13.4a1 1 0 0 1 0-1.4l3.5-3.5a3 3 0 1 1 4.2 4.2l-2.1 2.1-1.4-1.4 2.1-2.1a1 1 0 1 0-1.4-1.4L12 13.4a1 1 0 0 1-1.4 0zm2.8-2.8a1 1 0 0 1 0 1.4l-3.5 3.5a3 3 0 1 1-4.2-4.2l2.1-2.1 1.4 1.4-2.1 2.1a1 1 0 1 0 1.4 1.4L12 10.6a1 1 0 0 1 1.4 0z"/>
+                </svg>
+                <span class="label">Link lighting</span>
+            </button>
+        </div>
     </div>
+    <div id="lighting-feedback" role="status" aria-live="polite"></div>
 </div>
 
+<div id="map-tools" hidden>
+    <div id="map-racks" role="group" aria-label="Which rack"></div>
+    <button type="button" id="map-zoom" class="chip" aria-pressed="false"
+            title="Zoom: bigger bins, scroll the rack sideways">Zoom</button>
+</div>
 <div id="rack-map" hidden></div>
+
+<div id="sortbar">
+    <label for="sort">Sort</label>
+    <select id="sort">
+        <option value="Wine">Wine</option>
+        <option value="Vintage">Vintage</option>
+        <option value="Valuation">Value</option>
+        <option value="EndConsume">Drink by</option>
+        <option value="Bin">Bin</option>
+        <option value="Location">Location</option>
+    </select>
+    <button type="button" id="direction" aria-label="Reverse sort order">▲</button>
+</div>
 <div id="status" role="status">Loading cellar…</div>
 <div id="list"></div>
+
 
 <script>
     // ------------------------------------------------------------------
@@ -567,23 +843,34 @@
         return tokens.every((token) => haystack.indexOf(token) !== -1);
     }
 
+    // One count per chip. "Drink this year" is the last year of a window, so
+    // it is also counted under Ready, as the sensors count it; the other
+    // states are each bottle's one state, "unknown" being the No window chip.
     function filterCounts(wines, year) {
-        const counts = { all: wines.length, ready: 0, past: 0, aging: 0 };
+        const counts = { all: wines.length, ready: 0, urgent: 0, past: 0, aging: 0, unknown: 0 };
         wines.forEach((wine) => {
             const state = drinkWindowState(wine, year);
             if (state in counts) counts[state] += 1;
+            if (isUrgent(wine, year)) counts.urgent += 1;
         });
         return counts;
+    }
+
+    const CHIP_FILTERS = ['ready', 'urgent', 'past', 'aging', 'unknown'];
+
+    function inFilter(wine, filter, year) {
+        if (filter === 'urgent') return isUrgent(wine, year);
+        return drinkWindowState(wine, year) === filter;
     }
 
     function selectWines(wines, options) {
         const filter = (options && options.filter) || 'all';
         const term = (options && options.term) || '';
         const year = (options && options.year) || new Date().getFullYear();
-        const wanted = ['ready', 'past', 'aging'].indexOf(filter) === -1 ? null : filter;
+        const wanted = CHIP_FILTERS.indexOf(filter) === -1 ? null : filter;
 
         return wines.filter((wine) => {
-            if (wanted && drinkWindowState(wine, year) !== wanted) return false;
+            if (wanted && !inFilter(wine, wanted, year)) return false;
             return matchesSearch(wine, term);
         });
     }
@@ -650,7 +937,9 @@
     // One rack as cells, row-major, the same envelope the boards paint.
     // `shown` is the list on screen, or null for all of it: a bin whose
     // bottles are all outside it is 'other', which is a dark bin on the rack
-    // while that list is highlighted there.
+    // while that list is highlighted there. `fullState` is what the bin shows
+    // with no list at all, so the map can draw a filtered-out bin in its own
+    // colour, dimmed, rather than as a blank.
     function rackCells(wines, shape, year, shown) {
         const missing = new Set((shape.missing || []).map((cell) => cell[0] + ',' + cell[1]));
         const cells = [];
@@ -662,7 +951,9 @@
                     exists: !missing.has(row + ',' + col),
                     bottles: [],
                     rank: 0,
+                    fullRank: 0,
                     state: 'empty',
+                    fullState: 'empty',
                 });
             }
         }
@@ -674,13 +965,50 @@
             const cell = cells[at[0] * shape.cols + at[1]];
             if (!cell.exists) return;
             cell.bottles.push(wine);
+            cell.fullRank = Math.max(cell.fullRank, wineRank(wine, year));
             if (!shown || shown.has(wine)) cell.rank = Math.max(cell.rank, wineRank(wine, year));
         });
         cells.forEach((cell) => {
             if (cell.rank > 0) cell.state = RANK_STATE[cell.rank];
             else if (cell.bottles.length > 0) cell.state = 'other';
+            cell.fullState = RANK_STATE[cell.fullRank];
         });
         return cells;
+    }
+
+    // A countdown as minutes and seconds: 102 is "1:42".
+    function formatRemaining(seconds) {
+        const whole = Math.max(0, Math.ceil(Number(seconds) || 0));
+        const minutes = Math.floor(whole / 60);
+        const rest = whole % 60;
+        return minutes + ':' + (rest < 10 ? '0' : '') + rest;
+    }
+
+    function binsLit(count) {
+        if (count == null) return '';
+        return count + (count === 1 ? ' bin lit' : ' bins lit');
+    }
+
+    // One rack's lighting, from /api/cellartracker/lighting, as the two
+    // lines the status panel shows. `secondsLeft` is what is left of a
+    // locate's hold now, or null for one held until something else changes
+    // the rack.
+    function lightingSummary(rack, secondsLeft) {
+        const state = rack && rack.state;
+        if (state === 'off') return { label: 'Off', detail: '' };
+        if (state === 'overview') return { label: 'Overview', detail: binsLit(rack.lit_bins) };
+        if (state === 'highlight') return { label: 'Filtered', detail: binsLit(rack.lit_bins) };
+        if (state === 'manual') return { label: 'Manual control', detail: 'Rows set by hand' };
+        if (state === 'locate') {
+            const bottles = Array.isArray(rack.bottles) ? rack.bottles : [];
+            const what = bottles.length === 0
+                ? 'Empty bin'
+                : bottles.map((b) => (b.vintage ? b.vintage + ' ' : '') + (b.wine || 'Unknown'))
+                    .join(', ');
+            const left = secondsLeft == null ? 'held' : formatRemaining(secondsLeft) + ' left';
+            return { label: 'Locating ' + (rack.bin || ''), detail: what + ' · ' + left };
+        }
+        return { label: 'Unknown', detail: '' };
     }
 
     // The wine's page, in the form CellarTracker's own app shares. The classic
@@ -871,14 +1199,22 @@
         throw new Error('Could not load data (HTTP ' + response.status + ').');
     }
 
-    // Runs one of the integration's actions with the same session the reads
-    // use. Resolves to whether Home Assistant accepted it.
-    function callService(service, data) {
-        return authedFetch('/api/services/cellar_tracker/' + service, {
+    // Runs a Home Assistant action with the same session the reads use.
+    // Resolves to whether Home Assistant accepted it.
+    function callAction(domain, service, data) {
+        return authedFetch('/api/services/' + domain + '/' + service, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(data || {}),
         }).then((response) => response.ok, () => false);
+    }
+
+    // One of the integration's own actions. Anything that changes the racks
+    // is followed by a fresh read of what they are showing.
+    function callService(service, data) {
+        const done = callAction('cellar_tracker', service, data);
+        if (service !== 'get_wine_by_bin' && service !== 'refresh') lightingSoon();
+        return done;
     }
 
     // What the user has chosen. Held apart from the data so a refresh replaces
@@ -892,21 +1228,54 @@
     let ledRacks = [];
     // Their shapes, for the map. Empty without the LED racks option.
     let rackShapes = [];
+    // What the page remembers between visits. Only how you look at the
+    // cellar: nothing remembered here ever asks the racks for anything.
+    function remembered(key) {
+        try {
+            return localStorage.getItem(key);
+        } catch (e) {
+            return null; // storage unavailable: the defaults
+        }
+    }
+    function remember(key, value) {
+        try {
+            localStorage.setItem(key, value);
+        } catch (e) { /* storage unavailable: the choice lasts this visit */ }
+    }
+    // The map is a view of its own; "open" is what earlier pages stored
+    // when it sat above the list, and still means the map.
     const RACK_MAP_KEY = 'cellartracker_rack_map';
-    let mapOpen = false;
-    try {
-        mapOpen = localStorage.getItem(RACK_MAP_KEY) === 'open';
-    } catch (e) { /* storage unavailable: start closed */ }
+    let mapOpen = remembered(RACK_MAP_KEY) === 'open';
+    // One rack on the map, or 'all'. Checked against the racks once the
+    // settings arrive.
+    const MAP_RACK_KEY = 'cellartracker_map_rack';
+    let mapRack = remembered(MAP_RACK_KEY) || 'all';
+    // Zoomed bins are a thumb wide and the rack scrolls sideways. A phone
+    // starts zoomed, since rack 1's thirteen columns leave a fitted bin
+    // narrower than a fingertip; anything wider starts fitted.
+    const MAP_ZOOM_KEY = 'cellartracker_map_zoom';
+    const zoomStored = remembered(MAP_ZOOM_KEY);
+    let mapZoom = zoomStored === null ? (window.innerWidth || 1024) < 600 : zoomStored === 'zoom';
+    // The bin last scrolled to, so a poll does not pull the map back to it.
+    let mapScrolledTo = null;
     // The bin last tapped on the map, kept across redraws.
     let mapPick = null;
     // The bin to hand focus back to after a redraw, and its new button.
     let mapFocus = null;
     let mapFocusButton = null;
+    // Link lighting: the racks follow the list, and opening a bottle lights
+    // its bin. Off, the page lights nothing unless a button says so.
     const LIGHT_RACKS_KEY = 'cellartracker_light_racks';
-    let lightRacks = true;
-    try {
-        lightRacks = localStorage.getItem(LIGHT_RACKS_KEY) !== 'off';
-    } catch (e) { /* storage unavailable: keep the default */ }
+    let lightRacks = remembered(LIGHT_RACKS_KEY) !== 'off';
+
+    // What each rack is showing, from /api/cellartracker/lighting: null
+    // until it answers, and for an integration too old to have it.
+    let rackLighting = null;
+    // When it answered, by this page's clock, to count a locate down from.
+    let lightingAt = 0;
+    let lightingPoll = null;
+    let lightingTick = null;
+    const LIGHTING_POLL_MS = 5000;
 
     const STATE_LABEL = {
         ready: 'Ready', past: 'Past window', aging: 'Needs aging', unknown: 'No window',
@@ -953,6 +1322,43 @@
         return row;
     }
 
+    // The drawer's one line on what to do with the bottle, in words, so the
+    // colour is never the only way to tell.
+    function drinkingNote(wine) {
+        const state = drinkWindowState(wine, currentYear);
+        const end = wine.EndConsume;
+        if (isUrgent(wine, currentYear)) return 'Drink this year';
+        if (state === 'ready') {
+            if (!end) return 'Ready';
+            const left = end - currentYear;
+            return 'Ready, ' + left + (left === 1 ? ' more year' : ' more years');
+        }
+        if (state === 'past') return 'Past window, since ' + (end + 1);
+        if (state === 'aging') return 'Needs aging, opens ' + wine.BeginConsume;
+        return 'No window recorded';
+    }
+
+    // The located bin, by rack, from the last read of the lighting.
+    function locatedBins() {
+        const found = {};
+        (rackLighting || []).forEach((rack) => {
+            if (rack && rack.state === 'locate' && rack.bin) {
+                found[locationKey(rack.location)] = String(rack.bin).toUpperCase();
+            }
+        });
+        return found;
+    }
+
+    function binName(value) {
+        const at = parseBin(value);
+        return at ? ROW_LETTERS[at[0]] + (at[1] + 1) : null;
+    }
+
+    function isLitNow(wine) {
+        const bin = locatedBins()[locationKey(wine.Location)];
+        return Boolean(bin) && bin === binName(wine.Bin);
+    }
+
     function buildDrawer(wine) {
         const drawer = element('div', 'drawer');
 
@@ -960,18 +1366,33 @@
         const rows = [
             ['Location', wine.Location],
             ['Bin', wine.Bin],
-            ['Barcode', wine.Barcode],
+            ['Drinking', drinkingNote(wine)],
             ['Drink window', yearsLabel(wine) || 'Not recorded'],
             ['Value', formatPrice(wine.Valuation)],
+            ['Barcode', wine.Barcode],
         ];
         rows.forEach(([label, value]) => {
             if (isBlank(value)) return;
             facts.appendChild(element('dt', null, label));
             facts.appendChild(element('dd', null, String(value)));
         });
+        if (isLitNow(wine)) {
+            facts.appendChild(element('dt', null, 'On the rack'));
+            facts.appendChild(element('dd', 'lit', 'Lit now'));
+        }
         drawer.appendChild(facts);
 
         const actions = element('div', 'actions');
+        // Lighting the bin first: it is what you came to the rack for.
+        if (isOnRack(wine, ledRacks)) {
+            const light = element('button', 'action primary', 'Show on rack');
+            light.type = 'button';
+            light.addEventListener('click', (event) => {
+                event.stopPropagation();
+                locate(wine, light);
+            });
+            actions.appendChild(light);
+        }
         if (!isBlank(wine.Bin)) {
             const copy = element('button', 'action', 'Copy bin');
             copy.type = 'button';
@@ -980,15 +1401,6 @@
                 copyText(String(wine.Bin), copy, 'Copy bin');
             });
             actions.appendChild(copy);
-        }
-        if (isOnRack(wine, ledRacks)) {
-            const light = element('button', 'action', 'Show on rack');
-            light.type = 'button';
-            light.addEventListener('click', (event) => {
-                event.stopPropagation();
-                locate(wine, light);
-            });
-            actions.appendChild(light);
         }
         if (wine.iWine) {
             const open = element('a', 'action', 'Open in CellarTracker');
@@ -1092,6 +1504,152 @@
         }, 600);
     }
 
+    // ------------------------------------------------------------------
+    // What the racks are showing, and the buttons that change it
+    // ------------------------------------------------------------------
+    // A timer that never keeps node's test harness alive; in a browser
+    // setTimeout returns a number and this is plain setTimeout.
+    function quietTimeout(fn, ms) {
+        const timer = setTimeout(fn, ms);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+        return timer;
+    }
+
+    // Home Assistant's light or dark theme, when the page sits in its frame.
+    // Outside it, the system's, through the stylesheet's media query.
+    function applyTheme() {
+        let dark = null;
+        try {
+            const themes = window.parent?.document?.querySelector('home-assistant')?.hass?.themes;
+            if (themes && typeof themes.darkMode === 'boolean') dark = themes.darkMode;
+        } catch (e) { /* cross-origin or not embedded */ }
+        const root = document.documentElement;
+        if (!root) return;
+        if (dark === null) root.removeAttribute('data-theme');
+        else root.setAttribute('data-theme', dark ? 'dark' : 'light');
+    }
+
+    function secondsLeft(rack) {
+        if (rack.seconds_left == null) return null;
+        return Math.max(0, rack.seconds_left - (Date.now() - lightingAt) / 1000);
+    }
+
+    function buildStatusRow(rack) {
+        const row = element('div', 'rack-status');
+        row.setAttribute('data-state', String(rack.state || 'unknown'));
+        const dot = element('span', 'status-dot');
+        dot.setAttribute('aria-hidden', 'true');
+        row.appendChild(dot);
+        const summary = lightingSummary(rack, secondsLeft(rack));
+        const text = element('div', 'status-text');
+        text.appendChild(element('strong', null, String(rack.location || '')));
+        text.appendChild(element('span', 'status-label', summary.label));
+        text.appendChild(element('span', 'status-detail', summary.detail));
+        row.appendChild(text);
+        if (rack.state === 'manual' && rack.manual_switch) {
+            // The rack's own switch, found by the integration whatever it
+            // has been renamed to: turning it off repaints the rack.
+            const back = element('button', 'back-auto', 'Back to automatic');
+            back.type = 'button';
+            back.title = 'Turn ' + rack.location + "'s Manual control off";
+            back.addEventListener('click', () => {
+                callAction('switch', 'turn_off', { entity_id: String(rack.manual_switch) })
+                    .then((ok) => {
+                        if (!ok) feedback(back, 'Could not switch it back');
+                        lightingSoon();
+                    });
+            });
+            row.appendChild(back);
+        }
+        return row;
+    }
+
+    function renderLighting() {
+        const card = document.getElementById('rack-status-card');
+        const list = document.getElementById('rack-status');
+        const racks = ledRacks.length === 0 ? [] : rackLighting || [];
+        if (list) list.replaceChildren(...racks.map(buildStatusRow));
+        if (card) card.hidden = racks.length === 0;
+        // A running locator counts down on screen, and the panel is read
+        // again the moment it should have ended.
+        clearTimeout(lightingTick);
+        const timed = racks.filter((rack) => rack.state === 'locate' && rack.seconds_left != null);
+        if (timed.length === 0) return;
+        if (timed.some((rack) => secondsLeft(rack) <= 0)) {
+            lightingTick = quietTimeout(refreshLighting, 1000);
+        } else {
+            lightingTick = quietTimeout(renderLighting, 1000);
+        }
+    }
+
+    // Read what the racks are showing, then again every few seconds while
+    // the page is on screen. Reading never asks the racks for anything.
+    function refreshLighting() {
+        clearTimeout(lightingPoll);
+        if (ledRacks.length === 0) return Promise.resolve();
+        return fetchJson('lighting')
+            .then((data) => {
+                rackLighting = Array.isArray(data && data.racks) ? data.racks : [];
+                lightingAt = Date.now();
+            }, () => {
+                // An integration from before 0.0.44 has no such endpoint:
+                // the buttons still work, there is just nothing to show.
+                rackLighting = null;
+            })
+            .then(() => {
+                applyTheme();
+                renderLighting();
+                followLocated();
+                lightingPoll = quietTimeout(pollLighting, LIGHTING_POLL_MS);
+            });
+    }
+
+    function pollLighting() {
+        if (document.hidden) {
+            lightingPoll = quietTimeout(pollLighting, LIGHTING_POLL_MS);
+            return;
+        }
+        refreshLighting();
+    }
+
+    // Soon after a request, once the rack's automation has had a moment.
+    function lightingSoon() {
+        clearTimeout(lightingPoll);
+        lightingPoll = quietTimeout(refreshLighting, 600);
+    }
+
+    // A button says how it went, on itself and in words for a screen reader.
+    function feedback(button, message) {
+        const line = document.getElementById('lighting-feedback');
+        if (button) button.setAttribute('data-feedback', message);
+        if (line) line.textContent = message;
+        quietTimeout(() => {
+            if (button) button.removeAttribute('data-feedback');
+            if (line && line.textContent === message) line.textContent = '';
+        }, 2500);
+    }
+
+    // Overview and Lights off are explicit: they work with lighting linked
+    // or not, and a list update still waiting to be sent is dropped, so it
+    // cannot land on top of what was asked for.
+    function rackButton(button, service, done) {
+        clearTimeout(rackTimer);
+        return callService(service, {}).then((ok) => {
+            feedback(button, ok ? done : 'Could not reach Home Assistant');
+            return ok;
+        });
+    }
+
+    // Draw the map again when the located bin changes, and bring it into
+    // view on a zoomed rack.
+    let locatedKey = '';
+    function followLocated() {
+        const key = JSON.stringify(locatedBins());
+        if (key === locatedKey) return;
+        locatedKey = key;
+        if (mapOpen) renderMap();
+    }
+
     function buildBottle(wine) {
         const card = element('div', 'bottle');
         card.setAttribute('data-open', 'false');
@@ -1137,13 +1695,15 @@
     const MAP_LABEL = {
         past: 'Past window', urgent: 'Drink this year', ready: 'Ready',
         aging: 'Needs aging', unknown: 'No window', other: 'Not in the list', empty: 'Empty',
+        located: 'Lit now', gap: 'No bin',
     };
 
-    function cellLabel(shape, cell) {
+    function cellLabel(shape, cell, located) {
         const count = cell.bottles.length;
         return shape.location + ' ' + cell.bin + ': '
             + (count === 0 ? 'empty' : count + (count === 1 ? ' bottle, ' : ' bottles, ')
-                + MAP_LABEL[cell.state].toLowerCase());
+                + MAP_LABEL[cell.state].toLowerCase())
+            + (located ? ', lit now' : '');
     }
 
     function pickBin(shape, cell) {
@@ -1170,30 +1730,47 @@
             bottles + (bottles === 1 ? ' bottle' : ' bottles')));
         section.appendChild(heading);
 
-        const grid = element('div', 'rack-grid');
-        grid.style.gridTemplateColumns = 'auto repeat(' + shape.cols + ', minmax(0, 1fr))';
-        // Every rack at one bin size, so a 7-wide rack sits beside a 13-wide
-        // one as it does in the cellar, and never more than 36px a bin: on a
-        // desktop it should not turn into dinner plates.
-        grid.style.width = 'calc((100% - 24px) * ' + shape.cols + ' / ' + widest + ' + 24px)';
-        grid.style.maxWidth = (24 + shape.cols * 39) + 'px';
+        const grid = element('div', mapZoom ? 'rack-grid zoomed' : 'rack-grid');
+        if (mapZoom) {
+            // A thumb per bin; the card scrolls sideways when the rack is
+            // wider than the screen.
+            grid.style.gridTemplateColumns = '28px repeat(' + shape.cols + ', 44px)';
+        } else {
+            grid.style.gridTemplateColumns = 'auto repeat(' + shape.cols + ', minmax(0, 1fr))';
+            // Every rack at one bin size, so a 7-wide rack sits beside a
+            // 13-wide one as it does in the cellar, and never more than 36px
+            // a bin: on a desktop it should not turn into dinner plates.
+            grid.style.width = 'calc((100% - 24px) * ' + shape.cols + ' / ' + widest + ' + 24px)';
+            grid.style.maxWidth = (24 + shape.cols * 39) + 'px';
+        }
         grid.setAttribute('role', 'group');
         grid.setAttribute('aria-label', shape.location);
-        grid.appendChild(element('span', 'axis'));
+        grid.appendChild(element('span', 'axis row-axis'));
         for (let col = 0; col < shape.cols; col += 1) {
-            grid.appendChild(element('span', 'axis', String(col + 1)));
+            grid.appendChild(element('span', 'axis col-axis', String(col + 1)));
         }
+        const lit = locatedBins()[locationKey(shape.location)] || null;
         let picked = null;
         cells.forEach((cell) => {
-            if (cell.col === 0) grid.appendChild(element('span', 'axis', ROW_LETTERS[cell.row]));
-            const button = element('button', 'cell state-' + cell.state);
+            if (cell.col === 0) {
+                grid.appendChild(element('span', 'axis row-axis', ROW_LETTERS[cell.row]));
+            }
+            const button = element('button', 'cell state-' + cell.state
+                + (cell.state === 'other' ? ' was-' + cell.fullState : ''));
             button.type = 'button';
             if (!cell.exists) {
+                // Drawn, so the rack's shape reads, but not a bin.
                 button.className = 'cell gap';
                 button.disabled = true;
-                button.setAttribute('aria-hidden', 'true');
+                button.title = shape.location + ' ' + cell.bin + ': no bin here';
+                button.setAttribute('aria-label', button.title);
                 grid.appendChild(button);
                 return;
+            }
+            const located = lit === cell.bin;
+            if (located) {
+                button.classList.add('located');
+                locatedButton = button;
             }
             const isPick = mapPick && mapPick.location === shape.location
                 && mapPick.bin === cell.bin;
@@ -1202,8 +1779,8 @@
                 mapFocusButton = button;
             }
             button.setAttribute('aria-pressed', isPick ? 'true' : 'false');
-            button.setAttribute('aria-label', cellLabel(shape, cell));
-            button.title = cellLabel(shape, cell);
+            button.setAttribute('aria-label', cellLabel(shape, cell, located));
+            button.title = cellLabel(shape, cell, located);
             button.addEventListener('click', () => pickBin(shape, cell));
             grid.appendChild(button);
         });
@@ -1224,9 +1801,11 @@
 
     function buildLegend() {
         const legend = element('div', 'legend');
-        ['past', 'urgent', 'ready', 'aging', 'unknown', 'other', 'empty'].forEach((state) => {
+        ['past', 'urgent', 'ready', 'aging', 'unknown', 'other', 'empty', 'located']
+            .forEach((state) => {
             const item = element('span');
-            const swatch = element('span', 'cell state-' + state);
+            const swatch = element('span', state === 'located'
+                ? 'cell state-empty located' : 'cell state-' + state);
             swatch.setAttribute('aria-hidden', 'true');
             item.appendChild(swatch);
             item.appendChild(element('span', null, MAP_LABEL[state]));
@@ -1235,23 +1814,93 @@
         return legend;
     }
 
+    // The bin lit on the rack, as drawn by the last renderMap.
+    let locatedButton = null;
+
     function renderMap() {
         const map = document.getElementById('rack-map');
         if (!map) return;
         map.hidden = !mapOpen || rackShapes.length === 0;
+        const tools = document.getElementById('map-tools');
+        if (tools) tools.hidden = map.hidden;
         if (map.hidden) {
             map.replaceChildren();
             return;
         }
+        renderMapTools();
+        locatedButton = null;
         const filtered = view.filter !== 'all' || String(view.term || '').trim() !== '';
         const shown = filtered
             ? new Set(selectWines(allWines, { filter: view.filter, term: view.term, year: currentYear }))
             : null;
         const fragment = document.createDocumentFragment();
-        const widest = Math.max(...rackShapes.map((shape) => shape.cols));
-        rackShapes.forEach((shape) => fragment.appendChild(buildRack(shape, shown, widest)));
+        const drawn = mapRack === 'all'
+            ? rackShapes
+            : rackShapes.filter((shape) => shape.location === mapRack);
+        const widest = Math.max(...drawn.map((shape) => shape.cols));
+        drawn.forEach((shape) => fragment.appendChild(buildRack(shape, shown, widest)));
         fragment.appendChild(buildLegend());
         map.replaceChildren(fragment);
+        // A newly located bin on a zoomed rack is scrolled into view, once:
+        // a poll that finds the same bin leaves the map where you put it.
+        const target = locatedButton ? locatedKey : null;
+        if (target && target !== mapScrolledTo && mapZoom
+                && typeof locatedButton.scrollIntoView === 'function') {
+            locatedButton.scrollIntoView({ block: 'nearest', inline: 'center' });
+        }
+        mapScrolledTo = target;
+    }
+
+    function renderMapTools() {
+        const pick = document.getElementById('map-racks');
+        if (pick) {
+            const choices = rackShapes.length > 1
+                ? ['all'].concat(rackShapes.map((shape) => shape.location))
+                : [];
+            pick.replaceChildren(...choices.map((choice) => {
+                const button = element('button', 'chip',
+                    choice === 'all' ? 'All racks' : choice);
+                button.type = 'button';
+                button.setAttribute('aria-pressed', choice === mapRack ? 'true' : 'false');
+                button.addEventListener('click', () => chooseMapRack(choice));
+                return button;
+            }));
+        }
+        const zoom = document.getElementById('map-zoom');
+        if (zoom) zoom.setAttribute('aria-pressed', mapZoom ? 'true' : 'false');
+    }
+
+    function chooseMapRack(choice) {
+        mapRack = rackShapes.some((shape) => shape.location === choice) ? choice : 'all';
+        remember(MAP_RACK_KEY, mapRack);
+        renderMap();
+    }
+
+    function setZoom(on) {
+        mapZoom = Boolean(on);
+        remember(MAP_ZOOM_KEY, mapZoom ? 'zoom' : 'fit');
+        mapScrolledTo = null;
+        renderMap();
+    }
+
+    // The list or the map: two ways to look at the same filtered cellar.
+    function showView(name) {
+        mapOpen = name === 'map' && rackShapes.length > 0;
+        remember(RACK_MAP_KEY, mapOpen ? 'open' : 'closed');
+        applyView();
+        render();
+    }
+
+    function applyView() {
+        const pressed = { 'view-list': !mapOpen, 'view-map': mapOpen };
+        Object.keys(pressed).forEach((id) => {
+            const button = document.getElementById(id);
+            if (button) button.setAttribute('aria-pressed', pressed[id] ? 'true' : 'false');
+        });
+        const list = document.getElementById('list');
+        if (list) list.hidden = mapOpen;
+        const sortbar = document.getElementById('sortbar');
+        if (sortbar) sortbar.hidden = mapOpen;
     }
 
     function render() {
@@ -1271,7 +1920,7 @@
 
         if (status) {
             status.textContent = shown.length ? '' : 'No wines match this filter.';
-            status.style.display = shown.length ? 'none' : 'block';
+            status.style.display = shown.length || mapOpen ? 'none' : 'block';
         }
     }
 
@@ -1321,29 +1970,42 @@
             toggle.addEventListener('click', () => {
                 lightRacks = !lightRacks;
                 toggle.setAttribute('aria-pressed', lightRacks ? 'true' : 'false');
-                try {
-                    localStorage.setItem(LIGHT_RACKS_KEY, lightRacks ? 'on' : 'off');
-                } catch (e) { /* storage unavailable: the choice lasts this visit */ }
+                remember(LIGHT_RACKS_KEY, lightRacks ? 'on' : 'off');
                 if (lightRacks) {
+                    // Linked again: the racks catch up with the list.
                     syncRacks();
                 } else {
-                    // Switching it off hands the racks back to the overview.
+                    // Unlinked: the racks keep what they show, and nothing
+                    // still waiting is sent. Overview and Lights off are the
+                    // buttons beside it.
                     clearTimeout(rackTimer);
-                    callService('show_overview', {});
                 }
             });
         }
 
-        const mapToggle = document.getElementById('map-toggle');
-        if (mapToggle) {
-            mapToggle.setAttribute('aria-pressed', mapOpen ? 'true' : 'false');
-            mapToggle.addEventListener('click', () => {
-                mapOpen = !mapOpen;
-                mapToggle.setAttribute('aria-pressed', mapOpen ? 'true' : 'false');
-                try {
-                    localStorage.setItem(RACK_MAP_KEY, mapOpen ? 'open' : 'closed');
-                } catch (e) { /* storage unavailable: the choice lasts this visit */ }
-                renderMap();
+        const overview = document.getElementById('overview-racks');
+        if (overview) {
+            overview.addEventListener('click', () => rackButton(overview, 'show_overview',
+                'Overview on the racks'));
+        }
+        const off = document.getElementById('lights-off');
+        if (off) {
+            off.addEventListener('click', () => rackButton(off, 'turn_off_racks',
+                'Racks turned off'));
+        }
+
+        const listButton = document.getElementById('view-list');
+        if (listButton) listButton.addEventListener('click', () => showView('list'));
+        const mapButton = document.getElementById('view-map');
+        if (mapButton) mapButton.addEventListener('click', () => showView('map'));
+        const zoom = document.getElementById('map-zoom');
+        if (zoom) zoom.addEventListener('click', () => setZoom(!mapZoom));
+
+        // Back on screen: read the racks straight away rather than at the
+        // next poll, which a hidden page skips.
+        if (typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) refreshLighting();
             });
         }
 
@@ -1365,6 +2027,7 @@
         render();
     }
 
+    applyTheme();
     wire();
 
     Promise.all([
@@ -1374,8 +2037,8 @@
         .then(([data, settings]) => {
             currencySymbol = settings.currency_symbol || settings.currency || '$';
             ledRacks = Array.isArray(settings.racks) ? settings.racks.map(String) : [];
-            const toggle = document.getElementById('light-racks');
-            if (toggle) toggle.hidden = ledRacks.length === 0;
+            const lighting = document.getElementById('lighting');
+            if (lighting) lighting.hidden = ledRacks.length === 0;
             rackShapes = (Array.isArray(settings.rack_shapes) ? settings.rack_shapes : [])
                 .filter((shape) => shape && Number(shape.rows) > 0 && Number(shape.cols) > 0)
                 .map((shape) => ({
@@ -1384,9 +2047,16 @@
                     cols: Math.min(255, Number(shape.cols)),
                     missing: Array.isArray(shape.missing) ? shape.missing : [],
                 }));
-            const mapToggle = document.getElementById('map-toggle');
-            if (mapToggle) mapToggle.hidden = rackShapes.length === 0;
+            const viewSwitch = document.getElementById('view-switch');
+            if (viewSwitch) viewSwitch.hidden = rackShapes.length === 0;
+            if (mapRack !== 'all' && !rackShapes.some((shape) => shape.location === mapRack)) {
+                mapRack = 'all';
+            }
+            if (rackShapes.length === 0) mapOpen = false;
+            applyView();
             loadWines(data);
+            // Only read: opening the page never asks the racks for anything.
+            refreshLighting();
         })
         .catch((err) => {
             const status = document.getElementById('status');

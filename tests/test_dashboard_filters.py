@@ -222,7 +222,9 @@ def test_the_counts_cover_every_bottle_exactly_once():
     run_js(
         equals(
             f"filterCounts({CELLAR}, {YEAR})",
-            {"all": 5, "ready": 2, "past": 1, "aging": 1},
+            # Drink this year is the last year of a window, counted under
+            # Ready too, as the sensors count it.
+            {"all": 5, "ready": 2, "urgent": 1, "past": 1, "aging": 1, "unknown": 1},
             "the chip counts do not describe this cellar",
         )
     )

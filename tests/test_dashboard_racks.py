@@ -272,19 +272,19 @@ def test_back_to_all_wines_puts_the_overview_back():
     )
 
 
-def test_switching_the_racks_off_hands_them_back_to_the_overview():
+def test_unlinking_the_racks_leaves_them_as_they_are():
+    """0.0.44: unlinking used to put the overview back, which read as turning
+    the LEDs off. Now it only stops the racks following the list; Overview and
+    Lights off are buttons of their own."""
     page(
+        "setFilter('ready'); syncRacks();\n"
         "const toggle = document.getElementById('light-racks');\n"
         "toggle.dispatch('click');\n"
         + equals("lightRacks", False, "the switch did not switch")
         + equals("toggle.getAttribute('aria-pressed')", "false", "the switch did not say so")
-        + equals(
-            "posted.map((p) => p.url)",
-            ["/api/services/cellar_tracker/show_overview"],
-            "the racks were left highlighted",
-        )
-        + "setFilter('ready'); syncRacks();\n"
-        + later(equals("posted.length", 1, "followed the list while switched off"), ms=700)
+        + equals("posted.length", 0, "unlinking changed the racks")
+        + "setFilter('past'); syncRacks();\n"
+        + later(equals("posted.length", 0, "followed the list while unlinked"), ms=700)
     )
 
 
@@ -294,7 +294,7 @@ def test_the_switch_appears_only_with_led_racks():
         run_js(
             later(
                 equals(
-                    "document.getElementById('light-racks').hidden",
+                    "document.getElementById('lighting').hidden",
                     hidden,
                     f"switch hidden should be {hidden}",
                 )
