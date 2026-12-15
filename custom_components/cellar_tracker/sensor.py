@@ -20,7 +20,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .cellar_data import CellarData, CellarTrackerConfigEntry, RackState, WineCellarData
 from .const import CONF_CURRENCY, DEFAULT_CURRENCY, DOMAIN, normalize_currency
-from .rack_lights import SIGNAL_RACK_LIGHTS, showing
+from .rack_lights import SIGNAL_RACK_LIGHTS, highlight_grid, showing
 from .racks import Rack
 
 # One typed place for what five constructors used to spell out. The key is
@@ -311,6 +311,9 @@ class RackGridSensor(_RackSensor):
     """
 
     _key = "rack_grid"
+    # A copy of the grid's own size, changing with every dashboard search:
+    # needed now, by the paint automation, not as history.
+    _unrecorded_attributes = frozenset({"highlight_grid"})
 
     def __init__(
         self,
@@ -341,14 +344,20 @@ class RackGridSensor(_RackSensor):
 
         ``showing`` is what the paint automation checks before a background
         repaint, so a sync neither lights a rack that went dark nor wipes a
-        highlight someone is looking at.
+        highlight someone is looking at. ``highlight_grid`` is the grid that
+        highlight sent this rack, which the automation puts back on a board
+        that reboots during it; None when no highlight is showing.
         """
         # Home Assistant types hass as always set, but it is None until the
         # entity is added.
         hass: HomeAssistant | None = self.hass
         if hass is None:
             return dict(self._shape)
-        return {**self._shape, "showing": showing(hass, self.coordinator.racks_idle_off)}
+        return {
+            **self._shape,
+            "showing": showing(hass, self.coordinator.racks_idle_off),
+            "highlight_grid": highlight_grid(hass, self._rack.location),
+        }
 
     @property
     def native_value(self) -> str | None:

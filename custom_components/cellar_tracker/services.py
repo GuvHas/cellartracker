@@ -361,16 +361,14 @@ def async_setup_services(hass: HomeAssistant) -> None:
         _cancel_restore(hass)
         # Every rack, including one with nothing chosen on it: "show me what is
         # ready" means the other bins go dark, not that they keep their colour.
-        for rack in coordinator.racks:
+        grids = {rack.location: rack_grid(chosen, rack, year) for rack in coordinator.racks}
+        for location, grid in grids.items():
             hass.bus.async_fire(
                 EVENT_RACK_PAINT,
-                {
-                    "location": rack.location,
-                    "grid": rack_grid(chosen, rack, year),
-                    "highlight": True,
-                },
+                {"location": location, "grid": grid, "highlight": True},
             )
-        set_showing(hass, "highlight")
+        # Kept, so a board that reboots during the highlight gets it back.
+        set_showing(hass, "highlight", grids)
         seconds: int = call.data[ATTR_SECONDS]
         if coordinator.racks_idle_off:
             _keep_lit(hass, coordinator)

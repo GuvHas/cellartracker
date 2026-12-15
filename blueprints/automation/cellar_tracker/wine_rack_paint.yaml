@@ -182,12 +182,28 @@ actions:
                     grid: "{{ trigger.event.data.grid }}"
 
     default:
-      # Only over the overview. A rack that went dark after being left alone
-      # stays dark, and a highlight someone is looking at is not wiped by a
-      # sync. "showing" is missing on versions before it existed: repaint.
+      # What this repaint sends: the rack's grid, over the overview only. A
+      # rack that went dark after being left alone stays dark, and a highlight
+      # someone is looking at is not wiped by a sync. "showing" is missing on
+      # versions before it existed: repaint.
+      #
+      # The one exception is a board coming back during a highlight. It
+      # rebooted dark while the rest of the rack still shows the highlight, so
+      # it gets the highlight's own grid back. Empty means send nothing.
+      - variables:
+          picture: >-
+            {%- set showing = state_attr(grid_sensor, 'showing') -%}
+            {%- set kept = state_attr(grid_sensor, 'highlight_grid') -%}
+            {%- if showing not in ['off', 'highlight'] -%}
+              {{ states(grid_sensor) }}
+            {%- elif showing == 'highlight' and trigger.id == 'reconnected'
+                 and kept is string
+                 and kept | length == states(grid_sensor) | length
+                 and kept is match('^[.NARUP]*$') -%}
+              {{ kept }}
+            {%- endif -%}
       - condition: template
-        value_template: >-
-          {{ state_attr(grid_sensor, 'showing') not in ['off', 'highlight'] }}
+        value_template: "{{ picture | length > 0 }}"
       - if:
           - condition: trigger
             id: reconnected
@@ -203,4 +219,4 @@ actions:
             - action: "esphome.{{ repeat.item }}_light_rack"
               continue_on_error: true
               data:
-                grid: "{{ states(grid_sensor) }}"
+                grid: "{{ picture }}"

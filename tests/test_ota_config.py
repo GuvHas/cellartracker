@@ -14,6 +14,7 @@ with it, an HTTP upload form with no login.
 from __future__ import annotations
 
 import pathlib
+import re
 
 import pytest
 import yaml
@@ -27,7 +28,8 @@ class _Loader(yaml.SafeLoader):
 
 
 _Loader.add_multi_constructor(
-    "!", lambda loader, suffix, node: loader.construct_scalar(node)  # type: ignore[arg-type]
+    "!",
+    lambda loader, suffix, node: loader.construct_scalar(node),  # type: ignore[arg-type]
 )
 
 
@@ -233,12 +235,30 @@ def test_the_board_remembers_an_update_is_running(node_file):
 
 @nodes
 def test_an_update_darkens_the_rack(node_file):
-    """Strands off and the 12 V relay open while flash is erased and written:
-    no RMT interrupts competing with the upload, no LED current, and a dark
-    rack shows an update is running."""
-    begin = network_ota(load(node_file))["on_begin"]
+    """Strands off and the 12 V relay open while flash is erased and written,
+    so a dark rack shows an update is running.
+
+    The upload holds the main loop, so the lights would never send the black
+    frame render asks for, and the power supply's keep_on_time would never run
+    out: on_begin has to send the frames and open the relay itself."""
+    node = load(node_file)
+    begin = network_ota(node)["on_begin"]
     assert lambda_sets(begin[0], "true"), "flag first, so the render below paints dark"
-    assert begin[-1] == {"script.execute": "render"}
+    assert begin[1] == {"script.execute": "render"}
+    flush = begin[2]["lambda"]
+    assert "${strand_ids}" in flush
+    assert "out->write_state(light);" in flush
+    assert flush.index("write_state") < flush.index("on_powerdown()")
+    # Never zero the supply's claim count under a strand still holding one.
+    assert "if (!id(led_rail)->is_enabled()) id(led_rail)->on_powerdown();" in flush
+    assert len(begin) == 3
+
+
+@nodes
+def test_the_update_flush_covers_every_strand(node_file):
+    node = load(node_file)
+    listed = re.findall(r"id\((row_[a-n])\)", node["substitutions"]["strand_ids"])
+    assert listed == [light["id"] for light in node["light"]]
 
 
 @nodes
@@ -267,5 +287,5 @@ def test_render_paints_nothing_during_an_update(node_file):
     must keep the rack dark, and leave cell_state alone for afterwards."""
     body = render_body(load(node_file))
     assert "id(ota_active)" in body
-    assert body.index("id(ota_active)") < body.index("bool any_lit")
+    assert body.index("id(ota_active)") < body.index("esphome::light::LightState *strand[")
     assert "id(cell_state)[i] =" not in body

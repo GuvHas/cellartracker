@@ -248,9 +248,15 @@ stays on the network with the pixels dead. Needs a 12 V coil and contacts rated 
 board's load (a 10 A automotive relay covers any of them: 1A and 1B are 4.0 A each, rack 2 2.2 A).
 One relay per board, each switching only that board's LED rail.
 
-All three configs declare it as a `switch:` that the render script raises whenever any of
-that board's rows is lit and drops when they all go dark. With no relay fitted it toggles a pin and does
-nothing — harmless, and the intent is recorded.
+All three configs drive it with ESPHome's `power_supply:` (`led_rail`), which every strand
+references. A strand claims the rail before it sends a frame with any pixel lit and gives the
+claim back with an all-black one, so the relay closes for every way a row lights, a row switched
+on by hand in Home Assistant included. It closes 50 ms before the first frame (`enable_time`)
+and opens 2 s after the last strand goes dark (`keep_on_time`), so a dashboard highlight, which
+clears the board and repaints it a moment later, does not click it. During a firmware update the
+board blanks its strands and opens the relay straight away. The **LED power** diagnostic shows
+whether any strand holds the rail. With no relay fitted it toggles a pin and does nothing —
+harmless, and the intent is recorded.
 
 ---
 
@@ -321,14 +327,48 @@ strand at full white is under the cable's rating. Full white is not a state the 
 produces — it only happens if someone selects effect "None" in Home Assistant and turns a row
 up — and all 21 strands at full white would ask **34 A** of a 16 A supply, which then current-
 limits and drops the lot. The row lights stay fully controllable from Home Assistant on
-purpose (decided 2026-12), so this is a state you can reach by hand: don't set every row to
-white at once. The rack's own palette tops out at 10.1 A for all three boards.
+purpose (decided 2026-12), so this is a state you can reach by hand. Since 0.0.40 each strand's
+current limit (below) holds it down: every row at full white then asks a few amps per board,
+not 34 A. The rack's own palette tops out at 10.1 A for all three boards.
 
 A 1 A fuse would catch rack 1's rows at full white while holding every designed state, but not
 rack 2's; that trade is listed under **OPEN**.
 
 The holder takes normal, mini or low-profile mini blades; the board ships with **mini**
 (Littelfuse 287 series), so buy mini.
+
+### Current limit
+
+Each strand has a software current limit: ESPHome's `power_estimation` with `max_current_ma`,
+on the `.strand` anchor of every config. Before a frame goes out, ESPHome estimates its draw and
+scales the whole strand down if it would pass the limit. It applies to the rack picture, the
+locator and anything picked by hand in Home Assistant, so the row lights stay fully controllable
+and simply cannot pull more than their share. **It is not a fuse**: the 2 A strand fuses and the
+10 A feed fuses stay.
+
+The estimate is linear in each channel: `ma_per_led_red/green/blue` at full level, plus
+`idle_ma_per_led` for every LED on the strand. Whether a WS2815's three colours share one current
+(the measured ~15–20 mA a pixel at full white suggests they do) or draw their own, the configs
+cost **each channel as a whole pixel**, `led_ma_per_channel: "20"`. That never underestimates: it
+can dim a hand-picked white more than it needs to, but never lets a single full colour through too
+bright.
+
+| Board | Strand | Brightest row the palette draws (all amber), estimated | `strand_max_current_ma` | Seven strands at the limit |
+|---|---|---|---|---|
+| 1A, 1B | 74 px | 1.26 A | 1300 | 9.1 A |
+| Rack 2 | 40 px | 0.68 A | 750 | 5.3 A |
+
+So the rack's own picture is never dimmed, and a board at its limit stays inside its 10 A feed
+fuse and the 11 A cable. Full white by hand is held to roughly a quarter of its level. The
+**LED current estimate** diagnostic adds up the board's strands (it reads 0 while the rail is off).
+`tests/test_rack_leds_example.py` checks both properties whenever the palette or a limit changes.
+
+**Calibrating it.** Measure one strand with a clamp meter or an inline meter on its port, with
+every pixel at full red (effect None, colour 255, 0, 0), then full white. Divide by the strand's
+pixels. If red alone draws about what white does, the colours share one current and
+`led_ma_per_channel` should be that per-pixel figure. If white draws about three times red, they
+do not, and `led_ma_per_channel` can drop to the red figure, which lets a hand-picked white get
+brighter. Raise `strand_max_current_ma` only while seven times it stays under the feed fuse.
 
 ---
 

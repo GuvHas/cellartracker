@@ -510,12 +510,14 @@ integration's options, for example `120`, and the racks are dark until something
   go dark that long after the last thing you did. The `seconds` of `locate_bottle` and
   `highlight_bottles` are ignored: a located bin stays lit until the racks go dark.
 - A sync, a changed grid or a board coming back never relights a dark rack. They also leave a
-  highlight alone, with or without this option.
+  highlight alone, with or without this option, except that a board which reboots during a
+  highlight gets that highlight back, so both halves of rack 1 keep showing the same thing.
 - `show_overview` with `only_if_dark: true` lights the overview when the racks are dark. When
   something is already showing, it keeps that lit a while longer instead. The
   *light the racks when someone comes in* blueprint calls it for a door contact or motion sensor.
 - The grid sensors' `showing` attribute says what the racks were last asked for: `overview`,
-  `highlight` or `off`.
+  `highlight` or `off`. During a highlight, `highlight_grid` holds the grid it sent that rack
+  (kept out of the recorder).
 
 `0`, the default, keeps the overview lit all the time, as before.
 
@@ -847,7 +849,15 @@ Each node exposes four actions and knows nothing about wine:
 
 Each board also shows up in Home Assistant with a **Restart** button, a **Firmware update**
 sensor, and diagnostics for uptime, Wi-Fi signal, the access point it is on, Wi-Fi and API
-disconnects, and why it last restarted.
+disconnects, why it last restarted, the lowest free memory since boot, whether its LED rail is
+powered (**LED power**) and an **LED current estimate** for its rows.
+
+The row lights stay yours to control from Home Assistant, but each strand has a current limit
+(ESPHome's `power_estimation`), so a colour picked by hand is dimmed when it would draw more than
+the strand's share of the supply. The rack's own colours are never dimmed. See
+[HARDWARE.md, "Current limit"](examples/HARDWARE.md#current-limit) for the numbers and how to
+calibrate them. Every way a row lights, by hand included, also switches the board's LED relay
+on, through ESPHome's `power_supply`.
 
 Rack 1's other board, `winerack1bled`, takes exactly the same actions with the same data. Both
 halves keep the whole 14 × 13 envelope and draw only their own rows, so the blueprints send every
@@ -979,7 +989,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.39
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.40
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.
@@ -1165,7 +1175,9 @@ re-bin them in CellarTracker and they light.
 The boards keep showing their last picture while Home Assistant is restarting or away. From
 0.0.39 they no longer reboot after 15 minutes without it (`api: reboot_timeout: 0s`), so an
 outage does not leave the rack dark until Home Assistant comes back. A board that loses Wi-Fi
-itself still reboots after ESPHome's Wi-Fi timeout, and comes back dark until the next sync.
+itself still reboots after ESPHome's Wi-Fi timeout; when it reconnects, the paint automation
+gives it back the overview, or the highlight if one is showing. A rack that had gone dark stays
+dark.
 
 ### Enabling debug logging
 

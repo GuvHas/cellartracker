@@ -343,6 +343,28 @@ def test_the_grid_says_what_the_racks_are_showing():
     assert grid.state_writes == 1, "still listening after removal"
 
 
+def test_the_grid_carries_the_highlight_it_sent_and_keeps_it_out_of_history():
+    from cellar_tracker.rack_lights import set_showing
+
+    grid, _ = build([Rack("Wine Rack 2", 7, 7)], DATA)
+    grid.hass = ViewHass({})
+    asyncio.run(grid.async_added_to_hass())
+    assert grid.extra_state_attributes["highlight_grid"] is None
+    assert "highlight_grid" in grid._unrecorded_attributes
+
+    picture = "R" + "." * 48
+    set_showing(grid.hass, "highlight", {"Wine Rack 2": picture})
+    assert grid.extra_state_attributes["highlight_grid"] == picture
+    writes = grid.state_writes
+
+    # A second search while one is showing is still news to the automation.
+    set_showing(grid.hass, "highlight", {"Wine Rack 2": "." * 49})
+    assert grid.state_writes == writes + 1
+
+    set_showing(grid.hass, "off")
+    assert grid.extra_state_attributes["highlight_grid"] is None
+
+
 def test_sleepy_racks_say_they_start_dark():
     grid, _ = build([Rack("Wine Rack 2", 7, 7)], DATA)
     grid.coordinator.racks_idle_off = 120
