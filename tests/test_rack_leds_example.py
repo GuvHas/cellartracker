@@ -457,20 +457,21 @@ def test_each_half_of_rack_one_drives_the_rows_it_says_it_does():
         first, count = subs(node, "node_first_row"), subs(node, "node_rows")
         assert [s["row"] for s in strands(node)] == list(range(first, first + count))
         render_script = next(s for s in node["script"] if s["id"] == "render")
-        listed = re.findall(r"id\((row_[a-n])\)", render_script["then"][0]["lambda"])
+        assert "${strand_ids}" in render_script["then"][0]["lambda"]
+        listed = re.findall(r"id\((row_[a-n])\)", node["substitutions"]["strand_ids"])
         assert listed == [light["id"] for light in node["light"]]
 
 
 def test_render_only_calls_the_strands_that_change():
-    """Each light call logs and sends Home Assistant a state message. Calling
-    all seven strands on every render turned a burst of dashboard clicks into
-    a flood of messages and dropped rack 2's API connection, so a strand is
-    called only when its on/off or its effect has to change."""
+    """Which strand `render` calls, and how, is decided by `strand_command`,
+    whose every case tests/cpp/test_render.cpp runs: a strand is called only
+    when its on/off or its effect has to change, because each call sends Home
+    Assistant a state message and a flood of them dropped rack 2's API.
+
+    What is left to check here is the one fact the C++ takes on trust: the
+    effect it compares against, index 1, is "Rack" on every strand.
+    """
     for name, node in NODES.items():
-        render_script = next(s for s in node["script"] if s["id"] == "render")
-        body = render_script["then"][0]["lambda"]
-        assert "remote_values.is_on()" in body, name
-        assert "get_current_effect_index() != 1" in body, name
         for light in node["light"]:
             assert [e["addressable_lambda"]["name"] for e in light["effects"]] == ["Rack"], (
                 f"{name}: effect index 1 must be Rack"
@@ -957,8 +958,7 @@ def test_every_state_the_integration_emits_is_a_state_the_nodes_draw():
     """
     emitted = set(STATES) - {"."}
     for node in NODES.values():
-        render_script = next(s for s in node["script"] if s["id"] == "render")
-        drawn = set(re.findall(r"case '([A-Z])':", render_script["then"][0]["lambda"]))
+        drawn = set(re.findall(r"case '([A-Z])':", node["substitutions"]["colour_of"]))
         assert emitted == drawn, "the integration and a node disagree about the states"
 
 

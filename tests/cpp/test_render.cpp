@@ -1,0 +1,491 @@
+// What every pixel of every board shows, from the state the actions leave.
+// =============================================================================
+//
+// The `render` script decides the picture in two steps, and both are blocks of
+// C++ in each node's `substitutions:` that this file includes verbatim:
+//
+//   compose_cells   cell_state + locator + OTA flag -> one colour per bin
+//   strand_command  whether a strand is switched on (Rack effect), off, or
+//                   left alone
+//
+// The light's effect then paints the strand with `paint_row`. A strand that is
+// off shows nothing, whatever its buffer holds. The harness below runs those
+// three blocks for every strand of a board and returns what the strips would
+// show, pixel by pixel.
+//
+// Expectations are not derived from the code under test. The palette is
+// written out below, and which bin a pixel belongs to comes from geometry: a
+// pixel belongs to the bin its centre lies in, counting 95 mm bins from the
+// feed end of a 60 LEDs/m strip.
+
+#include <doctest/doctest.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "esphome_stubs.h"
+
+namespace render_test {
+
+// --- The palette, written out ------------------------------------------------
+const Color kReady(0, 110, 0);
+const Color kUrgent(150, 55, 0);
+const Color kPast(140, 0, 0);
+const Color kAging(0, 45, 120);
+const Color kNoWindow(35, 35, 35);
+const Color kBlack(0, 0, 0);
+
+Color palette(char state) {
+  switch (state) {
+    case 'R': return kReady;
+    case 'U': return kUrgent;
+    case 'P': return kPast;
+    case 'A': return kAging;
+    case 'N': return kNoWindow;
+    default: return kBlack;
+  }
+}
+
+/// The bin column whose 95 mm span holds the centre of pixel `led`, counted
+/// from the feed end. In integers: centre = (2 led + 1) * 1000 / (2 * 60) mm.
+int bin_from_feed(int led) { return (2 * led + 1) * 1000 / (2 * 60 * 95); }
+
+/// A strand switched by `strand_command`, as ESPHome's light would hold it.
+struct Strand {
+  bool on{false};
+  bool rack_effect{false};
+  // What the light last showed for itself while not running the Rack effect,
+  // such as a colour picked by hand. Unused unless a test sets it.
+  Color own_colour{};
+  std::vector<Color> pixels;
+};
+
+/// What a board's strips show: one vector of pixels per strand, in row order.
+using Frame = std::vector<std::vector<Color>>;
+
+// The commands, as the shipped strand_command returns them.
+constexpr int kKeep = 0;
+constexpr int kRack = 1;
+constexpr int kOff = 2;
+
+// =============================================================================
+// One namespace per board, each including its own file's text
+// =============================================================================
+
+namespace rack1a {
+constexpr int kRows = 14, kCols = 13, kFirstRow = 0, kNodeRows = 7, kStrandLeds = 74;
+uint8_t cell_rgb[kRows * kCols * 3];
+
+void compose(const uint8_t *states, int located, Color locator, bool updating) {
+#include "rack1a/colour_of.inc"
+#include "rack1a/compose_cells.inc"
+  compose_cells(states, located, locator, updating, cell_rgb);
+}
+bool lit(int row) {
+#include "rack1a/row_lit.inc"
+  return row_lit(cell_rgb, row);
+}
+int command(bool want_lit, bool is_on, bool running_rack) {
+#include "rack1a/strand_command.inc"
+  return strand_command(want_lit, is_on, running_rack);
+}
+void paint(FakeLight &it, int kRow) {
+#include "rack1a/row_extent.inc"
+#include "rack1a/bin_first_led.inc"
+#include "rack1a/paint_row.inc"
+}
+}  // namespace rack1a
+
+namespace rack1b {
+constexpr int kRows = 14, kCols = 13, kFirstRow = 7, kNodeRows = 7, kStrandLeds = 74;
+uint8_t cell_rgb[kRows * kCols * 3];
+
+void compose(const uint8_t *states, int located, Color locator, bool updating) {
+#include "rack1b/colour_of.inc"
+#include "rack1b/compose_cells.inc"
+  compose_cells(states, located, locator, updating, cell_rgb);
+}
+bool lit(int row) {
+#include "rack1b/row_lit.inc"
+  return row_lit(cell_rgb, row);
+}
+int command(bool want_lit, bool is_on, bool running_rack) {
+#include "rack1b/strand_command.inc"
+  return strand_command(want_lit, is_on, running_rack);
+}
+void paint(FakeLight &it, int kRow) {
+#include "rack1b/row_extent.inc"
+#include "rack1b/bin_first_led.inc"
+#include "rack1b/paint_row.inc"
+}
+}  // namespace rack1b
+
+namespace rack2 {
+constexpr int kRows = 7, kCols = 7, kFirstRow = 0, kNodeRows = 7, kStrandLeds = 40;
+uint8_t cell_rgb[kRows * kCols * 3];
+
+void compose(const uint8_t *states, int located, Color locator, bool updating) {
+#include "rack2/colour_of.inc"
+#include "rack2/compose_cells.inc"
+  compose_cells(states, located, locator, updating, cell_rgb);
+}
+bool lit(int row) {
+#include "rack2/row_lit.inc"
+  return row_lit(cell_rgb, row);
+}
+int command(bool want_lit, bool is_on, bool running_rack) {
+#include "rack2/strand_command.inc"
+  return strand_command(want_lit, is_on, running_rack);
+}
+void paint(FakeLight &it, int kRow) {
+#include "rack2/row_extent.inc"
+#include "rack2/bin_first_led.inc"
+#include "rack2/paint_row.inc"
+}
+}  // namespace rack2
+
+// =============================================================================
+// The harness: a board's state in, every pixel out
+// =============================================================================
+
+/// What a board holds between actions: its globals and its strands.
+struct BoardState {
+  std::string cells;  // cell_state, one letter per bin of the envelope
+  int located{-1};
+  Color locator{150, 120, 0};
+  bool updating{false};
+  std::vector<Strand> strands;
+};
+
+struct Board {
+  const char *name;
+  int rows, cols, first_row, node_rows, strand_leds;
+  bool fed_from_last_column;
+  void (*compose)(const uint8_t *, int, Color, bool);
+  bool (*lit)(int);
+  int (*command)(bool, bool, bool);
+  void (*paint)(FakeLight &, int);
+
+  BoardState fresh(const std::string &grid) const {
+    BoardState s;
+    s.cells = grid;
+    s.strands.resize(static_cast<size_t>(node_rows));
+    return s;
+  }
+
+  /// One run of `render` followed by one frame of every strand's effect.
+  Frame render(BoardState &s) const {
+    std::vector<uint8_t> states(s.cells.begin(), s.cells.end());
+    compose(states.data(), s.located, s.locator, s.updating);
+    Frame frame;
+    for (int i = 0; i < node_rows; i++) {
+      Strand &strand = s.strands[static_cast<size_t>(i)];
+      const int row = first_row + i;
+      switch (command(lit(row), strand.on, strand.rack_effect)) {
+        case kRack:
+          strand.on = true;
+          strand.rack_effect = true;
+          break;
+        case kOff:
+          strand.on = false;
+          break;
+        default:
+          break;
+      }
+      FakeLight it(strand_leds);
+      if (strand.on && strand.rack_effect) {
+        paint(it, row);
+      } else if (strand.on) {
+        for (int p = 0; p < strand_leds; p++) it[p] = strand.own_colour;
+      }
+      std::vector<Color> pixels;
+      for (int p = 0; p < strand_leds; p++) pixels.push_back(it[p]);
+      strand.pixels = pixels;
+      frame.push_back(pixels);
+    }
+    return frame;
+  }
+
+  /// The bin column pixel `led` of a strand lights, from geometry alone.
+  int column_of(int led) const {
+    const int from_feed = bin_from_feed(led);
+    return fed_from_last_column ? cols - 1 - from_feed : from_feed;
+  }
+};
+
+const Board kRack1a{"rack 1A", rack1a::kRows, rack1a::kCols, rack1a::kFirstRow,
+                    rack1a::kNodeRows, rack1a::kStrandLeds, false,
+                    rack1a::compose, rack1a::lit, rack1a::command, rack1a::paint};
+const Board kRack1b{"rack 1B", rack1b::kRows, rack1b::kCols, rack1b::kFirstRow,
+                    rack1b::kNodeRows, rack1b::kStrandLeds, false,
+                    rack1b::compose, rack1b::lit, rack1b::command, rack1b::paint};
+const Board kRack2{"rack 2", rack2::kRows, rack2::kCols, rack2::kFirstRow,
+                   rack2::kNodeRows, rack2::kStrandLeds, true,
+                   rack2::compose, rack2::lit, rack2::command, rack2::paint};
+
+const Board *const kBoards[] = {&kRack1a, &kRack1b, &kRack2};
+
+/// The state letter of bin (row, col) in a row-major grid.
+char state_at(const Board &board, const std::string &grid, int row, int col) {
+  return grid[static_cast<size_t>(row * board.cols + col)];
+}
+
+/// Every pixel of every strand of `board` against `expected(row, col)`.
+template <typename Expect>
+void check_every_pixel(const Board &board, const Frame &frame, Expect expected) {
+  REQUIRE(frame.size() == static_cast<size_t>(board.node_rows));
+  for (int i = 0; i < board.node_rows; i++) {
+    const int row = board.first_row + i;
+    const auto &pixels = frame[static_cast<size_t>(i)];
+    REQUIRE(pixels.size() == static_cast<size_t>(board.strand_leds));
+    for (int p = 0; p < board.strand_leds; p++) {
+      const int col = board.column_of(p);
+      CAPTURE(board.name);
+      CAPTURE(row);
+      CAPTURE(p);
+      CAPTURE(col);
+      REQUIRE(col >= 0);
+      REQUIRE(col < board.cols);
+      CHECK(pixels[static_cast<size_t>(p)] == expected(row, col));
+    }
+  }
+}
+
+/// A grid holding every state, in a pattern that differs on every row so a
+/// row or column painted in the wrong place cannot match by luck.
+std::string every_state_grid(const Board &board) {
+  const std::string letters = ".NARUP";
+  std::string grid;
+  for (int row = 0; row < board.rows; row++)
+    for (int col = 0; col < board.cols; col++)
+      grid += letters[static_cast<size_t>((row * 5 + col * 7 + row * col) % 6)];
+  return grid;
+}
+
+int cell(const Board &board, int row, int col) { return row * board.cols + col; }
+
+// =============================================================================
+
+TEST_SUITE("render: what every pixel shows") {
+  TEST_CASE("every status colour and every empty bin, on every pixel of every board") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_grid(*board);
+      BoardState state = board->fresh(grid);
+      const Frame frame = board->render(state);
+      check_every_pixel(*board, frame, [&](int row, int col) {
+        return palette(state_at(*board, grid, row, col));
+      });
+    }
+  }
+
+  TEST_CASE("an empty rack lights nothing and leaves every strand off") {
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(std::string(static_cast<size_t>(board->rows * board->cols), '.'));
+      const Frame frame = board->render(state);
+      check_every_pixel(*board, frame, [](int, int) { return kBlack; });
+      for (const Strand &strand : state.strands) CHECK_FALSE(strand.on);
+    }
+  }
+
+  TEST_CASE("a letter the palette does not know is drawn as empty") {
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(std::string(static_cast<size_t>(board->rows * board->cols), 'X'));
+      check_every_pixel(*board, board->render(state), [](int, int) { return kBlack; });
+    }
+  }
+
+  TEST_CASE("a row that empties is switched off, and the rest stay as they are") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      std::string grid = every_state_grid(*board);
+      for (int col = 0; col < board->cols; col++) grid[static_cast<size_t>(cell(*board, board->first_row, col))] = 'R';
+      BoardState state = board->fresh(grid);
+      board->render(state);
+      REQUIRE(state.strands[0].on);
+
+      for (int col = 0; col < board->cols; col++) state.cells[static_cast<size_t>(cell(*board, board->first_row, col))] = '.';
+      const Frame frame = board->render(state);
+      CHECK_FALSE(state.strands[0].on);
+      check_every_pixel(*board, frame, [&](int row, int col) {
+        return palette(state_at(*board, state.cells, row, col));
+      });
+    }
+  }
+
+  TEST_CASE("a locator lights its bin in the locator colour and nothing else") {
+    for (const Board *board : kBoards) {
+      // The last row this board drives, second bin: away from every edge case
+      // of pixel 0 on either feed direction.
+      const int row = board->first_row + board->node_rows - 1;
+      BoardState state = board->fresh(every_state_grid(*board));
+      state.located = cell(*board, row, 1);
+      state.locator = Color(10, 20, 30);
+      const Frame frame = board->render(state);
+      check_every_pixel(*board, frame, [&](int r, int c) {
+        return r == row && c == 1 ? Color(10, 20, 30) : kBlack;
+      });
+      // Only the strand holding the bin is left on.
+      for (int i = 0; i < board->node_rows; i++) CHECK(state.strands[static_cast<size_t>(i)].on == (board->first_row + i == row));
+    }
+  }
+
+  TEST_CASE("a locator on the other half of rack 1 leaves this half dark") {
+    const std::string grid = every_state_grid(kRack1a);
+    BoardState on_a = kRack1a.fresh(grid);
+    BoardState on_b = kRack1b.fresh(grid);
+    on_a.located = on_b.located = cell(kRack1a, 10, 4);  // K5, on 1B
+    check_every_pixel(kRack1a, kRack1a.render(on_a), [](int, int) { return kBlack; });
+    check_every_pixel(kRack1b, kRack1b.render(on_b), [](int r, int c) {
+      return r == 10 && c == 4 ? Color(150, 120, 0) : kBlack;
+    });
+  }
+
+  TEST_CASE("when the locator ends the overview comes back exactly") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_grid(*board);
+      BoardState state = board->fresh(grid);
+      board->render(state);
+      state.located = cell(*board, board->first_row, 0);
+      board->render(state);
+      state.located = -1;
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, grid, r, c));
+      });
+    }
+  }
+
+  TEST_CASE("an OTA update is dark, locator or not, and the picture returns after it") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_grid(*board);
+      BoardState state = board->fresh(grid);
+      board->render(state);
+
+      state.updating = true;
+      check_every_pixel(*board, board->render(state), [](int, int) { return kBlack; });
+      for (const Strand &strand : state.strands) CHECK_FALSE(strand.on);
+
+      state.located = cell(*board, board->first_row, 2);
+      check_every_pixel(*board, board->render(state), [](int, int) { return kBlack; });
+
+      state.updating = false;
+      state.located = -1;
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, grid, r, c));
+      });
+    }
+  }
+
+  TEST_CASE("the two halves of rack 1 together draw the whole rack, once") {
+    const std::string grid = every_state_grid(kRack1a);
+    BoardState on_a = kRack1a.fresh(grid);
+    BoardState on_b = kRack1b.fresh(grid);
+    const Frame a = kRack1a.render(on_a);
+    const Frame b = kRack1b.render(on_b);
+    // 1A draws rows A-G and 1B rows H-N; each is checked against the whole
+    // grid, so a half drawing the other's rows would fail here.
+    check_every_pixel(kRack1a, a, [&](int r, int c) { return palette(state_at(kRack1a, grid, r, c)); });
+    check_every_pixel(kRack1b, b, [&](int r, int c) { return palette(state_at(kRack1b, grid, r, c)); });
+    CHECK(kRack1a.first_row + kRack1a.node_rows == kRack1b.first_row);
+    CHECK(kRack1b.first_row + kRack1b.node_rows == kRack1a.rows);
+  }
+
+  TEST_CASE("rack 2 is drawn from its bin-7 end") {
+    std::string grid(49, '.');
+    grid[static_cast<size_t>(cell(kRack2, 0, 0))] = 'R';  // A1, the far end
+    grid[static_cast<size_t>(cell(kRack2, 0, 6))] = 'P';  // A7, pixel 0
+    BoardState state = kRack2.fresh(grid);
+    const Frame frame = kRack2.render(state);
+    CHECK(frame[0][0] == kPast);
+    CHECK(frame[0][39] == kReady);
+    check_every_pixel(kRack2, frame, [&](int r, int c) { return palette(state_at(kRack2, grid, r, c)); });
+  }
+}
+
+TEST_SUITE("render: switching strands") {
+  TEST_CASE("the command for every combination") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      // lit, on, running the Rack effect -> command
+      CHECK(board->command(true, false, false) == kRack);
+      CHECK(board->command(true, false, true) == kRack);
+      CHECK(board->command(true, true, false) == kRack);  // on, but another effect or colour
+      CHECK(board->command(true, true, true) == kKeep);   // already showing the rack
+      CHECK(board->command(false, true, true) == kOff);
+      CHECK(board->command(false, true, false) == kOff);
+      CHECK(board->command(false, false, false) == kKeep);
+      CHECK(board->command(false, false, true) == kKeep);
+    }
+  }
+
+  TEST_CASE("a second render of the same picture calls no strand") {
+    // Every call sends Home Assistant a state message; a render that changes
+    // nothing must send none.
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(every_state_grid(*board));
+      board->render(state);
+      std::vector<uint8_t> states(state.cells.begin(), state.cells.end());
+      board->compose(states.data(), -1, Color(), false);
+      for (int i = 0; i < board->node_rows; i++) {
+        const Strand &strand = state.strands[static_cast<size_t>(i)];
+        CHECK(board->command(board->lit(board->first_row + i), strand.on, strand.rack_effect) == kKeep);
+      }
+    }
+  }
+
+  TEST_CASE("a row of a colour set by hand is taken back for the rack picture") {
+    // Today's rule, kept by this extraction: automatic rendering owns a lit
+    // row. (Manual control changes that on purpose, in its own tests.)
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(every_state_grid(*board));
+      board->render(state);
+      state.strands[0].rack_effect = false;
+      state.strands[0].own_colour = Color(255, 255, 255);
+      const Frame frame = board->render(state);
+      CHECK(state.strands[0].rack_effect);
+      check_every_pixel(*board, frame, [&](int r, int c) { return palette(state_at(*board, state.cells, r, c)); });
+    }
+  }
+}
+
+TEST_SUITE("render: the boards agree") {
+  TEST_CASE("the same row of the same picture is the same pixels on rack 1A and 1B") {
+    // 1B's text is compiled too; drawing a row of 1A's on 1B's functions must
+    // give 1A's pixels.
+    const std::string grid = every_state_grid(kRack1a);
+    std::vector<uint8_t> states(grid.begin(), grid.end());
+    rack1a::compose(states.data(), -1, Color(), false);
+    rack1b::compose(states.data(), -1, Color(), false);
+    CHECK(std::memcmp(rack1a::cell_rgb, rack1b::cell_rgb, sizeof rack1a::cell_rgb) == 0);
+    for (int row = 0; row < kRack1a.rows; row++) {
+      CAPTURE(row);
+      CHECK(rack1a::lit(row) == rack1b::lit(row));
+      FakeLight on_a(74), on_b(74);
+      rack1a::paint(on_a, row);
+      rack1b::paint(on_b, row);
+      for (int p = 0; p < 74; p++) CHECK(on_a[p] == on_b[p]);
+    }
+  }
+
+  TEST_CASE("a bin of one state is the same colour on both racks") {
+    for (char state : std::string(".NARUPX")) {
+      CAPTURE(state);
+      std::string grid1(182, state), grid2(49, state);
+      std::vector<uint8_t> s1(grid1.begin(), grid1.end()), s2(grid2.begin(), grid2.end());
+      rack1a::compose(s1.data(), -1, Color(), false);
+      rack2::compose(s2.data(), -1, Color(), false);
+      CHECK(Color(rack1a::cell_rgb[0], rack1a::cell_rgb[1], rack1a::cell_rgb[2]) ==
+            Color(rack2::cell_rgb[0], rack2::cell_rgb[1], rack2::cell_rgb[2]));
+    }
+  }
+
+  TEST_CASE("strand_command is the same rule on every board") {
+    for (int bits = 0; bits < 8; bits++) {
+      const bool a = bits & 1, b = bits & 2, c = bits & 4;
+      CHECK(kRack1a.command(a, b, c) == kRack1b.command(a, b, c));
+      CHECK(kRack1a.command(a, b, c) == kRack2.command(a, b, c));
+    }
+  }
+}
+
+}  // namespace render_test
