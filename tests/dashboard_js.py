@@ -189,7 +189,9 @@ globalThis.fetch = (url, options) => {
         return Promise.resolve({ ok, status: ok ? 200 : 400, json: async () => [] });
     }
     if (path.indexOf('/lighting') !== -1) {
-        if (!fixture.lighting) return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+        if (!fixture.lighting) {
+            return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+        }
         return Promise.resolve({ ok: true, status: 200, json: async () => fixture.lighting });
     }
     if (!fixture.wines) return Promise.resolve({ ok: false, status: 401, json: async () => ({}) });

@@ -250,13 +250,9 @@
     .swatch.state-unknown { background-color: var(--status-grey); }
     .chip[aria-pressed="true"] .swatch { box-shadow: 0 0 0 2px var(--accent-contrast); }
 
-    /* List | Map on the left, the rack controls on the right. */
-    #toolbar {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin-top: 8px;
-    }
+    /* The rack controls: three buttons, always in reach, always in words -
+       which button does what is the thing that was ambiguous. */
+    #toolbar { margin-top: 8px; }
     .segmented {
         display: inline-flex;
         flex: 0 0 auto;
@@ -281,8 +277,8 @@
         font-weight: 600;
     }
     #lighting {
-        margin-left: auto;
-        display: inline-flex;
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 6px;
     }
     .rack-action {
@@ -301,10 +297,13 @@
         font-size: 0.875rem;
         white-space: nowrap;
     }
-    .rack-action svg { width: 22px; height: 22px; flex: 0 0 22px; }
-    /* Labels only where they fit; the icon, the tooltip and the accessible
-       name say the same on a phone. */
-    .rack-action .label { display: none; }
+    .rack-action svg { width: 20px; height: 20px; flex: 0 0 20px; }
+    .rack-action .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    /* A phone keeps the words and drops the icons. */
+    @media (max-width: 480px) {
+        .rack-action { padding: 0 6px; font-size: 0.8125rem; }
+        .rack-action svg { display: none; }
+    }
     #light-racks[aria-pressed="true"] {
         background-color: var(--accent-color);
         border-color: var(--accent-color);
@@ -319,11 +318,19 @@
     }
     #lighting-feedback:empty { display: none; }
 
-    #sortbar {
+    #viewbar {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 8px;
         margin: 0 0 8px;
+    }
+    #sortbar {
+        flex: 1 1 180px;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
         font-size: 0.8125rem;
         color: var(--text-secondary);
     }
@@ -359,11 +366,11 @@
      * its LEDs are. Tap a bin to see what is in it and light it.
      * ---------------------------------------------------------------- */
     #map-tools {
+        flex: 1 1 220px;
+        min-width: 0;
         display: flex;
-        flex-wrap: wrap;
         align-items: center;
         gap: 8px;
-        margin-bottom: 8px;
     }
     #map-racks { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
     #map-racks::-webkit-scrollbar { display: none; }
@@ -400,17 +407,20 @@
     .rack-grid.zoomed {
         overflow-x: auto;
         overscroll-behavior-x: contain;
-        padding: 4px 2px 6px;
+        padding: 4px 0 6px;
+        grid-template-rows: 18px;
         grid-auto-rows: 44px;
         font-size: 0.75rem;
     }
+    /* The letters stay put while the rack scrolls under them; the shadow
+       covers the gap beside them too. */
     .rack-grid.zoomed .axis.row-axis {
         position: sticky;
         left: 0;
         z-index: 2;
         background-color: var(--card-bg);
+        box-shadow: 4px 0 0 var(--card-bg);
     }
-    .rack-grid.zoomed .axis.col-axis { height: 18px; }
     .rack-grid .axis {
         display: flex;
         align-items: center;
@@ -621,7 +631,7 @@
 
     /* Wider than a phone: the rack controls get their words back. */
     @media (min-width: 600px) {
-        .rack-action .label { display: inline; }
+        #lighting { grid-template-columns: repeat(3, auto); justify-content: start; }
         #rack-status { flex-direction: row; flex-wrap: wrap; gap: 0 24px; }
         .rack-status { flex: 1 1 260px; }
         .rack-status + .rack-status { border-top: 0; }
@@ -701,10 +711,6 @@
     </div>
 
     <div id="toolbar">
-        <div id="view-switch" class="segmented" role="group" aria-label="Show as" hidden>
-            <button type="button" id="view-list" aria-pressed="true">List</button>
-            <button type="button" id="view-map" aria-pressed="false" aria-controls="rack-map">Map</button>
-        </div>
         <div id="lighting" role="group" aria-label="Rack lighting" hidden>
             <button type="button" id="overview-racks" class="rack-action"
                     aria-label="Overview" title="Overview: show the whole cellar on the racks">
@@ -733,25 +739,31 @@
     <div id="lighting-feedback" role="status" aria-live="polite"></div>
 </div>
 
-<div id="map-tools" hidden>
-    <div id="map-racks" role="group" aria-label="Which rack"></div>
-    <button type="button" id="map-zoom" class="chip" aria-pressed="false"
-            title="Zoom: bigger bins, scroll the rack sideways">Zoom</button>
+<!-- How to look at the list: as a list, sorted, or as the racks. -->
+<div id="viewbar">
+    <div id="view-switch" class="segmented" role="group" aria-label="Show as" hidden>
+        <button type="button" id="view-list" aria-pressed="true">List</button>
+        <button type="button" id="view-map" aria-pressed="false" aria-controls="rack-map">Map</button>
+    </div>
+    <div id="sortbar">
+        <label for="sort">Sort</label>
+        <select id="sort">
+            <option value="Wine">Wine</option>
+            <option value="Vintage">Vintage</option>
+            <option value="Valuation">Value</option>
+            <option value="EndConsume">Drink by</option>
+            <option value="Bin">Bin</option>
+            <option value="Location">Location</option>
+        </select>
+        <button type="button" id="direction" aria-label="Reverse sort order">▲</button>
+    </div>
+    <div id="map-tools" hidden>
+        <div id="map-racks" role="group" aria-label="Which rack"></div>
+        <button type="button" id="map-zoom" class="chip" aria-pressed="false"
+                title="Zoom: bigger bins, scroll the rack sideways">Zoom</button>
+    </div>
 </div>
 <div id="rack-map" hidden></div>
-
-<div id="sortbar">
-    <label for="sort">Sort</label>
-    <select id="sort">
-        <option value="Wine">Wine</option>
-        <option value="Vintage">Vintage</option>
-        <option value="Valuation">Value</option>
-        <option value="EndConsume">Drink by</option>
-        <option value="Bin">Bin</option>
-        <option value="Location">Location</option>
-    </select>
-    <button type="button" id="direction" aria-label="Reverse sort order">▲</button>
-</div>
 <div id="status" role="status">Loading cellar…</div>
 <div id="list"></div>
 

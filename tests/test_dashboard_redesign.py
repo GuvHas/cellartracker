@@ -292,7 +292,11 @@ def test_reading_the_lighting_again_sends_nothing():
     ("rack", "seconds", "expected"),
     [
         (status("R", "off"), None, {"label": "Off", "detail": ""}),
-        (status("R", "overview", lit_bins=37), None, {"label": "Overview", "detail": "37 bins lit"}),
+        (
+            status("R", "overview", lit_bins=37),
+            None,
+            {"label": "Overview", "detail": "37 bins lit"},
+        ),
         (status("R", "highlight", lit_bins=1), None, {"label": "Filtered", "detail": "1 bin lit"}),
         (
             status(

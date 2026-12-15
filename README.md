@@ -151,6 +151,7 @@ state attributes:
 GET /api/cellartracker/inventory                # every bottle, as JSON
 GET /api/cellartracker/inventory?view=compact   # the same bottles, ten columns
 GET /api/cellartracker/settings      # the configured currency and its symbol
+GET /api/cellartracker/lighting      # what each LED rack is showing (the lighting sensors' answer)
 ```
 
 **Why not one entity per bottle?** Home Assistant's recorder writes a row for every state and
@@ -332,8 +333,10 @@ not authorised, which is expected), then go back to the dashboard.
 |---|---|
 | **All wines** | Everything, including bottles with no recorded window |
 | **Ready to drink** | The current year falls inside the drinking window |
+| **Drink this year** | The last year of the window (also counted under Ready) |
 | **Past window** | The window ended before this year |
 | **Needs aging** | The window has not opened yet |
+| **No window** | CellarTracker has no drinking window for the bottle |
 
 The Ready and Past counts are the same numbers the sensors report — they are checked against each
 other by the test suite, so the chip and the sensor card beside it cannot disagree.
@@ -355,27 +358,45 @@ and a bar showing where this year sits inside its drinking window:
 | **Needs aging** (blue) | Not open yet |
 | **No window** (grey) | CellarTracker has no recommendation for this bottle |
 
-Tapping a bottle opens a drawer with its barcode, full window, value, a **Copy bin** button and a
-link to the wine on CellarTracker.
+Tapping a bottle opens a drawer with what to do with it in words (*Ready, 4 more years*), its bin,
+full window, value and barcode, a **Show on rack** button, a **Copy bin** button and a link to the
+wine on CellarTracker. A bottle whose bin is lit right now says *Lit now*.
 
-**With LED racks**, the page drives them. Tapping a bottle on a rack lights its bin on its own,
-and the drawer has a **Show on rack** button to light it again. A chip or a search lights only
-the bottles in the list, in their drinking-window colours: tap *Ready to drink* and the racks show
-exactly what you can open tonight. Back on *All wines* with an empty search, the overview returns;
-a highlight also gives way to the overview by itself after ten minutes, or the racks go dark if
-they are [set to turn off by themselves](#driving-the-led-racks). The **Light racks**
-switch, the light-bulb button beside the search box, turns this off on that device, and appears only once LED racks are set up.
-See [Lighting the rack](#lighting-the-rack).
+**With LED racks**, the page drives them, and the top of the page says what each rack is showing:
+*Overview*, *Filtered* with the number of bins lit, *Off*, *Manual control*, or *Locating H7* with
+the wine, the vintage and the time left on the hold. It reads this from Home Assistant every few
+seconds while the page is on screen, and straight after anything you ask for. A rack under Manual
+control gets a **Back to automatic** button, which turns its Manual control switch off (found by
+the integration, so a renamed switch still works).
 
-**The rack map**, behind the grid button beside the light bulb, draws each LED rack as the grid of
-bins it is, gaps included, with every bin in the colour of its most urgent bottle, the same
-colour its LEDs show. With a chip or a search on, only the bottles in the list colour their bins,
-and bins holding other bottles are drawn dashed, the way they go dark on the rack. Tap a bin to
-list its bottles under the map and light it on the rack. An empty bin lights too, which is a quick
-way to find the space for a bottle you are putting away. The map follows the *LED racks* option,
-so it appears only once racks are set up, and the page remembers whether you left it open.
+Three buttons under the chips are always in reach:
 
-The page follows your Home Assistant light/dark theme, and every control is sized for a thumb.
+| Button | Does |
+|---|---|
+| **Overview** | Shows the whole cellar on every rack, ending a filter or a located bin |
+| **Lights off** | Turns every rack dark (`cellar_tracker.turn_off_racks`) |
+| **Link lighting** | On: a chip or a search lights only the bottles in the list, and opening a bottle lights its bin. Off: the racks keep what they show, and only the buttons light anything |
+
+Overview and Lights off drop a list update still waiting to be sent, so it cannot land on top of
+what you asked for. With lighting linked, tap *Ready to drink* and the racks show exactly what you
+can open tonight; back on *All wines* with an empty search, the overview returns. A highlight also
+gives way to the overview by itself after ten minutes, or the racks go dark if they are
+[set to turn off by themselves](#driving-the-led-racks). **Opening or reloading the page never
+changes the racks**: it only reads them. See [Lighting the rack](#lighting-the-rack).
+
+**The rack map** is the page's second view: **List | Map** beside the sort. It draws each LED rack
+as the grid of bins it is, every bin in the colour of its most urgent bottle, the same colour its
+LEDs show. The bin lit on the rack has a gold double ring that breathes with the boards' two-second
+pulse (steady if your device asks for reduced motion). With a chip or a search on, only the bottles
+in the list colour their bins; bins holding other bottles keep their colour, faint and dashed, the
+way they go dark on the rack. Places that are not bins are hatched. Tap a bin to list its bottles
+under it and, with lighting linked, light it; an empty bin lights too, which is a quick way to find
+the space for a bottle you are putting away. **Zoom** makes every bin a thumb wide and lets the rack
+scroll sideways (a phone starts zoomed), and the rack buttons show one rack at a time. The page
+remembers the view, the rack and the zoom on each device.
+
+The page follows your Home Assistant light/dark theme (or the system's, opened on its own),
+respects reduced motion, and every control is sized for a thumb.
 
 The card needs no account parameter — one account is supported per installation, so the
 endpoints have nothing to disambiguate. A stale `?entry_id=...` left over from a card configured
