@@ -924,3 +924,74 @@ def test_a_locate_on_a_rack_left_off_the_map_is_scrolled_to_when_it_is_chosen():
         + "chooseMapRack('Rack 2');\n"
         + equals("scrolled", ["Rack 1 C4", "Rack 2 A1"], "a redraw went back to it")
     )
+
+
+# --------------------------------------------------------------------------
+# Map -> List -> Map keeps each rack where it was scrolled
+# --------------------------------------------------------------------------
+# A browser reads scrollLeft as 0 once the map is hidden, so the fake grids
+# do the same: the page has to note where each rack was before it hides it.
+BROWSER_SCROLL = """
+function browserScroll() {
+    [0, 1].forEach((i) => {
+        const grid = rackGrid(i);
+        let left = 0;
+        Object.defineProperty(grid, 'scrollLeft', {
+            get: () => (map().hidden ? 0 : left),
+            set: (value) => { left = value; },
+        });
+    });
+}
+"""
+
+
+def test_the_map_keeps_its_scroll_across_a_trip_to_the_list():
+    lit = [status("Rack 1", "locate", bin="C4"), status("Rack 2", "overview")]
+    page(
+        MAP
+        + LIT_ROW
+        + BROWSER_SCROLL
+        + "mapOpen = true; setZoom(true);\n"
+        + f"lightingIs({json.dumps(lit)});\n"
+        + "browserScroll();\n"
+        + "rackGrid(0).scrollLeft = 300; rackGrid(1).scrollLeft = 40;\n"
+        + "showView('list');\n"
+        + "const scrolled = [];\n"
+        + "const make = document.createElement;\n"
+        + "document.createElement = (tag) => {\n"
+        + "    const el = make(tag);\n"
+        + "    el.scrollIntoView = () => scrolled.push(String(el.title).split(':')[0]);\n"
+        + "    return el;\n"
+        + "};\n"
+        + "showView('map');\n"
+        + equals("rackGrid(0).scrollLeft", 300, "rack 1 went back to the start")
+        + equals("rackGrid(1).scrollLeft", 40, "rack 2 went back to the start")
+        + equals("scrolled", [], "the located bin pulled the map away from where it was")
+        + "browserScroll(); rackGrid(0).scrollLeft = 120;\n"
+        + "showView('list'); showView('map');\n"
+        + equals("rackGrid(0).scrollLeft", 120, "the second trip lost the newer position")
+    )
+
+
+def test_a_bin_located_while_the_list_was_shown_is_scrolled_to_on_return():
+    first = [status("Rack 1", "locate", bin="A1"), status("Rack 2", "overview")]
+    later_locate = [status("Rack 1", "locate", bin="C4"), status("Rack 2", "overview")]
+    page(
+        MAP
+        + LIT_ROW
+        + BROWSER_SCROLL
+        + "mapOpen = true; setZoom(true);\n"
+        + f"lightingIs({json.dumps(first)});\n"
+        + "browserScroll(); rackGrid(0).scrollLeft = 300;\n"
+        + "showView('list');\n"
+        + f"lightingIs({json.dumps(later_locate)});\n"
+        + "const scrolled = [];\n"
+        + "const make = document.createElement;\n"
+        + "document.createElement = (tag) => {\n"
+        + "    const el = make(tag);\n"
+        + "    el.scrollIntoView = () => scrolled.push(String(el.title).split(':')[0]);\n"
+        + "    return el;\n"
+        + "};\n"
+        + "showView('map');\n"
+        + equals("scrolled", ["Rack 1 C4"], "the bin located meanwhile was not scrolled to")
+    )
