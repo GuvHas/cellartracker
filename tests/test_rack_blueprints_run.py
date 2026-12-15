@@ -190,8 +190,8 @@ def test_a_request_a_newer_one_has_replaced_sends_nothing():
         event = {"location": LOCATION, "grid": HIGHLIGHT, "highlight": True}
         await automation.event("cellartracker_rack_paint", {**event, "revision": 6})
         await automation.event(
-            "cellartracker_rack_locate", {"location": LOCATION, "bin": "A1", "seconds": 5,
-                                          "revision": 6}
+            "cellartracker_rack_locate",
+            {"location": LOCATION, "bin": "A1", "seconds": 5, "revision": 6},
         )
         await automation.settle()
         assert w.actions() == []
@@ -226,6 +226,19 @@ def test_a_bin_that_is_not_a_bin_is_not_sent():
         for bad in ("A1; drop", "AA1", "1A", 7):
             await automation.event("cellartracker_rack_locate", {"location": LOCATION, "bin": bad})
         await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == []
+
+
+@pytest.mark.parametrize("command", ["locate", "overview", "off"])
+def test_the_controls_script_leaves_a_rack_under_manual_control_alone(command):
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, manual=True)
+        script = controls(w)
+        await script.run_script(command=command, bin="A1")
+        await script.settle()
         return w
 
     assert run(scenario()).actions() == []

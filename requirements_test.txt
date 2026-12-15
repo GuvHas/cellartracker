@@ -7,3 +7,8 @@ voluptuous>=0.13
 # examples/, so it needs a YAML parser. It is not a dependency of the
 # integration itself.
 PyYAML>=6.0
+
+# tests/blueprint_runner.py runs the rack blueprints' templates, as Home
+# Assistant would, so the tests that execute the blueprints need Jinja. Without
+# it they would skip in CI and prove nothing.
+Jinja2>=3.1

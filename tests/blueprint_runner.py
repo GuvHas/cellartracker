@@ -49,7 +49,9 @@ class _BlueprintLoader(yaml.SafeLoader):
     pass
 
 
-_BlueprintLoader.add_constructor("!input", lambda loader, node: Input(loader.construct_scalar(node)))
+_BlueprintLoader.add_constructor(
+    "!input", lambda loader, node: Input(loader.construct_scalar(node))
+)
 
 
 def load_blueprint(path: pathlib.Path) -> dict[str, Any]:
@@ -222,6 +224,13 @@ def make_env(world: World) -> jinja2.Environment:
     env = jinja2.Environment(undefined=jinja2.Undefined)
     env.filters["int"] = _int
     env.filters["float"] = _float
+    env.filters["bool"] = lambda v, default=None: (
+        v
+        if isinstance(v, bool)
+        else str(v).lower() in ("true", "on", "yes", "1")
+        if str(v).lower() in ("true", "on", "yes", "1", "false", "off", "no", "0")
+        else default
+    )
     env.filters["as_timestamp"] = _as_timestamp
     env.filters["regex_replace"] = lambda v, find="", replace="": re.sub(find, replace, str(v))
     env.tests["match"] = lambda value, pattern: (
@@ -232,6 +241,7 @@ def make_env(world: World) -> jinja2.Environment:
     )
     env.tests["list"] = lambda value: isinstance(value, list)
     env.tests["is_state"] = lambda entity_id, state: world.state(entity_id) == state
+    env.tests["true"] = lambda value: value is True
     env.globals.update(
         states=world.state,
         state_attr=world.attr,
@@ -257,9 +267,13 @@ def _native(text: str) -> Any:
     except (ValueError, SyntaxError, MemoryError, TypeError):
         return text
     # "0123" and the like stay strings, as in Home Assistant.
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        if stripped != str(value) and not re.fullmatch(r"-?\d+\.\d+", stripped):
-            return text
+    if (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and stripped != str(value)
+        and not re.fullmatch(r"-?\d+\.\d+", stripped)
+    ):
+        return text
     if isinstance(value, str):
         return text
     return value
@@ -316,7 +330,9 @@ class Run:
         if kind == "not":
             return not any(self.condition(c) for c in cond["conditions"])
         if kind == "state":
-            entities = cond["entity_id"] if isinstance(cond["entity_id"], list) else [cond["entity_id"]]
+            entities = (
+                cond["entity_id"] if isinstance(cond["entity_id"], list) else [cond["entity_id"]]
+            )
             wanted = cond["state"] if isinstance(cond["state"], list) else [cond["state"]]
             entities = [self.render(e) for e in entities]
             return all(self.world.state(e) in wanted for e in entities)
@@ -424,7 +440,9 @@ class Runner:
     def __init__(self, world: World, blueprint: dict[str, Any], inputs: dict[str, Any]):
         self.world = world
         self.env = make_env(world)
-        self.config = _resolve_inputs({k: v for k, v in blueprint.items() if k != "blueprint"}, inputs)
+        self.config = _resolve_inputs(
+            {k: v for k, v in blueprint.items() if k != "blueprint"}, inputs
+        )
         self.inputs = inputs
         self.mode = self.config.get("mode", "single")
         self.tasks: list[asyncio.Task[None]] = []
@@ -450,8 +468,12 @@ class Runner:
         self.tasks = [t for t in self.tasks if not t.done()]
         return self.tasks
 
-    async def _start(self, variables: dict[str, Any], steps: list[dict[str, Any]],
-                     conditions: list[Any] | None = None) -> None:
+    async def _start(
+        self,
+        variables: dict[str, Any],
+        steps: list[dict[str, Any]],
+        conditions: list[Any] | None = None,
+    ) -> None:
         if self.mode == "restart":
             for task in self.running():
                 task.cancel()
@@ -483,27 +505,41 @@ class Runner:
 
     async def event(self, event_type: str, data: dict[str, Any]) -> None:
         trig = next(
-            t for t in self.config["triggers"]
+            t
+            for t in self.config["triggers"]
             if t.get("trigger") == "event" and t.get("event_type") == event_type
         )
-        await self.trigger({"platform": "event", "id": trig.get("id"),
-                            "event": {"event_type": event_type, "data": data}})
+        await self.trigger(
+            {
+                "platform": "event",
+                "id": trig.get("id"),
+                "event": {"event_type": event_type, "data": data},
+            }
+        )
 
     async def state_change(self, entity_id: str, from_state: str, to_state: str) -> None:
         """A state change, firing every state trigger that matches it."""
         for trig in self.config["triggers"]:
             if trig.get("trigger") != "state":
                 continue
-            entities = trig["entity_id"] if isinstance(trig["entity_id"], list) else [trig["entity_id"]]
+            entities = (
+                trig["entity_id"] if isinstance(trig["entity_id"], list) else [trig["entity_id"]]
+            )
             if entity_id not in entities:
                 continue
             if "from" in trig and trig["from"] is not None and trig["from"] != from_state:
                 continue
             if "to" in trig and trig["to"] is not None and trig["to"] != to_state:
                 continue
-            await self.trigger({"platform": "state", "id": trig.get("id"), "entity_id": entity_id,
-                                "from_state": {"state": from_state},
-                                "to_state": {"state": to_state}})
+            await self.trigger(
+                {
+                    "platform": "state",
+                    "id": trig.get("id"),
+                    "entity_id": entity_id,
+                    "from_state": {"state": from_state},
+                    "to_state": {"state": to_state},
+                }
+            )
 
     async def homeassistant_start(self) -> None:
         trig = next(t for t in self.config["triggers"] if t.get("trigger") == "homeassistant")

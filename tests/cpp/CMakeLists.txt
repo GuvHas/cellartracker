@@ -44,7 +44,8 @@ foreach(RACK 1a 1b 2)
     ${OUT_DIR}/row_lit.inc
     ${OUT_DIR}/strand_command.inc
     ${OUT_DIR}/accept_grid.inc
-    ${OUT_DIR}/take_picture.inc)
+    ${OUT_DIR}/take_picture.inc
+    ${OUT_DIR}/hands_off.inc)
   add_custom_command(
     OUTPUT ${OUTS}
     COMMAND ${Python3_EXECUTABLE}

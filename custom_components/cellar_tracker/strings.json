@@ -74,6 +74,19 @@
       "rack_off_rack": {
         "name": "{rack} bottles off the rack"
       }
+    },
+    "switch": {
+      "rack_manual_control": {
+        "name": "{rack} manual control",
+        "state_attributes": {
+          "changed_by": {
+            "name": "Changed by"
+          },
+          "location": {
+            "name": "Location"
+          }
+        }
+      }
     }
   },
   "services": {

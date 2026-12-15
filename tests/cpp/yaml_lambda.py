@@ -40,6 +40,7 @@ CPP_BLOCKS = (
     "strand_command",
     "accept_grid",
     "take_picture",
+    "hands_off",
 )
 
 

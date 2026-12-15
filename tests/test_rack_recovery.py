@@ -42,12 +42,36 @@ LIGHTS = ("light.wine_rack_1a_row_a", "light.wine_rack_1b_row_h")
 CELLS = 14 * 13
 
 BOTTLES = [
-    {"unique_bottle_id": "u1", "iWine": "1", "Wine": "Barolo", "Vintage": "2016",
-     "Location": LOCATION, "Bin": "A1", "BeginConsume": "2020", "EndConsume": "2040"},
-    {"unique_bottle_id": "u2", "iWine": "2", "Wine": "Rioja", "Vintage": "2010",
-     "Location": LOCATION, "Bin": "H2", "BeginConsume": "2010", "EndConsume": "2020"},
-    {"unique_bottle_id": "u3", "iWine": "3", "Wine": "Port", "Vintage": "2015",
-     "Location": LOCATION, "Bin": "N13", "BeginConsume": "2030", "EndConsume": "2050"},
+    {
+        "unique_bottle_id": "u1",
+        "iWine": "1",
+        "Wine": "Barolo",
+        "Vintage": "2016",
+        "Location": LOCATION,
+        "Bin": "A1",
+        "BeginConsume": "2020",
+        "EndConsume": "2040",
+    },
+    {
+        "unique_bottle_id": "u2",
+        "iWine": "2",
+        "Wine": "Rioja",
+        "Vintage": "2010",
+        "Location": LOCATION,
+        "Bin": "H2",
+        "BeginConsume": "2010",
+        "EndConsume": "2020",
+    },
+    {
+        "unique_bottle_id": "u3",
+        "iWine": "3",
+        "Wine": "Port",
+        "Vintage": "2015",
+        "Location": LOCATION,
+        "Bin": "N13",
+        "BeginConsume": "2030",
+        "EndConsume": "2050",
+    },
 ]
 
 
@@ -338,3 +362,158 @@ def test_a_healthy_board_is_not_disturbed_by_its_neighbours_recovery():
     c = scenario(steps)
     assert c.boards["winerack1aled"].locator == "A1"
     assert not {"replace_rack", "clear_all"} & set(c.extra)
+
+
+# =============================================================================
+# Manual control
+# =============================================================================
+
+
+def manual_switch(c: Cellar):
+    from cellar_tracker.switch import RackManualControlSwitch
+
+    switch = RackManualControlSwitch(c.coordinator, {}, "a", c.coordinator.racks[0])
+    switch.hass = c.hass
+    return switch
+
+
+def manual_scenario(steps):
+    def wrapped(c: Cellar):
+        async def go():
+            c.switch = manual_switch(c)
+            await c.act("show_overview")
+            await c.switch.async_turn_on()
+            await c.deliver_events()
+            await steps(c)
+
+        return go()
+
+    return scenario(wrapped)
+
+
+def test_turning_manual_control_on_tells_every_board_and_sends_no_picture():
+    async def steps(c: Cellar):
+        pass
+
+    c = manual_scenario(steps)
+    assert c.switch.is_on
+    for node in NODES:
+        assert c.boards[node].manual, node
+        assert c.boards[node].log[-1] == "set_manual_control"
+
+
+def test_under_manual_control_a_sync_and_a_grid_change_send_nothing():
+    async def steps(c: Cellar):
+        c.sent_before = len(c.world.calls)
+        await c.automation.state_change(SYNC_SENSOR, "before", "after")
+        await c.automation.state_change(GRID_SENSOR, "before", "after")
+
+    c = manual_scenario(steps)
+    assert c.world.calls[c.sent_before :] == []
+    assert all(c.boards[node].manual for node in NODES)
+
+
+def test_under_manual_control_a_board_that_comes_back_is_only_told_it_is_manual():
+    async def steps(c: Cellar):
+        c.sent_before = len(c.world.calls)
+        await c.reboot("winerack1bled", back_after=10)
+
+    c = manual_scenario(steps)
+    sent = {x.action.split("_", 1)[1] for x in c.world.calls[c.sent_before :] if x.delivered}
+    assert sent == {"set_manual_control"}
+    assert c.boards["winerack1bled"].manual
+    assert c.boards["winerack1bled"].cells is None, "a picture would overwrite rows set by hand"
+
+
+def test_under_manual_control_the_idle_timer_and_a_door_leave_the_rack_alone():
+    async def steps(c: Cellar):
+        c.coordinator.racks_idle_off = 120
+        c.sent_before = len(c.world.calls)
+        await c.act("show_overview", {"only_if_dark": True})
+        for timer in [t for t in c.hass.later if not t[2]]:
+            timer[1](None)
+        await c.deliver_events()
+
+    c = manual_scenario(steps)
+    assert [x for x in c.world.calls[c.sent_before :] if x.delivered] == []
+    assert c.switch.is_on
+
+
+def test_a_dashboard_search_returns_the_rack_to_automatic_and_shows_the_search():
+    async def steps(c: Cellar):
+        await c.act("highlight_bottles", {"bottles": ["u2"]})
+
+    c = manual_scenario(steps)
+    assert not c.switch.is_on
+    assert c.switch.extra_state_attributes["changed_by"] == "dashboard search"
+    for node in NODES:
+        board = c.boards[node]
+        assert not board.manual, node
+        assert board.cells == c.world.attr(GRID_SENSOR, "picture") != c.overview
+        assert board.log[-1] == "replace_rack"
+
+
+def test_a_dashboard_locate_returns_the_rack_to_automatic_over_the_latest_picture():
+    """Background repaints were held back under manual control, so the locate
+    stores the current picture first, for when its hold runs out."""
+
+    async def steps(c: Cellar):
+        c.coordinator.data["racks"][LOCATION]["grid"] = "A" * CELLS  # a sync moved bottles
+        await c.automation.state_change(GRID_SENSOR, "before", "after")
+        await c.act("locate_bottle", {"location": LOCATION, "bin": "H2", "seconds": 120})
+
+    c = manual_scenario(steps)
+    assert not c.switch.is_on
+    assert c.switch.extra_state_attributes["changed_by"] == "dashboard locate"
+    for node in NODES:
+        board = c.boards[node]
+        assert not board.manual
+        assert board.locator == "H2"
+        assert board.cells == "A" * CELLS
+        assert board.log[-2:] == ["light_rack", "light_bin"]
+
+
+def test_the_dashboards_overview_button_returns_the_rack_to_automatic():
+    async def steps(c: Cellar):
+        await c.act("show_overview")
+
+    c = manual_scenario(steps)
+    assert not c.switch.is_on
+    assert c.switch.extra_state_attributes["changed_by"] == "dashboard overview"
+    assert all(c.boards[n].cells == c.overview and not c.boards[n].manual for n in NODES)
+
+
+def test_switching_manual_control_off_by_hand_repaints_the_latest_picture():
+    async def steps(c: Cellar):
+        c.coordinator.data["racks"][LOCATION]["grid"] = "U" * CELLS
+        await c.switch.async_turn_off()
+        await c.deliver_events()
+
+    c = manual_scenario(steps)
+    assert c.switch.extra_state_attributes["changed_by"] == "switched by hand"
+    for node in NODES:
+        assert c.boards[node].cells == "U" * CELLS
+        assert not c.boards[node].manual
+        assert c.boards[node].log[-1] == "replace_rack"
+
+
+def test_a_request_from_before_manual_control_is_not_sent_after_it():
+    """A highlight fired just before the switch went on must not paint over
+    the rows set by hand once it lands."""
+
+    async def steps(c: Cellar):
+        pass
+
+    def wrapped(c: Cellar):
+        async def go():
+            c.switch = manual_switch(c)
+            await c.hass.services.async_call(DOMAIN, "highlight_bottles", {"bottles": ["u2"]})
+            await c.switch.async_turn_on()
+            await c.deliver_events()
+
+        return go()
+
+    c = scenario(wrapped)
+    sent = [x.action.split("_", 1)[1] for x in c.world.calls if x.delivered]
+    assert "replace_rack" not in sent
+    assert all(c.boards[n].manual for n in NODES)

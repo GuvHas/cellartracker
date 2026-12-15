@@ -57,6 +57,8 @@ int bin_from_feed(int led) { return (2 * led + 1) * 1000 / (2 * 60 * 95); }
 struct Strand {
   bool on{false};
   bool rack_effect{false};
+  // The light's brightness, 0-1, which ESPHome applies to the effect's frame.
+  float brightness{1.0f};
   // What the light last showed for itself while not running the Rack effect,
   // such as a colour picked by hand. Unused unless a test sets it.
   Color own_colour{};
@@ -88,9 +90,13 @@ bool lit(int row) {
 #include "rack1a/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, bool is_on, bool running_rack) {
+int command(bool want_lit, bool is_on, bool running_rack, bool at_full, bool leave_alone) {
 #include "rack1a/strand_command.inc"
-  return strand_command(want_lit, is_on, running_rack);
+  return strand_command(want_lit, is_on, running_rack, at_full, leave_alone);
+}
+bool hands(bool manual_flag, bool updating_flag) {
+#include "rack1a/hands_off.inc"
+  return hands_off(manual_flag, updating_flag);
 }
 void paint(FakeLight &it, int kRow) {
 #include "rack1a/row_extent.inc"
@@ -98,11 +104,12 @@ void paint(FakeLight &it, int kRow) {
 #include "rack1a/paint_row.inc"
 }
 /// light_rack (replace = false) or replace_rack (true): the state they leave.
-int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located) {
+int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located,
+            bool *in_manual) {
 #include "rack1a/state_ok.inc"
 #include "rack1a/accept_grid.inc"
 #include "rack1a/take_picture.inc"
-  return take_picture(in_grid, in_replace, in_cells, in_located);
+  return take_picture(in_grid, in_replace, in_cells, in_located, in_manual);
 }
 }  // namespace rack1a
 
@@ -119,9 +126,13 @@ bool lit(int row) {
 #include "rack1b/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, bool is_on, bool running_rack) {
+int command(bool want_lit, bool is_on, bool running_rack, bool at_full, bool leave_alone) {
 #include "rack1b/strand_command.inc"
-  return strand_command(want_lit, is_on, running_rack);
+  return strand_command(want_lit, is_on, running_rack, at_full, leave_alone);
+}
+bool hands(bool manual_flag, bool updating_flag) {
+#include "rack1b/hands_off.inc"
+  return hands_off(manual_flag, updating_flag);
 }
 void paint(FakeLight &it, int kRow) {
 #include "rack1b/row_extent.inc"
@@ -129,11 +140,12 @@ void paint(FakeLight &it, int kRow) {
 #include "rack1b/paint_row.inc"
 }
 /// light_rack (replace = false) or replace_rack (true): the state they leave.
-int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located) {
+int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located,
+            bool *in_manual) {
 #include "rack1b/state_ok.inc"
 #include "rack1b/accept_grid.inc"
 #include "rack1b/take_picture.inc"
-  return take_picture(in_grid, in_replace, in_cells, in_located);
+  return take_picture(in_grid, in_replace, in_cells, in_located, in_manual);
 }
 }  // namespace rack1b
 
@@ -150,9 +162,13 @@ bool lit(int row) {
 #include "rack2/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, bool is_on, bool running_rack) {
+int command(bool want_lit, bool is_on, bool running_rack, bool at_full, bool leave_alone) {
 #include "rack2/strand_command.inc"
-  return strand_command(want_lit, is_on, running_rack);
+  return strand_command(want_lit, is_on, running_rack, at_full, leave_alone);
+}
+bool hands(bool manual_flag, bool updating_flag) {
+#include "rack2/hands_off.inc"
+  return hands_off(manual_flag, updating_flag);
 }
 void paint(FakeLight &it, int kRow) {
 #include "rack2/row_extent.inc"
@@ -160,11 +176,12 @@ void paint(FakeLight &it, int kRow) {
 #include "rack2/paint_row.inc"
 }
 /// light_rack (replace = false) or replace_rack (true): the state they leave.
-int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located) {
+int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located,
+            bool *in_manual) {
 #include "rack2/state_ok.inc"
 #include "rack2/accept_grid.inc"
 #include "rack2/take_picture.inc"
-  return take_picture(in_grid, in_replace, in_cells, in_located);
+  return take_picture(in_grid, in_replace, in_cells, in_located, in_manual);
 }
 }  // namespace rack2
 
@@ -178,6 +195,7 @@ struct BoardState {
   int located{-1};
   Color locator{150, 120, 0};
   bool updating{false};
+  bool manual{false};  // the board's manual_control global
   std::vector<Strand> strands;
 };
 
@@ -187,15 +205,16 @@ struct Board {
   bool fed_from_last_column;
   void (*compose)(const uint8_t *, int, Color, bool);
   bool (*lit)(int);
-  int (*command)(bool, bool, bool);
+  int (*command)(bool, bool, bool, bool, bool);
+  bool (*hands)(bool, bool);
   void (*paint)(FakeLight &, int);
-  int (*picture)(const std::string &, bool, uint8_t *, int *);
+  int (*picture)(const std::string &, bool, uint8_t *, int *, bool *);
 
   /// Sends the board light_rack (replace = false) or replace_rack (true).
   /// Returns the verdict, and changes nothing unless it is accepted.
   int send(BoardState &s, const std::string &grid, bool replace) const {
     std::vector<uint8_t> cells(s.cells.begin(), s.cells.end());
-    const int verdict = picture(grid, replace, cells.data(), &s.located);
+    const int verdict = picture(grid, replace, cells.data(), &s.located, &s.manual);
     s.cells.assign(cells.begin(), cells.end());
     return verdict;
   }
@@ -208,17 +227,24 @@ struct Board {
   }
 
   /// One run of `render` followed by one frame of every strand's effect.
+  /// The render script's order: whether its hands are off the strands, then
+  /// the picture (left as it was when they are), then each strand's command.
   Frame render(BoardState &s) const {
-    std::vector<uint8_t> states(s.cells.begin(), s.cells.end());
-    compose(states.data(), s.located, s.locator, s.updating);
+    const bool leave_alone = hands(s.manual, s.updating);
+    if (!leave_alone) {
+      std::vector<uint8_t> states(s.cells.begin(), s.cells.end());
+      compose(states.data(), s.located, s.locator, s.updating);
+    }
     Frame frame;
     for (int i = 0; i < node_rows; i++) {
       Strand &strand = s.strands[static_cast<size_t>(i)];
       const int row = first_row + i;
-      switch (command(lit(row), strand.on, strand.rack_effect)) {
+      switch (command(lit(row), strand.on, strand.rack_effect, strand.brightness >= 0.999f,
+                      leave_alone)) {
         case kRack:
           strand.on = true;
           strand.rack_effect = true;
+          strand.brightness = 1.0f;  // render's turn_on sets full brightness
           break;
         case kOff:
           strand.on = false;
@@ -229,6 +255,12 @@ struct Board {
       FakeLight it(strand_leds);
       if (strand.on && strand.rack_effect) {
         paint(it, row);
+        for (int p = 0; p < strand_leds; p++) {
+          const Color full = it[p];
+          it[p] = Color(static_cast<int>(full.r * strand.brightness + 0.5f),
+                        static_cast<int>(full.g * strand.brightness + 0.5f),
+                        static_cast<int>(full.b * strand.brightness + 0.5f));
+        }
       } else if (strand.on) {
         for (int p = 0; p < strand_leds; p++) it[p] = strand.own_colour;
       }
@@ -249,15 +281,15 @@ struct Board {
 
 const Board kRack1a{"rack 1A", rack1a::kRows, rack1a::kCols, rack1a::kFirstRow,
                     rack1a::kNodeRows, rack1a::kStrandLeds, false,
-                    rack1a::compose, rack1a::lit, rack1a::command, rack1a::paint,
+                    rack1a::compose, rack1a::lit, rack1a::command, rack1a::hands, rack1a::paint,
                     rack1a::picture};
 const Board kRack1b{"rack 1B", rack1b::kRows, rack1b::kCols, rack1b::kFirstRow,
                     rack1b::kNodeRows, rack1b::kStrandLeds, false,
-                    rack1b::compose, rack1b::lit, rack1b::command, rack1b::paint,
+                    rack1b::compose, rack1b::lit, rack1b::command, rack1b::hands, rack1b::paint,
                     rack1b::picture};
 const Board kRack2{"rack 2", rack2::kRows, rack2::kCols, rack2::kFirstRow,
                    rack2::kNodeRows, rack2::kStrandLeds, true,
-                   rack2::compose, rack2::lit, rack2::command, rack2::paint,
+                   rack2::compose, rack2::lit, rack2::command, rack2::hands, rack2::paint,
                     rack2::picture};
 
 const Board *const kBoards[] = {&kRack1a, &kRack1b, &kRack2};
@@ -442,15 +474,29 @@ TEST_SUITE("render: switching strands") {
   TEST_CASE("the command for every combination") {
     for (const Board *board : kBoards) {
       CAPTURE(board->name);
-      // lit, on, running the Rack effect -> command
-      CHECK(board->command(true, false, false) == kRack);
-      CHECK(board->command(true, false, true) == kRack);
-      CHECK(board->command(true, true, false) == kRack);  // on, but another effect or colour
-      CHECK(board->command(true, true, true) == kKeep);   // already showing the rack
-      CHECK(board->command(false, true, true) == kOff);
-      CHECK(board->command(false, true, false) == kOff);
-      CHECK(board->command(false, false, false) == kKeep);
-      CHECK(board->command(false, false, true) == kKeep);
+      // lit, on, running the Rack effect, at full brightness, hands off
+      CHECK(board->command(true, false, false, true, false) == kRack);
+      CHECK(board->command(true, false, true, true, false) == kRack);
+      CHECK(board->command(true, true, false, true, false) == kRack);  // another effect or colour
+      CHECK(board->command(true, true, true, true, false) == kKeep);   // already showing the rack
+      CHECK(board->command(true, true, true, false, false) == kRack);  // dimmed by hand
+      CHECK(board->command(false, true, true, true, false) == kOff);
+      CHECK(board->command(false, true, false, true, false) == kOff);
+      CHECK(board->command(false, true, true, false, false) == kOff);
+      CHECK(board->command(false, false, false, true, false) == kKeep);
+      CHECK(board->command(false, false, true, true, false) == kKeep);
+      // Hands off: whatever the row and the strand, nothing is called.
+      for (int bits = 0; bits < 16; bits++)
+        CHECK(board->command(bits & 1, bits & 2, bits & 4, bits & 8, true) == kKeep);
+    }
+  }
+
+  TEST_CASE("hands are off the strands under manual control, but never during an update") {
+    for (const Board *board : kBoards) {
+      CHECK_FALSE(board->hands(false, false));
+      CHECK(board->hands(true, false));
+      CHECK_FALSE(board->hands(true, true));
+      CHECK_FALSE(board->hands(false, true));
     }
   }
 
@@ -464,7 +510,8 @@ TEST_SUITE("render: switching strands") {
       board->compose(states.data(), -1, Color(), false);
       for (int i = 0; i < board->node_rows; i++) {
         const Strand &strand = state.strands[static_cast<size_t>(i)];
-        CHECK(board->command(board->lit(board->first_row + i), strand.on, strand.rack_effect) == kKeep);
+        CHECK(board->command(board->lit(board->first_row + i), strand.on, strand.rack_effect,
+                             strand.brightness >= 0.999f, false) == kKeep);
       }
     }
   }
@@ -515,11 +562,16 @@ TEST_SUITE("render: the boards agree") {
     }
   }
 
-  TEST_CASE("strand_command is the same rule on every board") {
-    for (int bits = 0; bits < 8; bits++) {
-      const bool a = bits & 1, b = bits & 2, c = bits & 4;
-      CHECK(kRack1a.command(a, b, c) == kRack1b.command(a, b, c));
-      CHECK(kRack1a.command(a, b, c) == kRack2.command(a, b, c));
+  TEST_CASE("strand_command and hands_off are the same rule on every board") {
+    for (int bits = 0; bits < 32; bits++) {
+      const bool a = bits & 1, b = bits & 2, c = bits & 4, d = bits & 8, e = bits & 16;
+      CHECK(kRack1a.command(a, b, c, d, e) == kRack1b.command(a, b, c, d, e));
+      CHECK(kRack1a.command(a, b, c, d, e) == kRack2.command(a, b, c, d, e));
+    }
+    for (int bits = 0; bits < 4; bits++) {
+      const bool a = bits & 1, b = bits & 2;
+      CHECK(kRack1a.hands(a, b) == kRack1b.hands(a, b));
+      CHECK(kRack1a.hands(a, b) == kRack2.hands(a, b));
     }
   }
 }
@@ -634,21 +686,139 @@ TEST_SUITE("pictures: light_rack and replace_rack") {
                                       std::string(183, 'R'), std::string(182, '?')}) {
         uint8_t a[182] = {}, b[182] = {};
         int la = 5, lb = 5;
-        CHECK(rack1a::picture(sent, replace, a, &la) == rack1b::picture(sent, replace, b, &lb));
+        bool ma = true, mb = true;
+        CHECK(rack1a::picture(sent, replace, a, &la, &ma) ==
+              rack1b::picture(sent, replace, b, &lb, &mb));
         CHECK(std::memcmp(a, b, sizeof a) == 0);
         CHECK(la == lb);
+        CHECK(ma == mb);
       }
       // Rack 2 is a different size: the same letters over its own envelope.
       for (int c = 1; c < 128; c++) {
         const char letter = static_cast<char>(c);
         uint8_t a[182] = {}, r2[49] = {};
         int la = 5, l2 = 5;
+        bool ma = true, m2 = true;
         CAPTURE(c);
-        CHECK(rack1a::picture(std::string(182, letter), replace, a, &la) ==
-              rack2::picture(std::string(49, letter), replace, r2, &l2));
+        CHECK(rack1a::picture(std::string(182, letter), replace, a, &la, &ma) ==
+              rack2::picture(std::string(49, letter), replace, r2, &l2, &m2));
         CHECK(a[0] == r2[0]);
         CHECK(la == l2);
+        CHECK(ma == m2);
       }
+    }
+  }
+}
+
+TEST_SUITE("manual control") {
+  /// A board showing `grid` in Automatic, then put under manual control,
+  /// with row 0 set to a colour by hand and row 1 dimmed by hand.
+  BoardState under_manual(const Board &board, const std::string &grid) {
+    BoardState state = board.fresh(grid);
+    board.render(state);
+    state.manual = true;
+    state.strands[0].rack_effect = false;
+    state.strands[0].on = true;
+    state.strands[0].own_colour = Color(255, 0, 255);
+    state.strands[1].brightness = 0.5f;
+    return state;
+  }
+
+  /// What a board under manual control shows: row 0 the hand-set colour, row
+  /// 1 the picture at half brightness, every other row the picture.
+  template <typename Picture>
+  auto manual_frame(const Board &board, Picture picture_at) {
+    return [&board, picture_at](int r, int c) {
+      if (r == board.first_row) return Color(255, 0, 255);
+      const Color full = picture_at(r, c);
+      if (r == board.first_row + 1)
+        return Color(static_cast<int>(full.r * 0.5f + 0.5f), static_cast<int>(full.g * 0.5f + 0.5f),
+                     static_cast<int>(full.b * 0.5f + 0.5f));
+      return full;
+    };
+  }
+
+  std::string lit_rack(const Board &board) {
+    // Every row lit, so every strand is on before manual control starts.
+    std::string grid = every_state_grid(board);
+    for (int r = 0; r < board.rows; r++) grid[static_cast<size_t>(cell(board, r, 0))] = 'R';
+    return grid;
+  }
+
+  TEST_CASE("a background repaint under manual control changes no pixel") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      const std::string before = lit_rack(*board);
+      BoardState state = under_manual(*board, before);
+      const auto expected = manual_frame(*board, [&](int r, int c) {
+        return palette(state_at(*board, before, r, c));
+      });
+      check_every_pixel(*board, board->render(state), expected);
+
+      std::string next(static_cast<size_t>(board->rows * board->cols), 'P');
+      REQUIRE(board->send(state, next, false) == 0);  // light_rack
+      CHECK(state.manual);
+      check_every_pixel(*board, board->render(state), expected);
+    }
+  }
+
+  TEST_CASE("a locator's hold running out under manual control changes no pixel") {
+    for (const Board *board : kBoards) {
+      const std::string before = lit_rack(*board);
+      BoardState state = under_manual(*board, before);
+      state.located = -1;
+      check_every_pixel(*board, board->render(state), manual_frame(*board, [&](int r, int c) {
+        return palette(state_at(*board, before, r, c));
+      }));
+    }
+  }
+
+  TEST_CASE("a firmware update is dark under manual control too") {
+    for (const Board *board : kBoards) {
+      BoardState state = under_manual(*board, lit_rack(*board));
+      state.updating = true;
+      check_every_pixel(*board, board->render(state), [](int, int) { return kBlack; });
+      for (const Strand &strand : state.strands) CHECK_FALSE(strand.on);
+    }
+  }
+
+  TEST_CASE("replace_rack ends manual control: every row back on the picture, at full brightness") {
+    for (const Board *board : kBoards) {
+      BoardState state = under_manual(*board, lit_rack(*board));
+      const std::string next = every_state_grid(*board);
+      REQUIRE(board->send(state, next, true) == 0);
+      CHECK_FALSE(state.manual);
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, next, r, c));
+      });
+      for (const Strand &strand : state.strands) {
+        if (strand.on) {
+          CHECK(strand.rack_effect);
+          CHECK(strand.brightness == doctest::Approx(1.0f));
+        }
+      }
+    }
+  }
+
+  TEST_CASE("light_rack does not end manual control, and a refused replace_rack does not either") {
+    for (const Board *board : kBoards) {
+      BoardState state = under_manual(*board, lit_rack(*board));
+      REQUIRE(board->send(state, every_state_grid(*board), false) == 0);
+      CHECK(state.manual);
+      CHECK(board->send(state, "R", true) != 0);
+      CHECK(state.manual);
+    }
+  }
+
+  TEST_CASE("in Automatic a row dimmed by hand is put back to full brightness") {
+    for (const Board *board : kBoards) {
+      const std::string grid = lit_rack(*board);
+      BoardState state = board->fresh(grid);
+      board->render(state);
+      state.strands[1].brightness = 0.3f;
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, grid, r, c));
+      });
     }
   }
 }

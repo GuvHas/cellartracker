@@ -130,6 +130,11 @@ triggers:
   - trigger: event
     event_type: cellartracker_rack_paint
     id: dashboard
+  # The rack's Manual control switch going on. (Going off is a paint event:
+  # the picture comes back with it.)
+  - trigger: event
+    event_type: cellartracker_rack_manual
+    id: manual
 
 conditions:
   - condition: template
@@ -213,6 +218,26 @@ actions:
 
       - conditions:
           - condition: trigger
+            id: manual
+        sequence:
+          # Every board on the rack leaves its strands alone from now on, so
+          # rows set by hand keep their colour.
+          - repeat:
+              for_each: "{{ node_names }}"
+              sequence:
+                - if:
+                    - condition: template
+                      value_template: >-
+                        {{ trigger.event.data.revision is not defined
+                           or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                  then:
+                    - action: "esphome.{{ repeat.item }}_set_manual_control"
+                      continue_on_error: true
+                      data:
+                        manual: "{{ trigger.event.data.manual | bool(false) }}"
+
+      - conditions:
+          - condition: trigger
             id:
               - reconnected
               - started
@@ -261,16 +286,29 @@ actions:
                               {%- endif -%}
                             {%- else -%} -1
                             {%- endif -%}
+                          manual: "{{ state_attr(grid_sensor, 'manual') is true }}"
                       - repeat:
                           for_each: "{{ node_names }}"
                           sequence:
+                            # Under manual control a board is only told so:
+                            # a picture would overwrite the rows set by hand.
+                            # One that rebooted stays dark until they are set
+                            # again or the rack goes back to Automatic.
+                            - if:
+                                - condition: template
+                                  value_template: "{{ manual }}"
+                              then:
+                                - action: "esphome.{{ repeat.item }}_set_manual_control"
+                                  continue_on_error: true
+                                  data:
+                                    manual: true
                             # light_rack, never replace_rack: it leaves a
                             # board that did not reboot exactly as it was,
                             # running locator included.
                             - if:
                                 - condition: template
                                   value_template: >-
-                                    {{ showing != 'off'
+                                    {{ not manual and showing != 'off'
                                        and picture is string
                                        and picture | length == states(grid_sensor) | length
                                        and picture is match('^[.NARUP]*$') }}
@@ -283,7 +321,7 @@ actions:
                             # with the time it has left; 0 holds it.
                             - if:
                                 - condition: template
-                                  value_template: "{{ locator_left | int(-1) >= 0 }}"
+                                  value_template: "{{ not manual and locator_left | int(-1) >= 0 }}"
                               then:
                                 - action: "esphome.{{ repeat.item }}_light_bin"
                                   continue_on_error: true
@@ -301,13 +339,16 @@ actions:
 
     default:
       # A sync or a grid change: the rack's grid, over the overview only. A
-      # rack that went dark after being left alone stays dark, and a highlight
-      # someone is looking at is not wiped by a sync. "showing" is missing on
+      # rack that went dark after being left alone stays dark, a highlight
+      # someone is looking at is not wiped by a sync, and a rack under Manual
+      # control is left alone. "showing" is missing on
       # versions before it existed: repaint. The boards keep a running
       # locator on top of it, so a repaint that lands while you are looking
       # for a bottle does not steal the answer.
       - condition: template
-        value_template: "{{ state_attr(grid_sensor, 'showing') in [none, 'overview'] }}"
+        value_template: >-
+          {{ state_attr(grid_sensor, 'showing') in [none, 'overview']
+             and state_attr(grid_sensor, 'manual') is not true }}
       - repeat:
           for_each: "{{ node_names }}"
           sequence:

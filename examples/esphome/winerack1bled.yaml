@@ -354,19 +354,35 @@ substitutions:
     };
 
   # What `render` does to one strand: leave it (kStrandKeep), switch it on to
-  # the Rack effect (kStrandRack) or switch it off (kStrandOff). Only a strand
-  # whose state has to change is called: every call logs and sends Home
-  # Assistant a state message, and calling all of them on every render made a
-  # burst of dashboard clicks a flood, enough to drop the API connection. A lit
-  # strand already running the effect needs nothing, because the effect reads
-  # cell_rgb on its next frame. tests/cpp compiles this text.
+  # the Rack effect at full brightness (kStrandRack) or switch it off
+  # (kStrandOff). Only a strand whose state has to change is called: every
+  # call logs and sends Home Assistant a state message, and calling all of
+  # them on every render made a burst of dashboard clicks a flood, enough to
+  # drop the API connection. A lit strand already running the effect at full
+  # brightness needs nothing, because the effect reads cell_rgb on its next
+  # frame; one switched to a colour or dimmed by hand is taken back. With
+  # `leave_strands` (see hands_off) nothing is called at all.
+  # tests/cpp compiles this text.
   strand_command: |-
     constexpr int kStrandKeep = 0;
     constexpr int kStrandRack = 1;
     constexpr int kStrandOff = 2;
-    auto strand_command = [](bool row_has_light, bool strand_on, bool showing_rack) -> int {
-      if (row_has_light) return strand_on && showing_rack ? kStrandKeep : kStrandRack;
+    auto strand_command = [](bool row_has_light, bool strand_on, bool showing_rack,
+                             bool full_brightness, bool leave_strands) -> int {
+      if (leave_strands) return kStrandKeep;
+      if (row_has_light)
+        return strand_on && showing_rack && full_brightness ? kStrandKeep : kStrandRack;
       return strand_on ? kStrandOff : kStrandKeep;
+    };
+
+  # Whether `render` keeps its hands off the strands and the picture: under
+  # manual control (set_manual_control), so rows set by hand in Home Assistant
+  # keep their colour and rows still running the Rack effect keep the picture
+  # they had - but never while a firmware update is written, which is dark
+  # whatever else is asked. tests/cpp compiles this text.
+  hands_off: |-
+    auto hands_off = [](bool manual_control, bool updating) -> bool {
+      return manual_control && !updating;
     };
 
   # A grid sent to light_rack or replace_rack, checked whole before any cell
@@ -388,15 +404,19 @@ substitutions:
     };
 
   # What light_rack (`replace` false) and replace_rack (true) do to the state:
-  # store the grid, and for replace_rack also end a locator, so the new picture
-  # shows at once. A refused grid changes neither. The actions stop the
-  # locator's hold timer and render once when this returns kGridOk. Needs
-  # accept_grid declared ahead of it. tests/cpp compiles this text.
+  # store the grid, and for replace_rack also end a locator and manual
+  # control, so the new picture shows at once on every row. A refused grid
+  # changes nothing. The actions stop the locator's hold timer and render once
+  # when this returns kGridOk. Needs accept_grid declared ahead of it.
+  # tests/cpp compiles this text.
   take_picture: |-
     auto take_picture = [&accept_grid](const std::string &sent, bool replace, uint8_t *cells,
-                                       int *located) -> int {
+                                       int *located, bool *manual) -> int {
       const int verdict = accept_grid(sent, cells);
-      if (verdict == kGridOk && replace) *located = -1;
+      if (verdict == kGridOk && replace) {
+        *located = -1;
+        *manual = false;
+      }
       return verdict;
     };
 
@@ -512,7 +532,8 @@ api:
                 ${state_ok}
                 ${accept_grid}
                 ${take_picture}
-                const int verdict = take_picture(grid, false, id(cell_state), &id(locate_cell));
+                const int verdict = take_picture(grid, false, id(cell_state), &id(locate_cell),
+                                                 &id(manual_control));
                 if (verdict == kGridWrongLength)
                   ESP_LOGW("winerack", "light_rack: grid has %u cells, expected %d",
                            (unsigned) grid.length(), ${rack_cells});
@@ -537,7 +558,8 @@ api:
                 ${state_ok}
                 ${accept_grid}
                 ${take_picture}
-                const int verdict = take_picture(grid, true, id(cell_state), &id(locate_cell));
+                const int verdict = take_picture(grid, true, id(cell_state), &id(locate_cell),
+                                                 &id(manual_control));
                 if (verdict == kGridWrongLength)
                   ESP_LOGW("winerack", "replace_rack: grid has %u cells, expected %d",
                            (unsigned) grid.length(), ${rack_cells});
@@ -639,6 +661,8 @@ api:
                 id(locate_r) = colour.r;
                 id(locate_g) = colour.g;
                 id(locate_b) = colour.b;
+                // A bin asked for on purpose: the rack is back on automatic.
+                id(manual_control) = false;
                 return true;
             then:
               - script.execute: render
@@ -659,6 +683,23 @@ api:
         - lambda: |-
             for (int i = 0; i < ${rack_cells}; i++) id(cell_state)[i] = (uint8_t) '.';
             id(locate_cell) = -1;
+            id(manual_control) = false;
+        - script.execute: render
+
+    # --- Manual control ---------------------------------------------------
+    # The rack's Manual control switch in Home Assistant, sent to every board
+    # on the rack. While it is on, `render` leaves the strands and the picture
+    # alone, so rows set by hand keep their colour and brightness through a
+    # background light_rack or a locator running out. A firmware update still
+    # puts the rack out. replace_rack, light_bin and clear_all are asked for
+    # on purpose and end it; turning it off here repaints the picture held.
+    # Never restored: a board that reboots comes back on automatic and dark,
+    # and Home Assistant sends it manual control again when it reconnects.
+    - action: set_manual_control
+      variables:
+        manual: bool
+      then:
+        - lambda: 'id(manual_control) = manual;'
         - script.execute: render
 
 ota:
@@ -857,6 +898,11 @@ globals:
     type: int
     restore_value: false
     initial_value: '0'
+  # See the set_manual_control action.
+  - id: manual_control
+    type: bool
+    restore_value: false
+    initial_value: 'false'
 
   - id: cell_state
     type: uint8_t[182] # rack_cells
@@ -926,10 +972,17 @@ script:
           ${row_lit}
           ${strand_command}
 
-          // Dark while a firmware update is written; see `ota:`.
-          compose_cells(id(cell_state), id(locate_cell),
-                        Color(id(locate_r), id(locate_g), id(locate_b)),
-                        id(ota_active), id(cell_rgb));
+          ${hands_off}
+
+          // Under manual control the picture is left exactly as it was, so a
+          // row still running the Rack effect does not change either. Dark
+          // while a firmware update is written, manual or not; see `ota:`.
+          const bool leave_strands = hands_off(id(manual_control), id(ota_active));
+          if (!leave_strands) {
+            compose_cells(id(cell_state), id(locate_cell),
+                          Color(id(locate_r), id(locate_g), id(locate_b)),
+                          id(ota_active), id(cell_rgb));
+          }
 
           // One strand per bin row this board drives, in row order. A row with
           // nothing to show is switched off, so Home Assistant's light
@@ -942,10 +995,13 @@ script:
             auto *light = strand[s];
             const int command = strand_command(row_lit(id(cell_rgb), ${node_first_row} + s),
                                                light->remote_values.is_on(),
-                                               light->get_current_effect_index() == 1);
+                                               light->get_current_effect_index() == 1,
+                                               light->remote_values.get_brightness() >= 0.999f,
+                                               leave_strands);
             if (command == kStrandRack) {
               auto call = light->turn_on();
               call.set_effect("Rack");
+              call.set_brightness(1.0f);
               call.perform();
             } else if (command == kStrandOff) {
               light->turn_off().perform();

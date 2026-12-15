@@ -5,7 +5,7 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "cellar_tracker"
-PLATFORMS = ["sensor"]
+PLATFORMS = ["sensor", "switch"]
 
 # The dashboard page ships inside the integration directory so that a HACS
 # download installs it - HACS copies custom_components/cellar_tracker and

@@ -90,6 +90,16 @@ variables:
        | map('replace', '-', '_') | list }}
 
 sequence:
+  # A rack under Manual control is yours: this script does not paint over the
+  # rows you set. Turn the rack's Manual control switch off first (or use the
+  # dashboard, which does that for you).
+  - if:
+      - condition: template
+        value_template: "{{ state_attr(grid_sensor, 'manual') is true }}"
+    then:
+      - stop: >-
+          {{ state_attr(grid_sensor, 'location') }} is under Manual control; turn its
+          Manual control switch off first
   - choose:
       - conditions: "{{ (command | default('locate')) == 'locate' }}"
         sequence:

@@ -843,6 +843,11 @@ def _action(call: dict) -> str:
     return m.group(1)
 
 
+def _controls_choose() -> dict:
+    """The controls script's choice of command, after its Manual control check."""
+    return next(step for step in CONTROLS["sequence"] if "choose" in step)
+
+
 def _blueprint_calls() -> list[dict]:
     return _calls(PAINT) + _calls(CONTROLS)
 
@@ -850,7 +855,7 @@ def _blueprint_calls() -> list[dict]:
 def test_the_blueprints_call_the_nodes():
     """The rest of this section proves nothing if it finds no calls."""
     names = {_action(c) for c in _blueprint_calls()}
-    assert names == {"light_rack", "replace_rack", "light_bin", "clear_all"}
+    assert names == {"light_rack", "replace_rack", "light_bin", "clear_all", "set_manual_control"}
 
 
 def test_every_call_goes_to_every_board_on_the_rack():
@@ -899,7 +904,7 @@ def test_every_field_the_blueprints_send_is_a_variable_the_node_takes():
 
 def test_the_locator_sends_exactly_the_variables_light_bin_takes():
     """It builds its payload once and hands the same dict to every board."""
-    locate = CONTROLS["sequence"][0]["choose"][0]["sequence"]
+    locate = _controls_choose()["choose"][0]["sequence"]
     payload = locate[0]["variables"]["payload"]
     for node in NODES.values():
         assert set(payload) == _node_actions(node)["light_bin"]
@@ -1068,7 +1073,7 @@ def test_every_sync_repaints_even_when_the_grid_has_not_changed():
 def test_each_command_does_what_its_label_says():
     options = CONTROLS["fields"]["command"]["selector"]["select"]["options"]
     assert {o["value"] for o in options} == {"locate", "overview", "off"}
-    locate, off = CONTROLS["sequence"][0]["choose"]
+    locate, off = _controls_choose()["choose"]
     assert "'locate'" in locate["conditions"]
     assert [_action(c) for c in _calls(locate)] == ["light_bin"]
     assert "'off'" in off["conditions"]
@@ -1078,10 +1083,10 @@ def test_each_command_does_what_its_label_says():
 def test_the_paint_automation_answers_the_dashboards_events():
     """The integration fires these by name; a renamed trigger would leave the
     dashboard's taps and filters lighting nothing, silently."""
-    from cellar_tracker.const import EVENT_RACK_LOCATE, EVENT_RACK_PAINT
+    from cellar_tracker.const import EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
 
     listened = {t["event_type"] for t in PAINT["triggers"] if t["trigger"] == "event"}
-    assert listened == {EVENT_RACK_LOCATE, EVENT_RACK_PAINT}
+    assert listened == {EVENT_RACK_LOCATE, EVENT_RACK_PAINT, EVENT_RACK_MANUAL}
 
 
 def test_each_rack_answers_only_events_for_its_own_location():
@@ -1238,3 +1243,100 @@ def test_light_row_refuses_rather_than_guesses():
         assert "${parse_row}" in body and "parse_row(row.c_str())" in body, name
         assert "states.length() > (size_t) ${rack_cols}" in body, name
         assert body.index("return;") < body.index("id(cell_state)["), name
+
+
+# --------------------------------------------------------------------------
+# One behaviour on three self-contained boards
+#
+# Each board's file is deployable on its own, through its GitHub package URL,
+# so the shared logic is pasted into each rather than included. The C++ is
+# compiled from every file and run against the same expectations in
+# tests/cpp/test_render.cpp; these hold the YAML around it together.
+# --------------------------------------------------------------------------
+def _actions(node: dict) -> dict[str, dict]:
+    return {a["action"]: a for a in node["api"]["actions"]}
+
+
+def test_every_board_takes_the_same_actions_with_the_same_variables():
+    surfaces = {
+        name: {action: a.get("variables", {}) for action, a in _actions(node).items()}
+        for name, node in NODES.items()
+    }
+    first = surfaces["winerack1aled"]
+    assert set(first) == {
+        "light_rack",
+        "replace_rack",
+        "light_row",
+        "light_bin",
+        "clear_all",
+        "set_manual_control",
+    }
+    for name, surface in surfaces.items():
+        assert surface == first, name
+    assert first["set_manual_control"] == {"manual": "bool"}
+    assert first["light_rack"] == first["replace_rack"] == {"grid": "string"}
+
+
+def test_the_render_script_and_the_ota_hooks_are_one_text_on_every_board():
+    """Everything board-specific in them is a substitution."""
+    for section in ("script", "ota"):
+        texts = {name: yaml.safe_dump(node[section]) for name, node in NODES.items()}
+        assert len(set(texts.values())) == 1, section
+
+
+def test_the_picture_actions_are_one_text_on_every_board():
+    """light_rack, replace_rack, clear_all and set_manual_control. (light_row's
+    log message names the rack's last row, and rack 2's light_bin refuses a bin
+    the rack does not have, where rack 1's halves let the half that does not
+    hold it go dark.)"""
+    for action in ("light_rack", "replace_rack", "clear_all", "set_manual_control"):
+        texts = {name: yaml.safe_dump(_actions(node)[action]) for name, node in NODES.items()}
+        assert len(set(texts.values())) == 1, action
+
+
+def test_the_shared_cpp_is_one_text_on_every_board():
+    """Byte for byte before substitution; tests/cpp compiles each board's copy."""
+    from cpp.yaml_lambda import CPP_BLOCKS
+
+    for block in CPP_BLOCKS:
+        texts = {name: node["substitutions"][block] for name, node in NODES.items()}
+        assert len(set(texts.values())) == 1, block
+
+
+def test_a_request_made_on_purpose_ends_manual_control_on_the_board():
+    """replace_rack through take_picture (run in tests/cpp); light_bin and
+    clear_all in their own lambdas, once the request is accepted."""
+    for name, node in NODES.items():
+        bin_check = _node_action_lambda(node, "light_bin")
+        assert "id(manual_control) = false;" in bin_check, name
+        assert bin_check.index("id(manual_control) = false;") > bin_check.rindex("return false;")
+        clear = next(s["lambda"] for s in _actions(node)["clear_all"]["then"] if "lambda" in s)
+        assert "id(manual_control) = false;" in clear, name
+        replace = _node_action_lambda(node, "replace_rack")
+        assert "take_picture(grid, true," in replace and "&id(manual_control)" in replace, name
+        background = _node_action_lambda(node, "light_rack")
+        assert "take_picture(grid, false," in background, name
+
+
+def test_manual_control_starts_off_after_every_boot():
+    """Home Assistant tells a board that comes back; a flag kept in flash would
+    leave a rack ignoring the dashboard after a power cut."""
+    for name, node in NODES.items():
+        (flag,) = [g for g in node["globals"] if g["id"] == "manual_control"]
+        assert flag["type"] == "bool" and flag["restore_value"] is False, name
+        assert flag["initial_value"] == "false", name
+
+
+def test_render_feeds_the_tested_functions_the_boards_real_state():
+    """The glue between the tested C++ and ESPHome: which globals and which
+    light properties go in, and full brightness when a strand is taken back."""
+    render = next(s for s in NODE1A["script"] if s["id"] == "render")["then"][0]["lambda"]
+    assert "hands_off(id(manual_control), id(ota_active))" in render
+    assert "if (!leave_strands) {" in render
+    for wired in (
+        "light->remote_values.is_on()",
+        "light->get_current_effect_index() == 1",
+        "light->remote_values.get_brightness() >= 0.999f",
+        "call.set_brightness(1.0f);",
+    ):
+        assert wired in render, wired

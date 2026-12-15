@@ -691,6 +691,39 @@ _module(
 sys.modules["homeassistant.helpers.update_coordinator"].CoordinatorEntity = CoordinatorEntity
 
 
+class SwitchEntity(SensorEntity):
+    """Stub of homeassistant.components.switch.SwitchEntity.
+
+    The same Entity surface as the sensor stub, plus ``is_on`` from
+    ``_attr_is_on`` as Home Assistant resolves it.
+    """
+
+    _attr_is_on = None
+
+    @property
+    def is_on(self):
+        return self._attr_is_on
+
+
+_module("homeassistant.components.switch", SwitchEntity=SwitchEntity)
+
+
+class RestoreEntity:
+    """Stub of helpers.restore_state.RestoreEntity.
+
+    ``last_state`` is what Home Assistant saved for the entity before it
+    restarted; a test sets it before adding the entity.
+    """
+
+    last_state = None
+
+    async def async_get_last_state(self):
+        return self.last_state
+
+
+_module("homeassistant.helpers.restore_state", RestoreEntity=RestoreEntity)
+
+
 class FakeCoordinator:
     """Stands in for WineCellarData in view tests.
 

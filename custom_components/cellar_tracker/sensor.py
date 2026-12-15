@@ -98,6 +98,26 @@ def _count(
     return 0 if data is None else data.get(key, 0)
 
 
+def cellar_device_info(entry: CellarTrackerConfigEntry) -> DeviceInfo:
+    """The one device every entity of an entry belongs to, sensors and switches.
+
+    Named after the account so two configured cellars are distinguishable.
+    entry.title is the username by default and follows a rename of the config
+    entry; a device the user renamed themselves keeps their name regardless.
+    The identifiers are unchanged, so this renames the existing device rather
+    than creating a second one.
+    """
+    return DeviceInfo(
+        identifiers={(DOMAIN, entry.entry_id)},
+        name=entry.title or "CellarTracker",
+        manufacturer="CellarTracker",
+        model="Inventory",
+        # The enum rather than the string it happens to equal: a typo in a
+        # bare "service" would silently produce a normal device.
+        entry_type=DeviceEntryType.SERVICE,
+    )
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: CellarTrackerConfigEntry,
@@ -110,20 +130,7 @@ async def async_setup_entry(
         entry.options.get(CONF_CURRENCY, entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY))
     )
 
-    # Name the device after the account so two configured cellars are
-    # distinguishable. entry.title is the username by default and follows a
-    # rename of the config entry; a device the user renamed themselves keeps
-    # their name regardless. The identifiers are unchanged, so this renames the
-    # existing device rather than creating a second one.
-    device_info = DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name=entry.title or "CellarTracker",
-        manufacturer="CellarTracker",
-        model="Inventory",
-        # The enum rather than the string it happens to equal: a typo in a
-        # bare "service" would silently produce a normal device.
-        entry_type=DeviceEntryType.SERVICE,
-    )
+    device_info = cellar_device_info(entry)
 
     sensors = [
         TotalBottlesSensor(coordinator, device_info, entry.entry_id),
@@ -259,7 +266,7 @@ class CellarLastSyncSensor(CoordinatorEntity[WineCellarData], SensorEntity):
         return self.coordinator.last_success
 
 
-def _rack_slug(location: str) -> str:
+def rack_slug(location: str) -> str:
     """A unique-id fragment for a rack, stable across renames of its sensors.
 
     Readable, plus a short hash of the exact location: the readable part alone
@@ -292,7 +299,7 @@ class _RackSensor(CoordinatorEntity[WineCellarData], SensorEntity):
         super().__init__(coordinator)
         self.entity_description = DESCRIPTIONS_BY_KEY[self._key]
         self._rack = rack
-        self._attr_unique_id = f"{entry_id}_{self._key}_{_rack_slug(rack.location)}"
+        self._attr_unique_id = f"{entry_id}_{self._key}_{rack_slug(rack.location)}"
         self._attr_device_info = device_info
         self._attr_translation_placeholders = {"rack": rack.location}
 
