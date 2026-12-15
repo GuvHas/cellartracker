@@ -105,10 +105,10 @@ bool lit(int row) {
 #include "rack1a/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, int want_effect, bool is_on, int running_effect, bool at_full,
+int command(bool want_lit, int want_effect, bool is_on, int in_running, bool at_full,
             bool leave_alone) {
 #include "rack1a/strand_command.inc"
-  return strand_command(want_lit, want_effect, is_on, running_effect, at_full, leave_alone);
+  return strand_command(want_lit, want_effect, is_on, in_running, at_full, leave_alone);
 }
 int effect_for(int in_pulse_cell, int in_row) {
 #include "rack1a/strand_effect.inc"
@@ -174,10 +174,10 @@ bool lit(int row) {
 #include "rack1b/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, int want_effect, bool is_on, int running_effect, bool at_full,
+int command(bool want_lit, int want_effect, bool is_on, int in_running, bool at_full,
             bool leave_alone) {
 #include "rack1b/strand_command.inc"
-  return strand_command(want_lit, want_effect, is_on, running_effect, at_full, leave_alone);
+  return strand_command(want_lit, want_effect, is_on, in_running, at_full, leave_alone);
 }
 int effect_for(int in_pulse_cell, int in_row) {
 #include "rack1b/strand_effect.inc"
@@ -243,10 +243,10 @@ bool lit(int row) {
 #include "rack2/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, int want_effect, bool is_on, int running_effect, bool at_full,
+int command(bool want_lit, int want_effect, bool is_on, int in_running, bool at_full,
             bool leave_alone) {
 #include "rack2/strand_command.inc"
-  return strand_command(want_lit, want_effect, is_on, running_effect, at_full, leave_alone);
+  return strand_command(want_lit, want_effect, is_on, in_running, at_full, leave_alone);
 }
 int effect_for(int in_pulse_cell, int in_row) {
 #include "rack2/strand_effect.inc"
@@ -1044,6 +1044,13 @@ TEST_SUITE("pulsing locator") {
   /// The bin the tests locate on `board`: its last row, second bin.
   int test_bin(const Board &board) { return cell(board, board.first_row + board.node_rows - 1, 1); }
 
+  /// A pixel of that bin, from geometry: the first whose centre lies in it.
+  size_t test_pixel(const Board &board) {
+    int p = 0;
+    while (board.column_of(p) != 1) p++;
+    return static_cast<size_t>(p);
+  }
+
   /// Only `bin` lit, in `colour`.
   auto only(const Board &board, int bin, Color colour) {
     return [&board, bin, colour](int r, int c) { return cell(board, r, c) == bin ? colour : kBlack; };
@@ -1134,11 +1141,12 @@ TEST_SUITE("pulsing locator") {
       const int bin = test_bin(*board);
       BoardState state = located(*board, bin, 0);
       const int strand = board->node_rows - 1;
-      Color before = board->frame(state)[static_cast<size_t>(strand)][8];
-      REQUIRE(before == kLocator);  // pixel 8 is in bin 2 from either feed end
+      const size_t pixel = test_pixel(*board);
+      Color before = board->frame(state)[static_cast<size_t>(strand)][pixel];
+      REQUIRE(before == kLocator);
       for (uint32_t t = 20; t <= 2 * kDefaultPeriod; t += 20) {
         state.now = t;
-        const Color now = board->frame(state)[static_cast<size_t>(strand)][8];
+        const Color now = board->frame(state)[static_cast<size_t>(strand)][pixel];
         CAPTURE(t);
         CHECK(close(now, before, 5));
         before = now;
@@ -1167,7 +1175,7 @@ TEST_SUITE("pulsing locator") {
       std::vector<Color> seen;
       for (uint32_t t = 0; t <= kDefaultPeriod; t += 20) {
         state.now = t;
-        seen.push_back(board->frame(state)[static_cast<size_t>(board->node_rows - 1)][8]);
+        seen.push_back(board->frame(state)[static_cast<size_t>(board->node_rows - 1)][test_pixel(*board)]);
       }
       CHECK(std::count(seen.begin(), seen.end(), seen.front()) < static_cast<long>(seen.size()));
       state.now = 1234;

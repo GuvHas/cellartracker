@@ -806,7 +806,10 @@ A bin usually holds several bottles. It shows the one that most wants dealing wi
 drink-this-year, then ready, then aging, then a bottle with no window at all.
 
 There is also a **locator** — one bin lit on its own with the rest of the rack dark, for finding a
-particular bottle. Tap the bottle on the dashboard and its bin lights; the
+particular bottle. The bin breathes: it starts at full brightness and fades smoothly down to 20 %
+and back, once every two seconds, so it is easy to spot from across the cellar. The board animates
+it itself, so the pulse sends Home Assistant nothing and keeps going if the network drops. Tap the
+bottle on the dashboard and its bin lights; the
 [dashboard](#the-dashboard) can also light just the bottles a chip or search picks out. Without
 the dashboard, run that rack's controls script with **Light one bin**. It holds for 120 seconds by default (`0` holds
 until something else changes the rack), and takes an optional colour. The overview comes back
@@ -824,6 +827,14 @@ data:
 **Show the cellar overview** cancels a running locator and repaints the rack straight away, in
 one call per board (no dark frame in between); **Turn the LEDs off** puts it out. A rack that was
 turned off comes back on its own at the next sync.
+
+The pulse's period is the `locate_pulse_ms` substitution in each board's YAML (default `"2000"`;
+`"0"` holds the locator steady, as before 0.0.42), and its dimmest point `locate_pulse_floor_pct`
+(default `"20"`). Changing either means re-flashing that board. Locating another bin, or the same
+one again, restarts the breath at full brightness; a background refresh does not. Under
+**Manual control** a locator stops breathing and holds its full colour, and during a firmware
+update the rack is dark as before. Only the row holding the bin redraws fast (its strand switches
+to the **Locate** effect, 50 frames a second); every other row keeps the **Rack** effect.
 
 ### Manual control
 
@@ -869,7 +880,7 @@ Each node exposes these actions and knows nothing about wine:
 | `esphome.winerack1aled_light_rack` | `grid`: 182 state characters, row-major — the whole envelope in one call. A background refresh: a running locator keeps showing |
 | `esphome.winerack1aled_replace_rack` | `grid`, as `light_rack`. An explicit picture: checks the whole grid first and changes nothing if any of it is wrong, ends a running locator and manual control, and renders once |
 | `esphome.winerack1aled_light_row` | `row`: one letter `A`-`N`, `states`: up to 13 of `.NARUP` (the rest of the row is empty); anything else is refused |
-| `esphome.winerack1aled_light_bin` | `bin_id`: `A2`, `r`/`g`/`b` (0-255; anything outside is clamped, all zero is the default locator colour), `seconds` to hold it |
+| `esphome.winerack1aled_light_bin` | `bin_id`: `A2`, `r`/`g`/`b` (0-255; anything outside is clamped, all zero is the default locator colour), `seconds` to hold it. The bin breathes from the moment it lands (see `locate_pulse_ms`) |
 | `esphome.winerack1aled_clear_all` | nothing |
 | `esphome.winerack1aled_set_manual_control` | `manual`: `true` leaves the row lights alone, `false` repaints them from the rack picture. Sent by the integration's Manual control switch; not remembered across a reboot |
 
@@ -989,14 +1000,16 @@ void paint(FakeLight &it, int kRow) {
 #include "rack1a/row_extent.inc"
 #include "rack1a/bin_first_led.inc"
 #include "rack1a/paint_row.inc"
+#include "rack1a/paint_pulse.inc"
 }
 ```
 
-Those three lines are the strand's lambda, in the order the YAML has them. The
+Those four lines are the strand's lambda, in the order the YAML has them. The
 text under test is the text that ships, so a test cannot pass against a copy
 that has drifted. The same harness tests the other C++ the boards carry: the bin-id
-and row parsers, the locator colour, and the Firmware update sensor's labels and when it sends
-them. `FakeLight::operator[]` goes through `std::vector::at`, which
+and row parsers, the locator colour and its pulse, and the Firmware update sensor's labels and
+when it sends them. `millis()` is a stub the tests set, so the pulse is checked pixel by pixel at
+any millisecond, including across the 49.7-day wrap. `FakeLight::operator[]` goes through `std::vector::at`, which
 turns the bug this whole arrangement exists to catch — a row indexed as
 longer than its strand, writing past the end of it — into a thrown exception
 a test can assert on rather than a flickering row somewhere else on the rack.
@@ -1033,7 +1046,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.41
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.42
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.

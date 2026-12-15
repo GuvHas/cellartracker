@@ -1234,7 +1234,7 @@ def test_a_refused_bin_changes_nothing():
         assert "parse_bin_id(bin_id.c_str()" in check, name
         assert "return;" not in check, name
         assert check.rstrip().endswith("return true;"), name
-        assert check.index("return false;") < check.index("id(locate_cell) ="), name
+        assert check.index("return false;") < check.index("start_locate(row"), name
         later = str(step["if"]["then"])
         assert "render" in later and "hold_locator" in later, name
         assert "else" not in step["if"], name

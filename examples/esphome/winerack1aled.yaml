@@ -354,25 +354,40 @@ substitutions:
     };
 
   # What `render` does to one strand: leave it (kStrandKeep), switch it on to
-  # the Rack effect at full brightness (kStrandRack) or switch it off
+  # the effect it wants at full brightness (kStrandOn) or switch it off
   # (kStrandOff). Only a strand whose state has to change is called: every
   # call logs and sends Home Assistant a state message, and calling all of
   # them on every render made a burst of dashboard clicks a flood, enough to
-  # drop the API connection. A lit strand already running the effect at full
-  # brightness needs nothing, because the effect reads cell_rgb on its next
-  # frame; one switched to a colour or dimmed by hand is taken back. With
-  # `leave_strands` (see hands_off) nothing is called at all.
-  # tests/cpp compiles this text.
+  # drop the API connection. A lit strand already running the effect it wants
+  # at full brightness needs nothing, because the effect reads cell_rgb on its
+  # next frame; one switched to a colour, to the other effect or dimmed by
+  # hand is taken back. With `leave_strands` (see hands_off) nothing is
+  # called at all. tests/cpp compiles this text.
   strand_command: |-
     constexpr int kStrandKeep = 0;
-    constexpr int kStrandRack = 1;
+    constexpr int kStrandOn = 1;
     constexpr int kStrandOff = 2;
-    auto strand_command = [](bool row_has_light, bool strand_on, bool showing_rack,
-                             bool full_brightness, bool leave_strands) -> int {
+    auto strand_command = [](bool row_has_light, int wanted_effect, bool strand_on,
+                             int running_effect, bool full_brightness,
+                             bool leave_strands) -> int {
       if (leave_strands) return kStrandKeep;
       if (row_has_light)
-        return strand_on && showing_rack && full_brightness ? kStrandKeep : kStrandRack;
+        return strand_on && running_effect == wanted_effect && full_brightness ? kStrandKeep
+                                                                               : kStrandOn;
       return strand_on ? kStrandOff : kStrandKeep;
+    };
+
+  # Which effect a strand runs, by ESPHome's index: "Rack" (1), redrawn at
+  # `redraw_interval`, or "Locate" (2) for the one row holding the bin that
+  # breathes, redrawn at `pulse_redraw_interval`. Both paint the same frame;
+  # only Locate redraws often enough for the pulse to look smooth, and only
+  # that row pays for it. tests/cpp compiles this text.
+  strand_effect: |-
+    constexpr int kEffectRack = 1;
+    constexpr int kEffectLocate = 2;
+    auto strand_effect = [](int breathing_cell, int strand_row) -> int {
+      return breathing_cell >= 0 && breathing_cell / ${rack_cols} == strand_row ? kEffectLocate
+                                                                               : kEffectRack;
     };
 
   # Whether `render` keeps its hands off the strands and the picture: under
@@ -420,6 +435,89 @@ substitutions:
       return verdict;
     };
 
+  # --- The pulsing locator ------------------------------------------------
+  # A located bin breathes: from full brightness when light_bin lands, down
+  # to `locate_pulse_floor_pct` % half a period later, and back, a raised
+  # cosine. It is the strand's own effect that animates it, reading the
+  # board's clock, so the pulse sends Home Assistant nothing and keeps going
+  # when the network does not. One period is `locate_pulse_ms`; 0 holds the
+  # locator steady, as before 0.0.42.
+
+  # What light_bin leaves once the bin is accepted: the locator's bin and
+  # colour, the pulse started now at full brightness, and the rack back on
+  # automatic - a bin asked for on purpose. tests/cpp compiles this text.
+  start_locate: |-
+    auto start_locate = [](int bin_cell, Color colour, uint32_t now_ms, int *located,
+                           int *lit_r, int *lit_g, int *lit_b, uint32_t *started,
+                           bool *manual) {
+      *located = bin_cell;
+      *lit_r = colour.r;
+      *lit_g = colour.g;
+      *lit_b = colour.b;
+      *started = now_ms;
+      *manual = false;
+    };
+
+  # Which bin breathes after a render: the locator's, unless render's hands
+  # are off the picture (manual control holds it steady, as it was) or a
+  # firmware update has the rack dark. tests/cpp compiles this text.
+  pulse_target: |-
+    auto pulse_target = [](int located_cell, bool leave_strands, bool updating) -> int {
+      return leave_strands || updating ? -1 : located_cell;
+    };
+
+  # The pulse's brightness, 0-1, `elapsed_ms` after it started. Taken modulo
+  # the period first, so a long hold loses no precision in the float.
+  # tests/cpp compiles this text and checks every millisecond of a period.
+  pulse_level: |-
+    auto pulse_level = [](uint32_t elapsed_ms, uint32_t period_ms) -> float {
+      if (period_ms == 0) return 1.0f;
+      const float phase = (float) (elapsed_ms % period_ms) / (float) period_ms;
+      const float floor_level = ${locate_pulse_floor_pct} / 100.0f;
+      return floor_level + (1.0f - floor_level) * 0.5f * (1.0f + cosf(6.2831853f * phase));
+    };
+
+  # A colour at `level`, rounded. A channel that is lit never rounds to dark:
+  # a dim locator such as (1, 0, 1) would otherwise send an all-black frame
+  # mid-breath, which hands back the strand's claim on the LED rail.
+  # tests/cpp compiles this text.
+  pulse_colour: |-
+    auto pulse_colour = [](Color full, float level) -> Color {
+      auto dim = [level](uint8_t channel) -> int {
+        if (channel == 0) return 0;
+        const int scaled = (int) ((float) channel * level + 0.5f);
+        return scaled < 1 ? 1 : (scaled > 255 ? 255 : scaled);
+      };
+      return Color(dim(full.r), dim(full.g), dim(full.b));
+    };
+
+  # Paint the breathing bin over what paint_row drew, when it is on this
+  # strand's row. millis() wraps after 49.7 days; the unsigned subtraction
+  # keeps the elapsed time right across it. Needs kRow, row_extent and
+  # bin_first_led declared ahead of it, like paint_row. tests/cpp compiles
+  # this text.
+  paint_pulse: |-
+    if (id(pulse_cell) >= 0 && id(pulse_cell) / ${rack_cols} == kRow) {
+      ${pulse_level}
+      ${pulse_colour}
+      int pulse_leds = 0;
+      const int pulse_base = bin_first_led(id(pulse_cell) % ${rack_cols}, kFirstA, kBinsA, kFirstB,
+                                           kBinsB, &pulse_leds);
+      const uint8_t *pulse_rgb = &id(cell_rgb)[id(pulse_cell) * 3];
+      const Color shown = pulse_colour(Color(pulse_rgb[0], pulse_rgb[1], pulse_rgb[2]),
+                                       pulse_level(millis() - id(locate_started),
+                                                   (uint32_t) ${locate_pulse_ms}));
+      for (int i = 0; pulse_base >= 0 && i < pulse_leds && pulse_base + i < it.size(); i++)
+        it[pulse_base + i] = shown;
+    }
+
+  # One breath, in ms. 0 holds the locator steady.
+  locate_pulse_ms: "2000"
+  # The dimmest point of a breath, in % of the locator's colour.
+  locate_pulse_floor_pct: "20"
+  # How often the Locate effect redraws its one row: 50 frames a second.
+  pulse_redraw_interval: 20ms
+
   redraw_interval: 200ms
 
   # --- Current limit, per strand ------------------------------------------
@@ -457,7 +555,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.41"
+    version: "0.0.42"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -656,13 +754,10 @@ api:
                            bin_id.c_str());
                 }
                 ${locate_colour}
-                const Color colour = locate_colour(r, g, b);
-                id(locate_cell) = row * ${rack_cols} + col;
-                id(locate_r) = colour.r;
-                id(locate_g) = colour.g;
-                id(locate_b) = colour.b;
-                // A bin asked for on purpose: the rack is back on automatic.
-                id(manual_control) = false;
+                ${start_locate}
+                start_locate(row * ${rack_cols} + col, locate_colour(r, g, b), millis(),
+                             &id(locate_cell), &id(locate_r), &id(locate_g), &id(locate_b),
+                             &id(locate_started), &id(manual_control));
                 return true;
             then:
               - script.execute: render
@@ -930,6 +1025,18 @@ globals:
     type: int
     restore_value: false
     initial_value: '0'
+  # millis() when the last light_bin landed: where the pulse's breath starts.
+  - id: locate_started
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # The bin the strands' effects breathe, as render last decided; -1 for
+  # none. Not the same as locate_cell: under manual control or during an
+  # update a locator is held but nothing breathes.
+  - id: pulse_cell
+    type: int
+    restore_value: false
+    initial_value: '-1'
 
 # --- LED POWER ---------------------------------------------------------------
 # The E8-WiFi Plus brings its relay control out on GPIO23. The board expects a
@@ -971,6 +1078,8 @@ script:
           ${compose_cells}
           ${row_lit}
           ${strand_command}
+          ${strand_effect}
+          ${pulse_target}
 
           ${hands_off}
 
@@ -983,24 +1092,28 @@ script:
                           Color(id(locate_r), id(locate_g), id(locate_b)),
                           id(ota_active), id(cell_rgb));
           }
+          // The bin the strands' effects breathe; see paint_pulse.
+          id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active));
 
           // One strand per bin row this board drives, in row order. A row with
           // nothing to show is switched off, so Home Assistant's light
-          // entities say which rows are lit. Effect 1 is "Rack", the only one
-          // each strand has.
+          // entities say which rows are lit. The row holding the bin that
+          // breathes runs "Locate", every other lit row "Rack"; see
+          // strand_effect.
           esphome::light::LightState *strand[${node_rows}] = {
             ${strand_ids},
           };
           for (int s = 0; s < ${node_rows}; s++) {
             auto *light = strand[s];
+            const int wanted = strand_effect(id(pulse_cell), ${node_first_row} + s);
             const int command = strand_command(row_lit(id(cell_rgb), ${node_first_row} + s),
-                                               light->remote_values.is_on(),
-                                               light->get_current_effect_index() == 1,
+                                               wanted, light->remote_values.is_on(),
+                                               (int) light->get_current_effect_index(),
                                                light->remote_values.get_brightness() >= 0.999f,
                                                leave_strands);
-            if (command == kStrandRack) {
+            if (command == kStrandOn) {
               auto call = light->turn_on();
-              call.set_effect("Rack");
+              call.set_effect(wanted == kEffectLocate ? "Locate" : "Rack");
               call.set_brightness(1.0f);
               call.perform();
             } else if (command == kStrandOff) {
@@ -1116,6 +1229,18 @@ light:
             ${row_extent}
             ${bin_first_led}
             ${paint_row}
+            ${paint_pulse}
+      # The same frame, redrawn fast enough for the locator to breathe.
+      # Only the row holding a locator runs it; see strand_effect.
+      - addressable_lambda:
+          name: Locate
+          update_interval: ${pulse_redraw_interval}
+          lambda: |-
+            constexpr int kRow = 0;
+            ${row_extent}
+            ${bin_first_led}
+            ${paint_row}
+            ${paint_pulse}
 
   - <<: *strand
     id: row_b
@@ -1131,6 +1256,18 @@ light:
             ${row_extent}
             ${bin_first_led}
             ${paint_row}
+            ${paint_pulse}
+      # The same frame, redrawn fast enough for the locator to breathe.
+      # Only the row holding a locator runs it; see strand_effect.
+      - addressable_lambda:
+          name: Locate
+          update_interval: ${pulse_redraw_interval}
+          lambda: |-
+            constexpr int kRow = 1;
+            ${row_extent}
+            ${bin_first_led}
+            ${paint_row}
+            ${paint_pulse}
 
   - <<: *strand
     id: row_c
@@ -1146,6 +1283,18 @@ light:
             ${row_extent}
             ${bin_first_led}
             ${paint_row}
+            ${paint_pulse}
+      # The same frame, redrawn fast enough for the locator to breathe.
+      # Only the row holding a locator runs it; see strand_effect.
+      - addressable_lambda:
+          name: Locate
+          update_interval: ${pulse_redraw_interval}
+          lambda: |-
+            constexpr int kRow = 2;
+            ${row_extent}
+            ${bin_first_led}
+            ${paint_row}
+            ${paint_pulse}
 
   - <<: *strand
     id: row_d
@@ -1161,6 +1310,18 @@ light:
             ${row_extent}
             ${bin_first_led}
             ${paint_row}
+            ${paint_pulse}
+      # The same frame, redrawn fast enough for the locator to breathe.
+      # Only the row holding a locator runs it; see strand_effect.
+      - addressable_lambda:
+          name: Locate
+          update_interval: ${pulse_redraw_interval}
+          lambda: |-
+            constexpr int kRow = 3;
+            ${row_extent}
+            ${bin_first_led}
+            ${paint_row}
+            ${paint_pulse}
 
   - <<: *strand
     id: row_e
@@ -1176,6 +1337,18 @@ light:
             ${row_extent}
             ${bin_first_led}
             ${paint_row}
+            ${paint_pulse}
+      # The same frame, redrawn fast enough for the locator to breathe.
+      # Only the row holding a locator runs it; see strand_effect.
+      - addressable_lambda:
+          name: Locate
+          update_interval: ${pulse_redraw_interval}
+          lambda: |-
+            constexpr int kRow = 4;
+            ${row_extent}
+            ${bin_first_led}
+            ${paint_row}
+            ${paint_pulse}
 
   - <<: *strand
     id: row_f
@@ -1191,6 +1364,18 @@ light:
             ${row_extent}
             ${bin_first_led}
             ${paint_row}
+            ${paint_pulse}
+      # The same frame, redrawn fast enough for the locator to breathe.
+      # Only the row holding a locator runs it; see strand_effect.
+      - addressable_lambda:
+          name: Locate
+          update_interval: ${pulse_redraw_interval}
+          lambda: |-
+            constexpr int kRow = 5;
+            ${row_extent}
+            ${bin_first_led}
+            ${paint_row}
+            ${paint_pulse}
 
   - <<: *strand
     id: row_g
@@ -1206,3 +1391,15 @@ light:
             ${row_extent}
             ${bin_first_led}
             ${paint_row}
+            ${paint_pulse}
+      # The same frame, redrawn fast enough for the locator to breathe.
+      # Only the row holding a locator runs it; see strand_effect.
+      - addressable_lambda:
+          name: Locate
+          update_interval: ${pulse_redraw_interval}
+          lambda: |-
+            constexpr int kRow = 6;
+            ${row_extent}
+            ${bin_first_led}
+            ${paint_row}
+            ${paint_pulse}
