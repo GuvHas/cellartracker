@@ -247,8 +247,12 @@ def test_an_update_darkens_the_rack(node_file):
     assert begin[1] == {"script.execute": "render"}
     flush = begin[2]["lambda"]
     assert "${strand_ids}" in flush
-    assert "out->write_state(light);" in flush
-    assert flush.index("write_state") < flush.index("on_powerdown()")
+    assert "->write_state(light);" in flush
+    # The driver drops a frame sent within one frame time of the last, and the
+    # blocked loop never retries it: wait that out before sending.
+    assert flush.index("delay(10);") < flush.index("write_state") < flush.index("on_powerdown()")
+    for light in node["light"]:
+        assert "max_refresh_rate" not in light, light["id"]
     # Never zero the supply's claim count under a strand still holding one.
     assert "if (!id(led_rail)->is_enabled()) id(led_rail)->on_powerdown();" in flush
     assert len(begin) == 3

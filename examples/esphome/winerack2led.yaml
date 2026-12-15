@@ -511,11 +511,17 @@ ota:
           esphome::light::AddressableLightState *strands[] = {
             ${strand_ids},
           };
-          for (auto *light : strands) {
-            auto *out = static_cast<esphome::light::AddressableLight *>(light->get_output());
-            out->all() = Color(0, 0, 0);
-            out->write_state(light);
-          }
+          for (auto *light : strands)
+            static_cast<esphome::light::AddressableLight *>(light->get_output())->all() = Color(0, 0, 0);
+          // The driver refuses a frame (and queues a retry the blocked loop
+          // would never run) until the previous one has left the wire: about
+          // 2.5 ms for a 74-pixel strand. Nothing else sends while this lambda
+          // runs, so after this wait every strand accepts its black frame and
+          // hands back its claim. No strand sets max_refresh_rate, which would
+          // lengthen that gate.
+          delay(10);
+          for (auto *light : strands)
+            light->get_output()->write_state(light);
           // Only once no strand holds a claim: the supply counts them, and
           // zeroing a claim still held would leave that strand unable to
           // claim the rail again.
