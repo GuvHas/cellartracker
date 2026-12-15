@@ -90,6 +90,16 @@ variables:
        | map('replace', '-', '_') | list }}
 
 sequence:
+  # A rack under Manual control is yours: this script does not paint over the
+  # rows you set. Turn the rack's Manual control switch off first (or use the
+  # dashboard, which does that for you).
+  - if:
+      - condition: template
+        value_template: "{{ state_attr(grid_sensor, 'manual') is true }}"
+    then:
+      - stop: >-
+          {{ state_attr(grid_sensor, 'location') }} is under Manual control; turn its
+          Manual control switch off first
   - choose:
       - conditions: "{{ (command | default('locate')) == 'locate' }}"
         sequence:
@@ -120,23 +130,15 @@ sequence:
                   continue_on_error: true
                   data: {}
 
-    # Show the cellar overview. light_rack alone leaves a running locator on
-    # top, which is right for a background repaint but not for "show me the
-    # overview". clear_all is the only action that cancels it, so put the
-    # rack out first.
+    # Show the cellar overview. replace_rack also ends a running locator,
+    # which light_rack alone would leave on top: one call per board.
     default:
-      - repeat:
-          for_each: "{{ node_names }}"
-          sequence:
-            - action: "esphome.{{ repeat.item }}_clear_all"
-              continue_on_error: true
-              data: {}
       - condition: template
         value_template: "{{ states(grid_sensor) not in ['unknown', 'unavailable', ''] }}"
       - repeat:
           for_each: "{{ node_names }}"
           sequence:
-            - action: "esphome.{{ repeat.item }}_light_rack"
+            - action: "esphome.{{ repeat.item }}_replace_rack"
               continue_on_error: true
               data:
                 grid: "{{ states(grid_sensor) }}"

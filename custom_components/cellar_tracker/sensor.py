@@ -17,10 +17,11 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .cellar_data import CellarData, CellarTrackerConfigEntry, RackState, WineCellarData
 from .const import CONF_CURRENCY, DEFAULT_CURRENCY, DOMAIN, normalize_currency
-from .rack_lights import SIGNAL_RACK_LIGHTS, highlight_grid, showing
+from .rack_lights import SIGNAL_RACK_LIGHTS, rack_attributes
 from .racks import Rack
 
 # One typed place for what five constructors used to spell out. The key is
@@ -97,6 +98,26 @@ def _count(
     return 0 if data is None else data.get(key, 0)
 
 
+def cellar_device_info(entry: CellarTrackerConfigEntry) -> DeviceInfo:
+    """The one device every entity of an entry belongs to, sensors and switches.
+
+    Named after the account so two configured cellars are distinguishable.
+    entry.title is the username by default and follows a rename of the config
+    entry; a device the user renamed themselves keeps their name regardless.
+    The identifiers are unchanged, so this renames the existing device rather
+    than creating a second one.
+    """
+    return DeviceInfo(
+        identifiers={(DOMAIN, entry.entry_id)},
+        name=entry.title or "CellarTracker",
+        manufacturer="CellarTracker",
+        model="Inventory",
+        # The enum rather than the string it happens to equal: a typo in a
+        # bare "service" would silently produce a normal device.
+        entry_type=DeviceEntryType.SERVICE,
+    )
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: CellarTrackerConfigEntry,
@@ -109,20 +130,7 @@ async def async_setup_entry(
         entry.options.get(CONF_CURRENCY, entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY))
     )
 
-    # Name the device after the account so two configured cellars are
-    # distinguishable. entry.title is the username by default and follows a
-    # rename of the config entry; a device the user renamed themselves keeps
-    # their name regardless. The identifiers are unchanged, so this renames the
-    # existing device rather than creating a second one.
-    device_info = DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name=entry.title or "CellarTracker",
-        manufacturer="CellarTracker",
-        model="Inventory",
-        # The enum rather than the string it happens to equal: a typo in a
-        # bare "service" would silently produce a normal device.
-        entry_type=DeviceEntryType.SERVICE,
-    )
+    device_info = cellar_device_info(entry)
 
     sensors = [
         TotalBottlesSensor(coordinator, device_info, entry.entry_id),
@@ -258,7 +266,7 @@ class CellarLastSyncSensor(CoordinatorEntity[WineCellarData], SensorEntity):
         return self.coordinator.last_success
 
 
-def _rack_slug(location: str) -> str:
+def rack_slug(location: str) -> str:
     """A unique-id fragment for a rack, stable across renames of its sensors.
 
     Readable, plus a short hash of the exact location: the readable part alone
@@ -291,7 +299,7 @@ class _RackSensor(CoordinatorEntity[WineCellarData], SensorEntity):
         super().__init__(coordinator)
         self.entity_description = DESCRIPTIONS_BY_KEY[self._key]
         self._rack = rack
-        self._attr_unique_id = f"{entry_id}_{self._key}_{_rack_slug(rack.location)}"
+        self._attr_unique_id = f"{entry_id}_{self._key}_{rack_slug(rack.location)}"
         self._attr_device_info = device_info
         self._attr_translation_placeholders = {"rack": rack.location}
 
@@ -311,9 +319,9 @@ class RackGridSensor(_RackSensor):
     """
 
     _key = "rack_grid"
-    # A copy of the grid's own size, changing with every dashboard search:
-    # needed now, by the paint automation, not as history.
-    _unrecorded_attributes = frozenset({"highlight_grid"})
+    # Copies of the grid's own size and counters, changing with every
+    # dashboard request: needed now, by the paint automation, not as history.
+    _unrecorded_attributes = frozenset({"highlight_grid", "picture", "locator", "revision"})
 
     def __init__(
         self,
@@ -340,13 +348,16 @@ class RackGridSensor(_RackSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """The rack's shape, and what the racks were last asked to show.
+        """The rack's shape, and what its lights were last asked to show.
 
         ``showing`` is what the paint automation checks before a background
         repaint, so a sync neither lights a rack that went dark nor wipes a
-        highlight someone is looking at. ``highlight_grid`` is the grid that
-        highlight sent this rack, which the automation puts back on a board
-        that reboots during it; None when no highlight is showing.
+        highlight someone is looking at. ``picture`` and ``locator`` are what
+        a board that has just come back should get; ``revision`` is how the
+        automation tells a request that is still the newest from one a later
+        request has replaced; ``manual`` is the rack's Manual control switch.
+        ``highlight_grid`` is kept for automations written before ``picture``.
+        See rack_lights.py.
         """
         # Home Assistant types hass as always set, but it is None until the
         # entity is added.
@@ -355,8 +366,13 @@ class RackGridSensor(_RackSensor):
             return dict(self._shape)
         return {
             **self._shape,
-            "showing": showing(hass, self.coordinator.racks_idle_off),
-            "highlight_grid": highlight_grid(hass, self._rack.location),
+            **rack_attributes(
+                hass,
+                self._rack,
+                self.native_value,
+                self.coordinator.racks_idle_off,
+                dt_util.utcnow(),
+            ),
         }
 
     @property

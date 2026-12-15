@@ -5,7 +5,7 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "cellar_tracker"
-PLATFORMS = ["sensor"]
+PLATFORMS = ["sensor", "switch"]
 
 # The dashboard page ships inside the integration directory so that a HACS
 # download installs it - HACS copies custom_components/cellar_tracker and
@@ -44,6 +44,9 @@ EVENT_INVENTORY_CHANGED = "cellartracker_inventory_changed"
 # wine_rack_paint.yaml) decides how. Every event names its rack by Location.
 EVENT_RACK_PAINT = "cellartracker_rack_paint"
 EVENT_RACK_LOCATE = "cellartracker_rack_locate"
+# A rack's Manual control switch was turned on: its boards are to leave their
+# strands alone. (Turning it off is a paint event: the picture comes back.)
+EVENT_RACK_MANUAL = "cellartracker_rack_manual"
 
 # How long a highlight from the dashboard stays before the overview comes back,
 # and how long a located bin stays lit. The second matches the node's own
@@ -153,4 +156,4 @@ PROJECT_NAME = "guvhas.cellartracker"
 # `esphome: project: version:`, only in a release whose notes say to re-flash;
 # a release that leaves the boards alone keeps it, so nobody is told to
 # re-flash for nothing. tests/test_firmware_check.py holds the three together.
-FIRMWARE_VERSION = "0.0.40"
+FIRMWARE_VERSION = "0.0.41"

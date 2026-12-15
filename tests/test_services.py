@@ -407,7 +407,13 @@ def events(hass, event_type):
 def test_locate_names_the_rack_and_the_bin(racked):
     call(racked, "locate_bottle", {"location": " Cellar ", "bin": " B2 "})
     assert events(racked, "cellartracker_rack_locate") == [
-        {"location": "Cellar", "bin": "B2", "seconds": 120}
+        {
+            "location": "Cellar",
+            "bin": "B2",
+            "seconds": 120,
+            "revision": 1,
+            "picture": racked.data[DOMAIN]["a"].data["racks"]["Cellar"]["grid"],
+        }
     ]
 
 
@@ -448,7 +454,12 @@ def test_highlight_paints_only_the_chosen_bottles_on_every_rack(racked):
     # u1 is ready (A1), u3 is aging (B2); u2 shares A1 but is not chosen.
     call(racked, "highlight_bottles", {"bottles": ["u1", "u3"]})
     painted = {e["location"]: e for e in events(racked, "cellartracker_rack_paint")}
-    assert painted["Cellar"] == {"location": "Cellar", "grid": "R..A", "highlight": True}
+    assert painted["Cellar"] == {
+        "location": "Cellar",
+        "grid": "R..A",
+        "highlight": True,
+        "revision": 1,
+    }
     # Nothing chosen in the fridge, so it goes dark rather than keeping colour.
     assert painted["Fridge"]["grid"] == "."
 

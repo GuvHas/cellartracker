@@ -34,6 +34,13 @@ CPP_BLOCKS = (
     "parse_row",
     "state_ok",
     "ota_label_to_publish",
+    "colour_of",
+    "compose_cells",
+    "row_lit",
+    "strand_command",
+    "accept_grid",
+    "take_picture",
+    "hands_off",
 )
 
 

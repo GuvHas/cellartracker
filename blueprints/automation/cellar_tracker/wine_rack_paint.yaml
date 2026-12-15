@@ -62,8 +62,10 @@ blueprint:
       name: One light from each board
       description: >-
         Any light entity from each of the boards above, such as its row A
-        light. A board's entities go unavailable while it reboots; when they
-        come back, the rack is repainted.
+        light, in the same order as the node names. A board's entities go
+        unavailable while it reboots; once they are back, that board alone
+        is sent the picture it should show at that moment. If the counts do
+        not match, every board on the rack is sent it.
       selector:
         entity:
           multiple: true
@@ -71,11 +73,20 @@ blueprint:
             - integration: esphome
               domain: light
 
-mode: restart
+# Every request runs on its own, so a board coming back is never cancelled by
+# a dashboard click, and a click is never held up behind a board that is still
+# coming back. Ordering is kept by the integration instead: each request it
+# fires carries the rack's revision, and a run sends nothing once the grid
+# sensor's revision has moved past it - a newer request has replaced it and
+# is sending its own picture. Recovery sends whatever the sensor says the rack
+# should show at the moment it sends, so it is never out of date either.
+mode: parallel
+max: 25
 
 variables:
   grid_sensor: !input grid_sensor
   nodes: !input nodes
+  board_lights: !input board_lights
   # Which rack this automation drives, as the integration names it. The
   # dashboard's events name a rack the same way, and each rack's automation
   # answers only its own.
@@ -88,18 +99,32 @@ variables:
     {% set typed = nodes if nodes is string else (nodes | join(',')) %}
     {{ (typed | replace(',', ' ')).split() | map('lower')
        | map('replace', '-', '_') | list }}
+  # The boards a recovery run paints: the one whose light came back (the
+  # lights are listed in the same order as the nodes), or every board after
+  # Home Assistant starts, or when the two lists do not line up.
+  recover_nodes: >-
+    {% set ns = namespace(found=[]) %}
+    {% if trigger is defined and trigger.id == 'reconnected'
+          and board_lights | count == node_names | count %}
+      {% for light in board_lights %}
+        {% if light == trigger.entity_id %}
+          {% set ns.found = [node_names[loop.index0]] %}
+        {% endif %}
+      {% endfor %}
+    {% endif %}
+    {{ ns.found if ns.found else node_names }}
 
 triggers:
-  # to: null - the state, not its attributes: the grid sensor's "showing"
-  # attribute changes with every dashboard request, and is not a reason to
+  # to: null - the state, not its attributes: the grid sensor's other
+  # attributes change with every dashboard request, and are not a reason to
   # repaint.
   - trigger: state
     entity_id: !input grid_sensor
     to: null
     id: grid
   # Every sync, too, even when the grid has not changed: an unchanged grid
-  # fires no state change, and without this a rack that was turned off would
-  # stay dark until a bottle moved.
+  # fires no state change, and without this a rack turned off with the
+  # controls script would stay dark until a bottle moved.
   - trigger: state
     entity_id: !input sync_sensor
     to: null
@@ -112,7 +137,7 @@ triggers:
     id: reconnected
   - trigger: homeassistant
     event: start
-    id: reconnected
+    id: started
   # From the dashboard, through the integration's locate_bottle,
   # highlight_bottles and show_overview actions.
   - trigger: event
@@ -121,6 +146,11 @@ triggers:
   - trigger: event
     event_type: cellartracker_rack_paint
     id: dashboard
+  # The rack's Manual control switch going on. (Going off is a paint event:
+  # the picture comes back with it.)
+  - trigger: event
+    event_type: cellartracker_rack_manual
+    id: manual
 
 conditions:
   - condition: template
@@ -146,14 +176,44 @@ actions:
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
-                - action: "esphome.{{ repeat.item }}_light_bin"
-                  continue_on_error: true
-                  data:
-                    bin_id: "{{ trigger.event.data.bin }}"
-                    r: 0
-                    g: 0
-                    b: 0
-                    seconds: "{{ [[trigger.event.data.seconds | int(120), 0] | max, 3600] | min }}"
+                - if:
+                    - condition: template
+                      value_template: >-
+                        {{ trigger.event.data.revision is not defined
+                           or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                  then:
+                    # The picture that goes under the locator, stored first
+                    # for when the hold runs out. A paint the locate made
+                    # stale (a search a moment ago, or one held back under
+                    # Manual control) never reached the board.
+                    - if:
+                        - condition: template
+                          value_template: >-
+                            {{ trigger.event.data.picture is string
+                               and trigger.event.data.picture | length == states(grid_sensor) | length
+                               and trigger.event.data.picture is match('^[.NARUP]*$') }}
+                      then:
+                        - action: "esphome.{{ repeat.item }}_light_rack"
+                          continue_on_error: true
+                          data:
+                            grid: "{{ trigger.event.data.picture }}"
+                    # Checked again: a newer request may have landed while
+                    # the picture was being stored, and a held locator
+                    # lit after it would stay until something replaced it.
+                    - if:
+                        - condition: template
+                          value_template: >-
+                            {{ trigger.event.data.revision is not defined
+                               or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                      then:
+                        - action: "esphome.{{ repeat.item }}_light_bin"
+                          continue_on_error: true
+                          data:
+                            bin_id: "{{ trigger.event.data.bin }}"
+                            r: 0
+                            g: 0
+                            b: 0
+                            seconds: "{{ [[trigger.event.data.seconds | int(120), 0] | max, 3600] | min }}"
 
       - conditions:
           - condition: trigger
@@ -165,58 +225,181 @@ actions:
               {{ trigger.event.data.grid is string
                  and trigger.event.data.grid | length == states(grid_sensor) | length
                  and trigger.event.data.grid is match('^[.NARUP]*$') }}
-          # A highlight or an overview asked for on purpose replaces a running
-          # locator, which only clear_all cancels.
+          # A highlight, an overview or the racks going dark, asked for on
+          # purpose: replace_rack swaps the picture and ends a running locator
+          # in one call per board.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
-                - action: "esphome.{{ repeat.item }}_clear_all"
-                  continue_on_error: true
-                  data: {}
+                - if:
+                    - condition: template
+                      value_template: >-
+                        {{ trigger.event.data.revision is not defined
+                           or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                  then:
+                    - action: "esphome.{{ repeat.item }}_replace_rack"
+                      continue_on_error: true
+                      data:
+                        grid: "{{ trigger.event.data.grid }}"
+
+      - conditions:
+          - condition: trigger
+            id: manual
+        sequence:
+          # Every board on the rack leaves its strands alone from now on, so
+          # rows set by hand keep their colour.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
-                - action: "esphome.{{ repeat.item }}_light_rack"
-                  continue_on_error: true
-                  data:
-                    grid: "{{ trigger.event.data.grid }}"
+                - if:
+                    - condition: template
+                      value_template: >-
+                        {{ trigger.event.data.revision is not defined
+                           or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                  then:
+                    - action: "esphome.{{ repeat.item }}_set_manual_control"
+                      continue_on_error: true
+                      data:
+                        manual: "{{ trigger.event.data.manual | bool(false) }}"
+
+      - conditions:
+          - condition: trigger
+            id:
+              - reconnected
+              - started
+        sequence:
+          # Until Home Assistant shows the board that came back (every board,
+          # after Home Assistant starts) as available again. One still away
+          # after that is painted when it does come back: that is a trigger
+          # of its own.
+          - wait_template: >-
+              {% set watched = board_lights if trigger.id == 'started' else [trigger.entity_id] %}
+              {{ watched | reject('is_state', 'unavailable') | reject('is_state', 'unknown')
+                 | list | count == watched | count }}
+            timeout: "00:05:00"
+            continue_on_timeout: true
+          # A board's API can refuse actions for a moment after Home Assistant
+          # shows it again, and nothing reports a refused call, so the picture
+          # is sent twice: 2 s after the board is back and again 8 s later. A
+          # board that took the first gets the same picture again, which
+          # changes nothing on it.
+          - repeat:
+              for_each: [2, 8]
+              sequence:
+                - delay:
+                    seconds: "{{ repeat.item }}"
+                # Whatever the rack should show now, not when the board came
+                # back. If a request lands while this is being sent, it is sent
+                # again, so the last thing a board hears is never older than
+                # the newest request.
+                - repeat:
+                    sequence:
+                      - variables:
+                          sent_revision: "{{ state_attr(grid_sensor, 'revision') }}"
+                          picture: "{{ state_attr(grid_sensor, 'picture') or states(grid_sensor) }}"
+                          locator: "{{ state_attr(grid_sensor, 'locator') }}"
+                          # Seconds the locator has left, 0 for one held
+                          # until something else changes the rack, and -1 for
+                          # none (or one whose time is up).
+                          locator_left: >-
+                            {%- if locator is mapping and locator.bin is string -%}
+                              {%- if locator.until is none -%} 0
+                              {%- else -%}
+                                {%- set left = (as_timestamp(locator.until, 0)
+                                                - as_timestamp(now())) | round(0, 'ceil') | int -%}
+                                {{ left if left > 0 else -1 }}
+                              {%- endif -%}
+                            {%- else -%} -1
+                            {%- endif -%}
+                          manual: "{{ state_attr(grid_sensor, 'manual') is true }}"
+                      - repeat:
+                          for_each: "{{ recover_nodes }}"
+                          sequence:
+                            # Under manual control a board is only told so:
+                            # a picture would overwrite the rows set by hand.
+                            # One that rebooted stays dark until they are set
+                            # again or the rack goes back to Automatic.
+                            - if:
+                                - condition: template
+                                  value_template: "{{ manual }}"
+                              then:
+                                - action: "esphome.{{ repeat.item }}_set_manual_control"
+                                  continue_on_error: true
+                                  data:
+                                    manual: true
+                            # With a locator running, light_rack: it leaves
+                            # a board that did not reboot exactly as it was,
+                            # and light_bin below ends its manual flag.
+                            # Without one, replace_rack: a board that only
+                            # lost its connection may have missed the rack
+                            # going back to Automatic (or a locator ending),
+                            # and replace_rack puts both right. A rack that
+                            # is off gets an all-dark picture.
+                            - if:
+                                - condition: template
+                                  value_template: >-
+                                    {{ not manual
+                                       and picture is string
+                                       and picture | length == states(grid_sensor) | length
+                                       and picture is match('^[.NARUP]*$') }}
+                              then:
+                                - if:
+                                    - condition: template
+                                      value_template: "{{ locator_left | int(-1) >= 0 }}"
+                                  then:
+                                    - action: "esphome.{{ repeat.item }}_light_rack"
+                                      continue_on_error: true
+                                      data:
+                                        grid: "{{ picture }}"
+                                  else:
+                                    - action: "esphome.{{ repeat.item }}_replace_rack"
+                                      continue_on_error: true
+                                      data:
+                                        grid: "{{ picture }}"
+                            # The locator running when the board went away,
+                            # with the time it has left; 0 holds it.
+                            - if:
+                                - condition: template
+                                  value_template: "{{ not manual and locator_left | int(-1) >= 0 }}"
+                              then:
+                                - action: "esphome.{{ repeat.item }}_light_bin"
+                                  continue_on_error: true
+                                  data:
+                                    bin_id: "{{ locator.bin }}"
+                                    r: 0
+                                    g: 0
+                                    b: 0
+                                    seconds: "{{ [locator_left | int(0), 3600] | min }}"
+                    until:
+                      - condition: template
+                        value_template: >-
+                          {{ state_attr(grid_sensor, 'revision') == sent_revision
+                             or repeat.index >= 5 }}
 
     default:
-      # What this repaint sends: the rack's grid, over the overview only. A
-      # rack that went dark after being left alone stays dark, and a highlight
-      # someone is looking at is not wiped by a sync. "showing" is missing on
-      # versions before it existed: repaint.
-      #
-      # The one exception is a board coming back during a highlight. It
-      # rebooted dark while the rest of the rack still shows the highlight, so
-      # it gets the highlight's own grid back. Empty means send nothing.
+      # A sync or a grid change: the rack's grid, over the overview only. A
+      # rack that went dark after being left alone stays dark, a highlight
+      # someone is looking at is not wiped by a sync, and a rack under Manual
+      # control is left alone. "showing" is missing on
+      # versions before it existed: repaint. The boards keep a running
+      # locator on top of it, so a repaint that lands while you are looking
+      # for a bottle does not steal the answer.
       - variables:
-          picture: >-
-            {%- set showing = state_attr(grid_sensor, 'showing') -%}
-            {%- set kept = state_attr(grid_sensor, 'highlight_grid') -%}
-            {%- if showing not in ['off', 'highlight'] -%}
-              {{ states(grid_sensor) }}
-            {%- elif showing == 'highlight' and trigger.id == 'reconnected'
-                 and kept is string
-                 and kept | length == states(grid_sensor) | length
-                 and kept is match('^[.NARUP]*$') -%}
-              {{ kept }}
-            {%- endif -%}
-      - condition: template
-        value_template: "{{ picture | length > 0 }}"
-      - if:
-          - condition: trigger
-            id: reconnected
-        then:
-          # Give the board's API a moment to accept actions after it reconnects.
-          - delay: "00:00:05"
-      # The same grid goes to every board on the rack, one after the other. The
-      # boards keep a running locator on top of it, so a repaint that lands
-      # while you are looking for a bottle does not steal the answer.
+          started_revision: "{{ state_attr(grid_sensor, 'revision') }}"
       - repeat:
           for_each: "{{ node_names }}"
           sequence:
-            - action: "esphome.{{ repeat.item }}_light_rack"
-              continue_on_error: true
-              data:
-                grid: "{{ picture }}"
+            # Checked before every board, not once: a request that lands
+            # while an earlier board is being painted (a search, manual
+            # control going on) makes the rest of this repaint out of date.
+            - if:
+                - condition: template
+                  value_template: >-
+                    {{ state_attr(grid_sensor, 'revision') == started_revision
+                       and state_attr(grid_sensor, 'showing') in [none, 'overview']
+                       and state_attr(grid_sensor, 'manual') is not true }}
+              then:
+                - action: "esphome.{{ repeat.item }}_light_rack"
+                  continue_on_error: true
+                  data:
+                    grid: "{{ states(grid_sensor) }}"

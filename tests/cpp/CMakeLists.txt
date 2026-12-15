@@ -38,7 +38,14 @@ foreach(RACK 1a 1b 2)
     ${OUT_DIR}/locate_colour.inc
     ${OUT_DIR}/parse_row.inc
     ${OUT_DIR}/state_ok.inc
-    ${OUT_DIR}/ota_label_to_publish.inc)
+    ${OUT_DIR}/ota_label_to_publish.inc
+    ${OUT_DIR}/colour_of.inc
+    ${OUT_DIR}/compose_cells.inc
+    ${OUT_DIR}/row_lit.inc
+    ${OUT_DIR}/strand_command.inc
+    ${OUT_DIR}/accept_grid.inc
+    ${OUT_DIR}/take_picture.inc
+    ${OUT_DIR}/hands_off.inc)
   add_custom_command(
     OUTPUT ${OUTS}
     COMMAND ${Python3_EXECUTABLE}
@@ -68,7 +75,7 @@ FetchContent_MakeAvailable(doctest)
 # The .inc files are listed as sources only so that CMake tracks them as
 # dependencies; HEADER_FILE_ONLY stops it trying to compile them alone.
 set_source_files_properties(${GENERATED_INCS} PROPERTIES HEADER_FILE_ONLY TRUE)
-add_executable(rack_yaml_tests test_yaml_lambdas.cpp ${GENERATED_INCS})
+add_executable(rack_yaml_tests test_yaml_lambdas.cpp test_render.cpp ${GENERATED_INCS})
 add_dependencies(rack_yaml_tests yaml_lambdas)
 
 target_include_directories(rack_yaml_tests PRIVATE ${GENERATED})

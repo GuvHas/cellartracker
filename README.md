@@ -769,7 +769,7 @@ rack controls*, with these inputs:
 | Rack grid sensor | *Wine Rack 1 grid* | *Wine Rack 2 grid* |
 | ESPHome node names | `winerack1aled, winerack1bled` | `winerack2led` |
 | Last synchronised sensor (automation only) | CellarTracker's *Last synchronised* | the same |
-| One light from each board (automation only) | *Wine Rack 1A Row A*, *Wine Rack 1B Row H* | *Wine Rack 2 Row A* |
+| One light from each board, in the same order as the node names (automation only) | *Wine Rack 1A Row A*, *Wine Rack 1B Row H* | *Wine Rack 2 Row A* |
 
 The pickers only offer CellarTracker's own sensors, so there is no entity ID to type. Node names
 are the `device_name` in each board's YAML, typed into the one box and separated by commas; a dash
@@ -821,9 +821,33 @@ data:
   seconds: 120
 ```
 
-**Show the cellar overview** cancels a running locator and repaints the rack straight away;
-**Turn the LEDs off** puts it out. A rack that was turned off comes back on its own at the next
-sync.
+**Show the cellar overview** cancels a running locator and repaints the rack straight away, in
+one call per board (no dark frame in between); **Turn the LEDs off** puts it out. A rack that was
+turned off comes back on its own at the next sync.
+
+### Manual control
+
+Each rack has one **Manual control** switch (*Wine Rack 1 manual control*, *Wine Rack 2 manual
+control*), off by default. Rack 1's switch covers both of its boards. Turn it on before you set
+row colours or brightness by hand in Home Assistant:
+
+| While manual control is on | What happens |
+|---|---|
+| A sync, a grid change, the idle timer, a door or motion sensor | Nothing on that rack. Your row colours stay as you set them. |
+| A board reconnects or reboots | It is told it is under manual control again and is not repainted. |
+| A firmware update | The rack still goes dark, then stays as it was. |
+| The rack's controls script | Refused, with a message in the log. Turn manual control off first. |
+| A dashboard search, chip, locate or overview | **Returns the rack to Automatic**, then shows what you asked for. |
+
+Turning the switch off repaints the rack with the picture it should be showing now (the overview,
+a search highlight still on screen, or dark if the racks were turned off), at full brightness, so
+a row you dimmed or recoloured by hand is reset. The switch's `changed_by` attribute says what
+last moved it (`switched by hand`, `dashboard search`, `dashboard locate`, `dashboard overview`),
+and the integration logs every return to Automatic, so a rack that went back to its colours
+because someone used the dashboard can be explained.
+
+Home Assistant only learns about manual control from this switch. Changing a row light by hand
+without it does not put the rack in manual control, and the next sync paints over it.
 
 ### Why the strips run horizontally
 
@@ -838,14 +862,16 @@ run of bins, so the wiring cannot quietly stop matching the rack.
 
 ### How the two halves talk
 
-Each node exposes four actions and knows nothing about wine:
+Each node exposes these actions and knows nothing about wine:
 
 | Action | Takes |
 |---|---|
-| `esphome.winerack1aled_light_rack` | `grid`: 182 state characters, row-major — the whole envelope in one call |
+| `esphome.winerack1aled_light_rack` | `grid`: 182 state characters, row-major — the whole envelope in one call. A background refresh: a running locator keeps showing |
+| `esphome.winerack1aled_replace_rack` | `grid`, as `light_rack`. An explicit picture: checks the whole grid first and changes nothing if any of it is wrong, ends a running locator and manual control, and renders once |
 | `esphome.winerack1aled_light_row` | `row`: one letter `A`-`N`, `states`: up to 13 of `.NARUP` (the rest of the row is empty); anything else is refused |
 | `esphome.winerack1aled_light_bin` | `bin_id`: `A2`, `r`/`g`/`b` (0-255; anything outside is clamped, all zero is the default locator colour), `seconds` to hold it |
 | `esphome.winerack1aled_clear_all` | nothing |
+| `esphome.winerack1aled_set_manual_control` | `manual`: `true` leaves the row lights alone, `false` repaints them from the rack picture. Sent by the integration's Manual control switch; not remembered across a reboot |
 
 Each board also shows up in Home Assistant with a **Restart** button, a **Firmware update**
 sensor, and diagnostics for uptime, Wi-Fi signal, the access point it is on, Wi-Fi and API
@@ -877,6 +903,21 @@ after every sync (so a rack that was turned off lights again even if no bottle m
 and
 when a node comes back from unavailable, so a power cut does not leave a rack dark until the next
 sync.
+
+Every request the integration sends carries the rack's **revision**, a number that goes up with
+each new picture, locator or manual-control change. The paint automation runs its triggers in
+parallel and drops a request whose revision is no longer current, so a slow call cannot overwrite
+a newer one. The grid sensor's attributes say what the rack should be showing now: `showing`,
+`picture`, `highlight_grid`, `locator` (bin and when it ends), `manual` and `revision`. When a
+board comes back, the automation waits until its lights are available, gives it 2 s, sends that
+latest picture (and the locator if it has time left), and checks once more 8 s later in case the
+board was not taking calls yet or something newer arrived meanwhile. Each board is handled on its
+own, so a dashboard click during the wait, or the other half of rack 1 coming back at the same
+moment, is not lost. Only the board that came back is painted (the lights are matched to the
+node names by their order), so a healthy board keeps a locator or brightness it was given; after
+Home Assistant starts, every board is. Every other run checks the revision again before each
+board it calls, so a request that lands half way through cannot leave the two halves of rack 1
+showing different things.
 
 A grid always covers the rack's whole rows × columns envelope. Bins listed under `without` are
 sent as empty and light nothing, so a bottle CellarTracker files at a bin the rack does not have
@@ -992,7 +1033,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.40
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.41
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.
@@ -1179,8 +1220,8 @@ The boards keep showing their last picture while Home Assistant is restarting or
 0.0.39 they no longer reboot after 15 minutes without it (`api: reboot_timeout: 0s`), so an
 outage does not leave the rack dark until Home Assistant comes back. A board that loses Wi-Fi
 itself still reboots after ESPHome's Wi-Fi timeout; when it reconnects, the paint automation
-gives it back the overview, or the highlight if one is showing. A rack that had gone dark stays
-dark.
+gives it back the overview, or the highlight if one is showing, and the locator if it still has
+time left. A rack that had gone dark stays dark, and a rack under manual control is left alone.
 
 ### Enabling debug logging
 

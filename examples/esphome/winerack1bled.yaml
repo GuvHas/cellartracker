@@ -302,6 +302,124 @@ substitutions:
       return shown == label ? nullptr : label;
     };
 
+  # Each state letter's colour from the palette below; anything else is
+  # dark. tests/cpp compiles this text.
+  colour_of: |-
+    auto colour_of = [](uint8_t state) -> Color {
+      switch (state) {
+        case 'R': return Color(${colour_ready});
+        case 'U': return Color(${colour_urgent});
+        case 'P': return Color(${colour_past});
+        case 'A': return Color(${colour_aging});
+        case 'N': return Color(${colour_no_window});
+        default: return Color(0, 0, 0);
+      }
+    };
+
+  # The picture, one colour per bin of the envelope into `out_rgb`, from what
+  # the actions left: the state of every bin, a locator, and whether a
+  # firmware update is being written. A locator answers "which bin", so it
+  # blacks out everything else rather than competing with the overview for
+  # your attention; an update is dark whatever else is asked. Needs colour_of
+  # declared ahead of it. tests/cpp compiles this text and checks every pixel
+  # it leads to.
+  compose_cells: |-
+    auto compose_cells = [&colour_of](const uint8_t *cell_states, int located_cell,
+                                      Color located_colour, bool dark_for_update,
+                                      uint8_t *out_rgb) {
+      for (int i = 0; i < ${rack_cells}; i++) {
+        Color shown(0, 0, 0);
+        if (dark_for_update) {
+          // stays black
+        } else if (located_cell >= 0) {
+          if (i == located_cell) shown = located_colour;
+        } else {
+          shown = colour_of(cell_states[i]);
+        }
+        out_rgb[i * 3] = shown.r;
+        out_rgb[i * 3 + 1] = shown.g;
+        out_rgb[i * 3 + 2] = shown.b;
+      }
+    };
+
+  # Whether bin row `lit_row` has any bin to light in `cells_rgb`.
+  # tests/cpp compiles this text.
+  row_lit: |-
+    auto row_lit = [](const uint8_t *cells_rgb, int lit_row) -> bool {
+      for (int col = 0; col < ${rack_cols}; col++) {
+        const uint8_t *bin_rgb = &cells_rgb[(lit_row * ${rack_cols} + col) * 3];
+        if (bin_rgb[0] || bin_rgb[1] || bin_rgb[2]) return true;
+      }
+      return false;
+    };
+
+  # What `render` does to one strand: leave it (kStrandKeep), switch it on to
+  # the Rack effect at full brightness (kStrandRack) or switch it off
+  # (kStrandOff). Only a strand whose state has to change is called: every
+  # call logs and sends Home Assistant a state message, and calling all of
+  # them on every render made a burst of dashboard clicks a flood, enough to
+  # drop the API connection. A lit strand already running the effect at full
+  # brightness needs nothing, because the effect reads cell_rgb on its next
+  # frame; one switched to a colour or dimmed by hand is taken back. With
+  # `leave_strands` (see hands_off) nothing is called at all.
+  # tests/cpp compiles this text.
+  strand_command: |-
+    constexpr int kStrandKeep = 0;
+    constexpr int kStrandRack = 1;
+    constexpr int kStrandOff = 2;
+    auto strand_command = [](bool row_has_light, bool strand_on, bool showing_rack,
+                             bool full_brightness, bool leave_strands) -> int {
+      if (leave_strands) return kStrandKeep;
+      if (row_has_light)
+        return strand_on && showing_rack && full_brightness ? kStrandKeep : kStrandRack;
+      return strand_on ? kStrandOff : kStrandKeep;
+    };
+
+  # Whether `render` keeps its hands off the strands and the picture: under
+  # manual control (set_manual_control), so rows set by hand in Home Assistant
+  # keep their colour and rows still running the Rack effect keep the picture
+  # they had - but never while a firmware update is written, which is dark
+  # whatever else is asked. tests/cpp compiles this text.
+  hands_off: |-
+    auto hands_off = [](bool manual_control, bool updating) -> bool {
+      return manual_control && !updating;
+    };
+
+  # A grid sent to light_rack or replace_rack, checked whole before any cell
+  # changes: one state per bin of the envelope, each a letter state_ok knows.
+  # Only then is it stored, upper case, in `cells`. Returns kGridOk or why it
+  # was refused, so a malformed grid leaves the rack exactly as it was. Needs
+  # state_ok declared ahead of it. tests/cpp compiles this text.
+  accept_grid: |-
+    constexpr int kGridOk = 0;
+    constexpr int kGridWrongLength = 1;
+    constexpr int kGridUnknownState = 2;
+    auto accept_grid = [&state_ok](const std::string &sent, uint8_t *cells) -> int {
+      if (sent.length() != (size_t) ${rack_cells}) return kGridWrongLength;
+      for (char ch : sent)
+        if (!state_ok(ch)) return kGridUnknownState;
+      for (size_t i = 0; i < sent.length(); i++)
+        cells[i] = (uint8_t) toupper((unsigned char) sent[i]);
+      return kGridOk;
+    };
+
+  # What light_rack (`replace` false) and replace_rack (true) do to the state:
+  # store the grid, and for replace_rack also end a locator and manual
+  # control, so the new picture shows at once on every row. A refused grid
+  # changes nothing. The actions stop the locator's hold timer and render once
+  # when this returns kGridOk. Needs accept_grid declared ahead of it.
+  # tests/cpp compiles this text.
+  take_picture: |-
+    auto take_picture = [&accept_grid](const std::string &sent, bool replace, uint8_t *cells,
+                                       int *located, bool *manual) -> int {
+      const int verdict = accept_grid(sent, cells);
+      if (verdict == kGridOk && replace) {
+        *located = -1;
+        *manual = false;
+      }
+      return verdict;
+    };
+
   redraw_interval: 200ms
 
   # --- Current limit, per strand ------------------------------------------
@@ -339,7 +457,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.40"
+    version: "0.0.41"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -405,26 +523,52 @@ api:
       variables:
         grid: string
       then:
-        - lambda: |-
-            // Checked whole before any cell changes, so a malformed grid
-            // leaves the rack as it was. The integration always sends one
-            // state per cell, from these letters.
-            if (grid.length() != (size_t) ${rack_cells}) {
-              ESP_LOGW("winerack", "light_rack: grid has %u cells, expected %d",
-                       (unsigned) grid.length(), ${rack_cells});
-              return;
-            }
-            ${state_ok}
-            for (char ch : grid) {
-              if (!state_ok(ch)) {
-                ESP_LOGW("winerack", "light_rack: grid holds an unknown state");
-                return;
-              }
-            }
-            for (int i = 0; i < ${rack_cells}; i++) {
-              id(cell_state)[i] = (uint8_t) toupper((unsigned char) grid[i]);
-            }
-        - script.execute: render
+        # A background repaint: a running locator stays on top of the new
+        # picture, which shows when its hold runs out. Checked whole before
+        # any cell changes; see accept_grid.
+        - if:
+            condition:
+              lambda: |-
+                ${state_ok}
+                ${accept_grid}
+                ${take_picture}
+                const int verdict = take_picture(grid, false, id(cell_state), &id(locate_cell),
+                                                 &id(manual_control));
+                if (verdict == kGridWrongLength)
+                  ESP_LOGW("winerack", "light_rack: grid has %u cells, expected %d",
+                           (unsigned) grid.length(), ${rack_cells});
+                else if (verdict == kGridUnknownState)
+                  ESP_LOGW("winerack", "light_rack: grid holds an unknown state");
+                return verdict == kGridOk;
+            then:
+              - script.execute: render
+
+    # --- A picture asked for on purpose ----------------------------------
+    # What the dashboard sends for a highlight, an overview or the racks going
+    # dark: the grid replaces the picture and ends a running locator and its
+    # hold timer, in one call and one render. light_rack and then clear_all
+    # did the same in two, with a dark frame between them.
+    - action: replace_rack
+      variables:
+        grid: string
+      then:
+        - if:
+            condition:
+              lambda: |-
+                ${state_ok}
+                ${accept_grid}
+                ${take_picture}
+                const int verdict = take_picture(grid, true, id(cell_state), &id(locate_cell),
+                                                 &id(manual_control));
+                if (verdict == kGridWrongLength)
+                  ESP_LOGW("winerack", "replace_rack: grid has %u cells, expected %d",
+                           (unsigned) grid.length(), ${rack_cells});
+                else if (verdict == kGridUnknownState)
+                  ESP_LOGW("winerack", "replace_rack: grid holds an unknown state");
+                return verdict == kGridOk;
+            then:
+              - script.stop: hold_locator
+              - script.execute: render
 
     # --- Cellar overview, one row -----------------------------------------
     # `states` is rack_cols characters for bins 1..13 of that row. Any row of
@@ -517,6 +661,8 @@ api:
                 id(locate_r) = colour.r;
                 id(locate_g) = colour.g;
                 id(locate_b) = colour.b;
+                // A bin asked for on purpose: the rack is back on automatic.
+                id(manual_control) = false;
                 return true;
             then:
               - script.execute: render
@@ -537,6 +683,23 @@ api:
         - lambda: |-
             for (int i = 0; i < ${rack_cells}; i++) id(cell_state)[i] = (uint8_t) '.';
             id(locate_cell) = -1;
+            id(manual_control) = false;
+        - script.execute: render
+
+    # --- Manual control ---------------------------------------------------
+    # The rack's Manual control switch in Home Assistant, sent to every board
+    # on the rack. While it is on, `render` leaves the strands and the picture
+    # alone, so rows set by hand keep their colour and brightness through a
+    # background light_rack or a locator running out. A firmware update still
+    # puts the rack out. replace_rack, light_bin and clear_all are asked for
+    # on purpose and end it; turning it off here repaints the picture held.
+    # Never restored: a board that reboots comes back on automatic and dark,
+    # and Home Assistant sends it manual control again when it reconnects.
+    - action: set_manual_control
+      variables:
+        manual: bool
+      then:
+        - lambda: 'id(manual_control) = manual;'
         - script.execute: render
 
 ota:
@@ -735,6 +898,11 @@ globals:
     type: int
     restore_value: false
     initial_value: '0'
+  # See the set_manual_control action.
+  - id: manual_control
+    type: bool
+    restore_value: false
+    initial_value: 'false'
 
   - id: cell_state
     type: uint8_t[182] # rack_cells
@@ -799,66 +967,43 @@ script:
     mode: restart
     then:
       - lambda: |-
-          auto colour_of = [](uint8_t state) -> Color {
-            switch (state) {
-              case 'R': return Color(${colour_ready});
-              case 'U': return Color(${colour_urgent});
-              case 'P': return Color(${colour_past});
-              case 'A': return Color(${colour_aging});
-              case 'N': return Color(${colour_no_window});
-              default:  return Color(0, 0, 0);
-            }
-          };
+          ${colour_of}
+          ${compose_cells}
+          ${row_lit}
+          ${strand_command}
 
-          // A locator answers "which bin", so it blacks out everything else
-          // rather than competing with the overview for your attention.
-          // Dark while a firmware update is written; see `ota:`.
-          const bool updating = id(ota_active);
-          const int located = id(locate_cell);
-          for (int i = 0; i < ${rack_cells}; i++) {
-            Color c(0, 0, 0);
-            if (updating) {
-              // stays black
-            } else if (located >= 0) {
-              if (i == located)
-                c = Color(id(locate_r), id(locate_g), id(locate_b));
-            } else {
-              c = colour_of(id(cell_state)[i]);
-            }
-            id(cell_rgb)[i * 3] = c.r;
-            id(cell_rgb)[i * 3 + 1] = c.g;
-            id(cell_rgb)[i * 3 + 2] = c.b;
+          ${hands_off}
+
+          // Under manual control the picture is left exactly as it was, so a
+          // row still running the Rack effect does not change either. Dark
+          // while a firmware update is written, manual or not; see `ota:`.
+          const bool leave_strands = hands_off(id(manual_control), id(ota_active));
+          if (!leave_strands) {
+            compose_cells(id(cell_state), id(locate_cell),
+                          Color(id(locate_r), id(locate_g), id(locate_b)),
+                          id(ota_active), id(cell_rgb));
           }
 
           // One strand per bin row this board drives, in row order. A row with
           // nothing to show is switched off, so Home Assistant's light
-          // entities say which rows are lit.
+          // entities say which rows are lit. Effect 1 is "Rack", the only one
+          // each strand has.
           esphome::light::LightState *strand[${node_rows}] = {
-            id(row_h), id(row_i), id(row_j), id(row_k), id(row_l), id(row_m), id(row_n),
+            ${strand_ids},
           };
-
           for (int s = 0; s < ${node_rows}; s++) {
-            const int r = ${node_first_row} + s;
-            bool lit = false;
-            for (int c = 0; c < ${rack_cols} && !lit; c++) {
-              const uint8_t *rgb = &id(cell_rgb)[(r * ${rack_cols} + c) * 3];
-              lit = rgb[0] || rgb[1] || rgb[2];
-            }
-            // Only a strand whose on/off has to change is called. Every call
-            // logs and sends Home Assistant a state message, so calling all
-            // of them on every render made a burst of dashboard clicks a
-            // flood of messages, enough to drop the API connection. A lit
-            // strand already running the effect needs nothing: the effect
-            // reads cell_rgb on its next frame. Effect 1 is "Rack", the only
-            // one each strand has.
             auto *light = strand[s];
-            if (lit) {
-              if (!light->remote_values.is_on() || light->get_current_effect_index() != 1) {
-                auto call = light->turn_on();
-                call.set_effect("Rack");
-                call.perform();
-              }
-            } else if (light->remote_values.is_on()) {
+            const int command = strand_command(row_lit(id(cell_rgb), ${node_first_row} + s),
+                                               light->remote_values.is_on(),
+                                               light->get_current_effect_index() == 1,
+                                               light->remote_values.get_brightness() >= 0.999f,
+                                               leave_strands);
+            if (command == kStrandRack) {
+              auto call = light->turn_on();
+              call.set_effect("Rack");
+              call.set_brightness(1.0f);
+              call.perform();
+            } else if (command == kStrandOff) {
               light->turn_off().perform();
             }
           }
