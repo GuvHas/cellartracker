@@ -1371,6 +1371,15 @@
         return Boolean(bin) && bin === binName(wine.Bin);
     }
 
+    // The "Lit now" line of every drawer built since the list was last
+    // drawn; a closed drawer's is detached and costs nothing to update.
+    let litRows = [];
+    function showLit(row) {
+        const lit = isLitNow(row.wine);
+        row.label.hidden = !lit;
+        row.value.hidden = !lit;
+    }
+
     function buildDrawer(wine) {
         const drawer = element('div', 'drawer');
 
@@ -1388,10 +1397,15 @@
             facts.appendChild(element('dt', null, label));
             facts.appendChild(element('dd', null, String(value)));
         });
-        if (isLitNow(wine)) {
-            facts.appendChild(element('dt', null, 'On the rack'));
-            facts.appendChild(element('dd', 'lit', 'Lit now'));
-        }
+        // Always there, shown only while the bottle's bin is lit, so an open
+        // drawer can follow the racks without being rebuilt.
+        const litLabel = element('dt', null, 'On the rack');
+        const litValue = element('dd', 'lit', 'Lit now');
+        facts.appendChild(litLabel);
+        facts.appendChild(litValue);
+        const litRow = { wine, label: litLabel, value: litValue };
+        showLit(litRow);
+        litRows.push(litRow);
         drawer.appendChild(facts);
 
         const actions = element('div', 'actions');
@@ -1659,6 +1673,7 @@
         const key = JSON.stringify(locatedBins());
         if (key === locatedKey) return;
         locatedKey = key;
+        litRows.forEach(showLit);
         if (mapOpen) renderMap();
     }
 
@@ -1925,6 +1940,7 @@
             view.direction
         );
 
+        litRows = [];
         // One fragment, one insertion: a 1,000-bottle cellar reflows once.
         const fragment = document.createDocumentFragment();
         shown.forEach((wine) => fragment.appendChild(buildBottle(wine)));

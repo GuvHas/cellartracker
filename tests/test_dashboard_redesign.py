@@ -625,3 +625,35 @@ def test_motion_is_only_for_those_who_have_not_asked_for_less():
 def test_the_breathing_lasts_two_seconds_like_the_boards():
     css = pathlib.Path(CELLAR_HTML).read_text()
     assert re.search(r"animation:\s*locate-breathe\s+2s", css)
+
+
+# --------------------------------------------------------------------------
+# Codex on #55: an open drawer follows the lighting
+# --------------------------------------------------------------------------
+LIT_ROW = """
+function openCard(name) {
+    const card = document.getElementById('list').children.find(
+        (el) => el.children[0].children[0].textContent === name);
+    card.children[0].dispatch('click');
+    return card;
+}
+function litShown(card) {
+    const facts = card.children[1].children[0].children;
+    const dd = facts.find((el) => el.textContent === 'Lit now');
+    return Boolean(dd) && !dd.hidden;
+}
+function lightingIs(racks) { rackLighting = racks; followLocated(); }
+"""
+
+
+def test_an_open_drawer_says_lit_now_once_its_bin_is_located():
+    page(
+        LIT_ROW
+        + "const card = openCard('Barolo');\n"
+        + check("!litShown(card)", "said lit before anything was located")
+        + f"lightingIs({json.dumps([status('Rack 1', 'locate', bin='A1')])});\n"
+        + check("litShown(card)", "the open drawer did not pick up the locate")
+        + f"lightingIs({json.dumps([status('Rack 1', 'off')])});\n"
+        + check("!litShown(card)", "the open drawer still says lit after lights off")
+        + equals("card.getAttribute('data-open')", "true", "the drawer was closed")
+    )
