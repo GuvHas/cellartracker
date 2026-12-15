@@ -110,6 +110,11 @@ class World:
     # Called for every delivered call, so a test can model a board (or the
     # integration) reacting to it.
     on_call: Callable[[Call], None] | None = None
+    # Seconds of the virtual clock each action takes to come back, as a call
+    # to a board over its API does. Other runs carry on meanwhile, so with
+    # parallel mode their calls interleave as they would in Home Assistant.
+    # A number for every call, or a function of the call for one that is slow.
+    call_latency: float | Callable[[Call], float] = 0.0
     _changed: asyncio.Condition | None = None
 
     # --- states ------------------------------------------------------------
@@ -370,11 +375,15 @@ class Run:
         elif "stop" in step:
             raise _Stop
         elif "action" in step or "service" in step:
-            self.call(step)
+            record = self.call(step)
+            latency = self.world.call_latency
+            seconds = latency(record) if callable(latency) else latency
+            if seconds:
+                await self.world.sleep(seconds)
         else:
             raise NotImplementedError(f"step {step!r}")
 
-    def call(self, step: dict[str, Any]) -> None:
+    def call(self, step: dict[str, Any]) -> Call:
         action = self.render(step.get("action") or step.get("service"))
         data = self.render(step.get("data", {})) or {}
         if isinstance(data, str):
@@ -384,6 +393,8 @@ class Run:
         except ServiceError:
             if not step.get("continue_on_error"):
                 raise
+            return Call(action, data, self.world.now, False)
+        return self.world.calls[-1]
 
     async def repeat(self, spec: dict[str, Any]) -> None:
         if "for_each" in spec:

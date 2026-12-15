@@ -361,13 +361,35 @@ def test_a_healthy_board_is_not_disturbed_by_its_neighbours_recovery():
 
     async def steps(c: Cellar):
         await c.act("locate_bottle", {"location": LOCATION, "bin": "A1", "seconds": 0})
-        before = list(c.boards["winerack1aled"].log)
+        c.before = len(c.boards["winerack1aled"].log)
         await c.reboot("winerack1bled", back_after=10)
-        c.extra = c.boards["winerack1aled"].log[len(before) :]
 
     c = scenario(steps)
+    extra = c.boards["winerack1aled"].log[c.before :]
     assert c.boards["winerack1aled"].locator == "A1"
-    assert not {"replace_rack", "clear_all"} & set(c.extra)
+    assert not {"replace_rack", "clear_all"} & set(extra)
+
+
+def test_a_reconnect_repaints_only_the_board_that_came_back():
+    """Checked after both recovery passes (2 s and 10 s) have run."""
+
+    async def steps(c: Cellar):
+        await c.act("show_overview")
+        c.before = len(c.boards["winerack1aled"].log)
+        await c.reboot("winerack1bled", back_after=10)
+
+    c = scenario(steps)
+    assert c.boards["winerack1aled"].log[c.before :] == []
+    assert c.boards["winerack1bled"].cells == c.overview
+
+
+def test_home_assistant_starting_repaints_every_board():
+    async def steps(c: Cellar):
+        await c.automation.homeassistant_start()
+
+    c = scenario(steps)
+    for node in NODES:
+        assert c.boards[node].cells == c.overview, node
 
 
 # =============================================================================
@@ -572,3 +594,63 @@ def test_a_locate_right_after_a_search_keeps_the_search_under_the_locator():
     for node in NODES:
         assert c.boards[node].locator == "H2", node
         assert c.boards[node].cells == wanted, f"{node} would fall back to the overview"
+
+
+# =============================================================================
+# Gustav's review of 0.0.41: calls that take time, so parallel runs interleave
+# =============================================================================
+
+
+def test_a_locate_overtaken_by_a_search_does_not_light_its_bin_afterwards():
+    async def steps(c: Cellar):
+        await c.act("show_overview")
+        c.world.call_latency = 0.5
+        await c.act("locate_bottle", {"location": LOCATION, "bin": "A1", "seconds": 0})
+        # The locate's run is waiting on its first call when the search lands.
+        await c.act("highlight_bottles", {"bottles": ["u2"]})
+
+    c = scenario(steps)
+    wanted = c.world.attr(GRID_SENSOR, "picture")
+    for node in NODES:
+        assert c.boards[node].locator is None, f"{node} lit a stale locator"
+        assert c.boards[node].cells == wanted, node
+
+
+def test_a_background_repaint_overtaken_by_a_search_does_not_finish_with_the_overview():
+    async def steps(c: Cellar):
+        await c.act("show_overview")
+        # 1A is slow to answer the repaint; the search's calls are quick.
+        c.world.call_latency = lambda call: 2.0 if call.action.endswith("1aled_light_rack") else 0
+        await c.automation.state_change(SYNC_SENSOR, "before", "after")
+        # The repaint has sent 1A the overview and is waiting on that call.
+        await c.act("highlight_bottles", {"bottles": ["u2"]})
+
+    c = scenario(steps)
+    wanted = c.world.attr(GRID_SENSOR, "picture")
+    assert wanted != c.overview
+    for node in NODES:
+        assert c.boards[node].cells == wanted, f"{node} was given the old overview"
+
+
+def test_lights_that_do_not_line_up_with_the_nodes_repaint_every_board():
+    """With one light for two boards there is no telling which board came
+    back, so every board is sent the picture, as before 0.0.41."""
+
+    async def steps(c: Cellar):
+        c.automation = Runner(
+            c.world,
+            PAINT,
+            {
+                "grid_sensor": GRID_SENSOR,
+                "sync_sensor": SYNC_SENSOR,
+                "nodes": ", ".join(NODES),
+                "board_lights": [LIGHTS[1]],
+            },
+        )
+        await c.act("show_overview")
+        c.before = len(c.boards["winerack1aled"].log)
+        await c.reboot("winerack1bled", back_after=10)
+
+    c = scenario(steps)
+    assert "replace_rack" in c.boards["winerack1aled"].log[c.before :]
+    assert c.boards["winerack1bled"].cells == c.overview

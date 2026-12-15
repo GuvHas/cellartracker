@@ -62,8 +62,10 @@ blueprint:
       name: One light from each board
       description: >-
         Any light entity from each of the boards above, such as its row A
-        light. A board's entities go unavailable while it reboots; once they
-        are back, the rack is sent the picture it should show at that moment.
+        light, in the same order as the node names. A board's entities go
+        unavailable while it reboots; once they are back, that board alone
+        is sent the picture it should show at that moment. If the counts do
+        not match, every board on the rack is sent it.
       selector:
         entity:
           multiple: true
@@ -97,6 +99,20 @@ variables:
     {% set typed = nodes if nodes is string else (nodes | join(',')) %}
     {{ (typed | replace(',', ' ')).split() | map('lower')
        | map('replace', '-', '_') | list }}
+  # The boards a recovery run paints: the one whose light came back (the
+  # lights are listed in the same order as the nodes), or every board after
+  # Home Assistant starts, or when the two lists do not line up.
+  recover_nodes: >-
+    {% set ns = namespace(found=[]) %}
+    {% if trigger is defined and trigger.id == 'reconnected'
+          and board_lights | count == node_names | count %}
+      {% for light in board_lights %}
+        {% if light == trigger.entity_id %}
+          {% set ns.found = [node_names[loop.index0]] %}
+        {% endif %}
+      {% endfor %}
+    {% endif %}
+    {{ ns.found if ns.found else node_names }}
 
 triggers:
   # to: null - the state, not its attributes: the grid sensor's other
@@ -181,14 +197,23 @@ actions:
                           continue_on_error: true
                           data:
                             grid: "{{ trigger.event.data.picture }}"
-                    - action: "esphome.{{ repeat.item }}_light_bin"
-                      continue_on_error: true
-                      data:
-                        bin_id: "{{ trigger.event.data.bin }}"
-                        r: 0
-                        g: 0
-                        b: 0
-                        seconds: "{{ [[trigger.event.data.seconds | int(120), 0] | max, 3600] | min }}"
+                    # Checked again: a newer request may have landed while
+                    # the picture was being stored, and a held locator
+                    # lit after it would stay until something replaced it.
+                    - if:
+                        - condition: template
+                          value_template: >-
+                            {{ trigger.event.data.revision is not defined
+                               or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                      then:
+                        - action: "esphome.{{ repeat.item }}_light_bin"
+                          continue_on_error: true
+                          data:
+                            bin_id: "{{ trigger.event.data.bin }}"
+                            r: 0
+                            g: 0
+                            b: 0
+                            seconds: "{{ [[trigger.event.data.seconds | int(120), 0] | max, 3600] | min }}"
 
       - conditions:
           - condition: trigger
@@ -288,7 +313,7 @@ actions:
                             {%- endif -%}
                           manual: "{{ state_attr(grid_sensor, 'manual') is true }}"
                       - repeat:
-                          for_each: "{{ node_names }}"
+                          for_each: "{{ recover_nodes }}"
                           sequence:
                             # Under manual control a board is only told so:
                             # a picture would overwrite the rows set by hand.
@@ -359,14 +384,22 @@ actions:
       # versions before it existed: repaint. The boards keep a running
       # locator on top of it, so a repaint that lands while you are looking
       # for a bottle does not steal the answer.
-      - condition: template
-        value_template: >-
-          {{ state_attr(grid_sensor, 'showing') in [none, 'overview']
-             and state_attr(grid_sensor, 'manual') is not true }}
+      - variables:
+          started_revision: "{{ state_attr(grid_sensor, 'revision') }}"
       - repeat:
           for_each: "{{ node_names }}"
           sequence:
-            - action: "esphome.{{ repeat.item }}_light_rack"
-              continue_on_error: true
-              data:
-                grid: "{{ states(grid_sensor) }}"
+            # Checked before every board, not once: a request that lands
+            # while an earlier board is being painted (a search, manual
+            # control going on) makes the rest of this repaint out of date.
+            - if:
+                - condition: template
+                  value_template: >-
+                    {{ state_attr(grid_sensor, 'revision') == started_revision
+                       and state_attr(grid_sensor, 'showing') in [none, 'overview']
+                       and state_attr(grid_sensor, 'manual') is not true }}
+              then:
+                - action: "esphome.{{ repeat.item }}_light_rack"
+                  continue_on_error: true
+                  data:
+                    grid: "{{ states(grid_sensor) }}"

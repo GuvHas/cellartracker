@@ -769,7 +769,7 @@ rack controls*, with these inputs:
 | Rack grid sensor | *Wine Rack 1 grid* | *Wine Rack 2 grid* |
 | ESPHome node names | `winerack1aled, winerack1bled` | `winerack2led` |
 | Last synchronised sensor (automation only) | CellarTracker's *Last synchronised* | the same |
-| One light from each board (automation only) | *Wine Rack 1A Row A*, *Wine Rack 1B Row H* | *Wine Rack 2 Row A* |
+| One light from each board, in the same order as the node names (automation only) | *Wine Rack 1A Row A*, *Wine Rack 1B Row H* | *Wine Rack 2 Row A* |
 
 The pickers only offer CellarTracker's own sensors, so there is no entity ID to type. Node names
 are the `device_name` in each board's YAML, typed into the one box and separated by commas; a dash
@@ -913,7 +913,11 @@ board comes back, the automation waits until its lights are available, gives it 
 latest picture (and the locator if it has time left), and checks once more 8 s later in case the
 board was not taking calls yet or something newer arrived meanwhile. Each board is handled on its
 own, so a dashboard click during the wait, or the other half of rack 1 coming back at the same
-moment, is not lost.
+moment, is not lost. Only the board that came back is painted (the lights are matched to the
+node names by their order), so a healthy board keeps a locator or brightness it was given; after
+Home Assistant starts, every board is. Every other run checks the revision again before each
+board it calls, so a request that lands half way through cannot leave the two halves of rack 1
+showing different things.
 
 A grid always covers the rack's whole rows × columns envelope. Bins listed under `without` are
 sent as empty and light nothing, so a bottle CellarTracker files at a bin the rack does not have

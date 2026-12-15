@@ -862,14 +862,19 @@ def test_every_call_goes_to_every_board_on_the_rack():
     """Rack 1's halves each draw only their own rows, so a call that reached
     one half would leave the other showing a stale picture - or, for the
     locator, a lit overview beside the one bin you asked for. Every call sits
-    in a loop over the rack's whole list of boards."""
+    in a loop over the rack's whole list of boards. The one exception is
+    recovery, which loops over the board that came back (every board after
+    Home Assistant starts): the others already show the current picture."""
 
     def check(node: object, in_loop: bool) -> None:
         if isinstance(node, dict):
             if "repeat" in node:
                 # A loop over the boards; any other loop (the recovery's
                 # attempts) does not change whether a call is inside one.
-                looped = in_loop or node["repeat"].get("for_each") == "{{ node_names }}"
+                looped = in_loop or node["repeat"].get("for_each") in (
+                    "{{ node_names }}",
+                    "{{ recover_nodes }}",
+                )
                 check(node["repeat"]["sequence"], looped)
                 return
             if isinstance(node.get("action"), str) and node["action"].startswith("esphome."):
