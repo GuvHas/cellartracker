@@ -329,9 +329,8 @@ produces — it only happens if someone selects effect "None" in Home Assistant 
 up — and all 21 strands at full white would ask **34 A** of a 16 A supply, which then current-
 limits and drops the lot. The row lights stay fully controllable from Home Assistant on
 purpose (decided 2026-12), so this is a state you can reach by hand. Since 0.0.40 each strand's
-current limit (below) holds full white down to an estimated few amps per board, not 34 A. It
-does **not** yet hold every row at a saturated single colour under the supply: see the next
-section. The rack's own palette tops out at 10.1 A for all three boards.
+current limit (below) holds each strand to its limit, by ESPHome's estimate. That does **not**
+yet establish that every row set by hand stays under the supply: see the next section. The rack's own palette tops out at 10.1 A for all three boards.
 
 A 1 A fuse would catch rack 1's rows at full white while holding every designed state, but not
 rack 2's; that trade is listed under **OPEN**.
@@ -369,18 +368,24 @@ before the relay opens.
 
 **What it does not cover: the shared supply.** Each board limits itself; nothing limits the three
 together. At their limits the boards are allowed 9.1 + 9.1 + 5.3 = **23.5 A** by estimate,
-147 % of the XLG-200-12's 16 A. Full white is not the worst case for this: held to a quarter, every
-row at full white estimates at roughly 8–11 A in all. The case to watch is every row set by hand
-to one **saturated single colour** (full red, green or blue). If a WS2815's colours share one
-current, a single full colour draws about what white does, and the estimate for it is close to
-the truth, so all 21 rows at full red could approach 23 A. Until the strips are measured, treat the
+147 % of the XLG-200-12's 16 A. ESPHome's estimate puts every row at full white at that same
+~23 A, because white is limited to exactly the strand limit. What the strips physically draw is
+less, since the estimate costs each channel as a whole pixel: if a WS2815's colours share one
+current, all-white would be about a third of the estimate (roughly 8 A), and if they draw their
+own, about 11 A. Both are unmeasured. The case to watch is every row set by hand to one
+**saturated single colour** (full red, green or blue): if the colours share one current, the
+estimate for a single full colour is close to the truth, so all 21 rows at full red could
+approach 23 A. Until the strips are measured, treat the
 limit as a guardrail for each board's feed, not as proof the supply cannot be overloaded; the
 supply's own current limit is still what catches that case.
 
 To settle it, measure as below with full red, green, blue, white and amber, then work out the
-three boards' worst case from the per-pixel figures. If it is above 16 A, either lower
-`strand_max_current_ma` so 21 strands fit (about 760 mA each would, which dims a row of all-amber
-or all-aging bins a little) or accept it as a state reachable only by hand.
+three boards' worst case from the per-pixel figures. If it is above 16 A, either accept it as a
+state reachable only by hand, or lower the limits. Lowering them is costly: 21 strands at 760 mA
+each is the theoretical 16 A threshold, with no headroom, and it would dim the rack's own
+picture, a 74-pixel row of all-amber bins (1.26 A estimated) by about 42 % and an all-aging row
+by about 28 %. Measured per-pixel figures, put into `led_ma_per_channel`, are the better way to
+raise the real headroom.
 
 **Calibrating it.** Measure one strand with a clamp meter or an inline meter on its port, with
 every pixel at full red (effect None, colour 255, 0, 0), then full green, full blue, full white
