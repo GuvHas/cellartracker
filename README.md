@@ -511,7 +511,11 @@ nothing will answer. A highlight darkens a rack none of the chosen bottles are o
 Use `turn_off_racks` for a "lights off" button rather than a highlight of no bottles. An empty
 highlight looks the same on the racks, but the integration still thinks a highlight is showing, so
 a door or motion sensor's `show_overview` with `only_if_dark: true` does not light them again.
-After `turn_off_racks` the racks are `off`, exactly as when they go dark by themselves.
+After `turn_off_racks` the racks are `off`, exactly as when they go dark by themselves, with two
+differences: they stay dark through a reload of the integration (also when you have just cleared
+the idle option), and they stay dark without the idle option until something asks for them.
+`show_overview` with `only_if_dark: true` never ends a bottle being located, even on racks that
+were turned off.
 
 #### What a rack is showing
 

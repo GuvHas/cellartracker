@@ -56,6 +56,7 @@ SIGNAL_RACK_LIGHTS = f"{DOMAIN}_rack_lights"
 
 _SHOWING = f"{DOMAIN}_rack_lights_showing"
 _HIGHLIGHT = f"{DOMAIN}_rack_lights_highlight"
+_OFF_ON_REQUEST = f"{DOMAIN}_rack_lights_off_on_request"
 _RACKS = f"{DOMAIN}_rack_lights_racks"
 
 
@@ -95,6 +96,16 @@ def showing(hass: HomeAssistant, idle_off: int) -> Showing:
     return "off" if idle_off else "overview"
 
 
+def off_on_request(hass: HomeAssistant) -> bool:
+    """Whether the racks are dark because someone asked for that.
+
+    Rather than because they were left alone: ``turn_off_racks`` keeps them
+    dark until something asks for them again, a reload of the integration
+    included, while dark by the idle timer is the idle option's to undo.
+    """
+    return bool(hass.data.get(_OFF_ON_REQUEST)) and hass.data.get(_SHOWING) == "off"
+
+
 def highlight_grid(hass: HomeAssistant, location: str) -> str | None:
     """The grid a highlight sent this rack, or None when none is showing."""
     if hass.data.get(_SHOWING) != "highlight":
@@ -108,8 +119,12 @@ def set_showing(
     value: Showing,
     highlight: Mapping[str, str] | None = None,
     painted: Iterable[str] = (),
+    *,
+    on_request: bool = False,
 ) -> None:
     """Record what the racks were asked to show.
+
+    ``on_request`` marks an ``off`` someone asked for; see off_on_request.
 
     ``highlight`` is the grid each rack was sent, by Location; it is kept only
     while ``value`` is ``highlight``. ``painted`` are the racks the request is
@@ -120,6 +135,7 @@ def set_showing(
     changed = hass.data.get(_SHOWING) != value or (hass.data.get(_HIGHLIGHT) or {}) != grids
     hass.data[_SHOWING] = value
     hass.data[_HIGHLIGHT] = grids
+    hass.data[_OFF_ON_REQUEST] = value == "off" and on_request
     for location in painted:
         rack = _rack(hass, location)
         rack.revision += 1

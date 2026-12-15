@@ -51,7 +51,9 @@ from .const import (
     EVENT_RACK_PAINT,
 )
 from .rack_lights import (
+    locator,
     manual,
+    off_on_request,
     picture,
     revision,
     set_locator,
@@ -325,7 +327,9 @@ def _paint_off(
         for rack in coordinator.racks:
             _back_to_automatic(hass, rack, asked_by)
     racks = _automatic_racks(hass, coordinator)
-    set_showing(hass, "off", painted=[rack.location for rack in racks])
+    set_showing(
+        hass, "off", painted=[rack.location for rack in racks], on_request=asked_by is not None
+    )
     for rack in racks:
         _fire_paint(hass, rack.location, "." * rack.cells, False)
 
@@ -337,9 +341,13 @@ def async_put_racks_out(hass: HomeAssistant, coordinator: WineCellarData) -> Non
     rack lit when it went down would stay lit with nothing left to put it out.
     Otherwise a reload puts the overview back on racks left dark or
     highlighted: the restore timer died with the old coordinator, and the
-    paint automation would keep either for good. Racks under Manual control
-    are left as they are.
+    paint automation would keep either for good. Racks someone turned off
+    with ``turn_off_racks`` stay dark either way, and racks under Manual
+    control are left as they are.
     """
+    if off_on_request(hass):
+        _cancel_restore(hass)
+        return
     if coordinator.racks_idle_off:
         if coordinator.racks:
             _cancel_restore(hass)
@@ -493,9 +501,12 @@ def async_setup_services(hass: HomeAssistant) -> None:
     async def handle_show_overview(call: ServiceCall) -> None:
         coordinator = _require_loaded(hass)[0]
         if call.data[ATTR_ONLY_IF_DARK]:
+            now = dt_util.utcnow()
+            # A bin located on dark racks counts: someone is looking for it.
             lit = (
                 showing(hass, coordinator.racks_idle_off) != "off"
                 or hass.data.get(_RESTORE_TIMER) is not None
+                or any(locator(hass, rack.location, now) for rack in coordinator.racks)
             )
             if lit:
                 # Someone is still there: keep what is showing a while longer.

@@ -347,3 +347,85 @@ def test_the_lighting_sensor_is_translated_with_its_states():
         entry = json.loads((component / document).read_text())["entity"]["sensor"]["rack_lighting"]
         assert entry["name"] == "{rack} lighting"
         assert set(entry["state"]) == {"off", "overview", "highlight", "locate", "manual"}
+
+
+# --------------------------------------------------------------------------
+# Review round 1: a door sensor never ends a locator, and an explicit
+# lights off survives a reload of the integration
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("rack", ["Cellar", "Fridge"])
+@pytest.mark.parametrize("seconds", [120, 0])
+def test_a_door_sensor_leaves_a_locator_lit_on_racks_switched_off(rack, seconds):
+    """Off, then a bottle located: someone is looking for it right now."""
+    hass, coordinator = make()
+    sensor = lighting(hass, coordinator, 0 if rack == "Cellar" else 1)
+    call(hass, "turn_off_racks")
+    call(hass, "locate_bottle", {"location": rack, "bin": "A1", "seconds": seconds})
+    hass.bus.events.clear()
+
+    call(hass, "show_overview", {"only_if_dark": True})
+
+    assert paints(hass) == []
+    assert sensor.native_value == "locate"
+    assert locator(hass, rack, NOW) is not None
+
+
+def test_a_door_sensor_lights_racks_once_their_locator_has_run_out(clock):
+    hass, _ = make()
+    call(hass, "turn_off_racks")
+    call(hass, "locate_bottle", {"location": "Cellar", "bin": "A1", "seconds": 120})
+    clock["t"] = NOW + timedelta(seconds=120)
+    hass.bus.events.clear()
+
+    call(hass, "show_overview", {"only_if_dark": True})
+
+    assert [p["location"] for p in paints(hass)] == ["Cellar", "Fridge"]
+
+
+@pytest.mark.parametrize("idle_off", [0, 120])
+def test_racks_switched_off_stay_dark_through_a_reload(idle_off):
+    from cellar_tracker.services import async_put_racks_out
+
+    hass, coordinator = make(idle_off)
+    call(hass, "show_overview")
+    call(hass, "turn_off_racks")
+    hass.bus.events.clear()
+
+    async_put_racks_out(hass, coordinator)
+
+    assert showing(hass, idle_off) == "off"
+    assert all(set(p["grid"]) == {"."} for p in paints(hass))
+
+
+def test_switched_off_then_the_idle_option_cleared_still_stays_dark():
+    from cellar_tracker.services import async_put_racks_out
+
+    hass, coordinator = make(120)
+    call(hass, "show_overview")
+    call(hass, "turn_off_racks")
+    coordinator.racks_idle_off = 0
+    hass.bus.events.clear()
+
+    async_put_racks_out(hass, coordinator)
+
+    assert showing(hass, 0) == "off"
+    assert paints(hass) == []
+
+
+def test_once_relit_a_reload_treats_dark_racks_as_before():
+    """Only the latest off counts: dark by the idle timer after a relight is
+    the idle timer's, which clearing the option lights again."""
+    from cellar_tracker.services import async_put_racks_out
+
+    hass, coordinator = make(120)
+    call(hass, "turn_off_racks")
+    call(hass, "show_overview")
+    for timer in pending(hass):
+        timer[1](None)
+    assert showing(hass, 120) == "off"
+    coordinator.racks_idle_off = 0
+    hass.bus.events.clear()
+
+    async_put_racks_out(hass, coordinator)
+
+    assert showing(hass, 0) == "overview"
