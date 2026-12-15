@@ -979,7 +979,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.38
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.39
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.
@@ -1161,6 +1161,11 @@ have — a bin listed under `without`, a bin outside the grid, or a bin name tha
 Open the sensor and expand **Attributes**: `bottles` lists each one's wine, vintage and bin, in rack
 order (the first 25; `not_listed` says how many more). They are still counted everywhere else;
 re-bin them in CellarTracker and they light.
+
+The boards keep showing their last picture while Home Assistant is restarting or away. From
+0.0.39 they no longer reboot after 15 minutes without it (`api: reboot_timeout: 0s`), so an
+outage does not leave the rack dark until Home Assistant comes back. A board that loses Wi-Fi
+itself still reboots after ESPHome's Wi-Fi timeout, and comes back dark until the next sync.
 
 ### Enabling debug logging
 

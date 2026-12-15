@@ -673,6 +673,45 @@ def test_the_row_table_agrees_with_the_rest_of_the_substitutions():
         assert max(ends) == subs(node, "rack_cols")
 
 
+def _global_type(node: dict, gid: str) -> str:
+    (glob,) = [g for g in node["globals"] if g["id"] == gid]
+    return str(glob["type"])
+
+
+@pytest.mark.parametrize("device", sorted(NODES))
+def test_the_state_arrays_hold_the_whole_envelope(device):
+    """The arrays are plain literals - ESPHome will not take an expression in a
+    global's type - so nothing but this test ties them to the geometry.
+
+    The render loop writes three bytes for every one of rack_cells cells. When
+    rack 1 grew from 13 rows to 14, rack_cells went to 182 but cell_rgb stayed
+    at 169 * 3 = 507 bytes, and every render wrote 39 bytes past its end.
+    """
+    node = NODES[device]
+    cells = subs(node, "rack_rows") * subs(node, "rack_cols")
+    assert subs(node, "rack_cells") == cells
+    assert _global_type(node, "cell_state") == f"uint8_t[{cells}]"
+    assert _global_type(node, "cell_rgb") == f"uint8_t[{cells * 3}]"
+
+
+@pytest.mark.parametrize("device", sorted(NODES))
+def test_a_board_only_draws_rows_inside_the_envelope(device):
+    """`render` reads cell_rgb for rows node_first_row .. + node_rows."""
+    node = NODES[device]
+    first = int(node["substitutions"].get("node_first_row", 0))
+    rows = int(node["substitutions"].get("node_rows", subs(node, "rack_rows")))
+    assert first >= 0 and first + rows <= subs(node, "rack_rows")
+    assert rows == len(node["light"])
+
+
+@pytest.mark.parametrize("device", sorted(NODES))
+def test_the_picture_survives_home_assistant_going_away(device):
+    """ESPHome reboots a node 15 minutes after its last API client by default,
+    and a rebooted node comes back dark. Wi-Fi keeps its own timeout."""
+    assert str(NODES[device]["api"]["reboot_timeout"]) == "0s"
+    assert "reboot_timeout" not in NODES[device]["wifi"]
+
+
 # --------------------------------------------------------------------------
 # The two halves of the example must agree with each other
 # --------------------------------------------------------------------------
@@ -1066,8 +1105,35 @@ def test_automations_saved_with_a_list_of_names_keep_working():
 
 
 def _node_action_lambda(node: dict, name: str) -> str:
+    """The C++ an action runs, including an ``if:`` condition that guards it."""
     (action,) = [a for a in node["api"]["actions"] if a["action"] == name]
-    return "\n".join(step["lambda"] for step in action["then"] if "lambda" in step)
+    bodies = []
+    for step in action["then"]:
+        if "lambda" in step:
+            bodies.append(step["lambda"])
+        elif "if" in step and "lambda" in step["if"]["condition"]:
+            bodies.append(step["if"]["condition"]["lambda"])
+    return "\n".join(bodies)
+
+
+def test_a_refused_bin_changes_nothing():
+    """light_bin's check gates the whole action, not only its own lambda.
+
+    Returning from an ESPHome lambda does not stop the actions after it, so a
+    check that only returned would still repaint and still restart or stop a
+    running locator's hold timer for a bin id it had just refused.
+    """
+    for name, node in NODES.items():
+        (action,) = [a for a in node["api"]["actions"] if a["action"] == "light_bin"]
+        (step,) = action["then"]
+        check = step["if"]["condition"]["lambda"]
+        assert "parse_bin_id(bin_id.c_str()" in check, name
+        assert "return;" not in check, name
+        assert check.rstrip().endswith("return true;"), name
+        assert check.index("return false;") < check.index("id(locate_cell) ="), name
+        later = str(step["if"]["then"])
+        assert "render" in later and "hold_locator" in later, name
+        assert "else" not in step["if"], name
 
 
 def test_the_locator_colour_comes_from_the_tested_function():
