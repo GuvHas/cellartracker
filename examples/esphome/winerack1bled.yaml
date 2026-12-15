@@ -80,7 +80,7 @@
 #    ESP32 needed FastLED, the Arduino framework and transmitting in batches.
 #
 # 4. LED power. GPIO23 drives an external relay that cuts this board's 12 V
-#    LED rail when every row it drives is dark. See the `switch:` block.
+#    LED rail when every row it drives is dark. See the `power_supply:` block.
 #
 # =============================================================================
 
@@ -304,6 +304,20 @@ substitutions:
 
   redraw_interval: 200ms
 
+  # --- Current limit, per strand ------------------------------------------
+  # See `power_estimation:` on the strands and HARDWARE.md, "Current limit".
+  # The draw of one colour channel at full level. Costed as a whole pixel's
+  # current, so the estimate is an upper bound until a strand is measured.
+  led_ma_per_channel: "20"
+  # The most one strand may draw, estimated. A 74-pixel row of every bin
+  # amber, the brightest row the palette draws, estimates at 1.26 A, so
+  # 1300 mA never dims the rack's own picture. Seven strands at the limit
+  # come to 9.1 A, inside the 10 A fuse and the 11 A feed cable.
+  strand_max_current_ma: "1300"
+
+  # This board's strands, for the lambdas that act on all of them at once.
+  strand_ids: "id(row_h), id(row_i), id(row_j), id(row_k), id(row_l), id(row_m), id(row_n)"
+
   # --- Palette -------------------------------------------------------------
   # The dashboard's status colours, dimmed for LEDs a metre from your eyes in
   # a dark cellar. Keep the ratios if you brighten them: green and amber are
@@ -325,7 +339,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.39"
+    version: "0.0.40"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -538,17 +552,42 @@ ota:
           ${ota_label_to_publish}
           const char *label = ota_label_to_publish(state, id(ota_status).state);
           if (label != nullptr) id(ota_status).publish_state(label);
-    # The rack goes dark while the new firmware is written: strands off and the
-    # 12 V relay open, so no RMT interrupts or LED current compete with the
-    # flash writes, and a dark rack shows that an update is running. Setting
-    # the flag first makes `render` paint nothing; cell_state is kept, so a
-    # failed or aborted update repaints exactly what was there. A successful
-    # one reboots, and the paint blueprint repaints the board when it is back.
-    # A locator's hold timer is left running: it is the only thing that clears
-    # a timed locator, and it still expires on time across a failed update.
+    # The rack goes dark while the new firmware is written, which also shows
+    # that an update is running. Setting the flag first makes `render` switch
+    # every strand off; cell_state is kept, so a failed or aborted update
+    # repaints exactly what was there. A successful one reboots, and the paint
+    # blueprint repaints the board when it is back. A locator's hold timer is
+    # left running: it is the only thing that clears a timed locator, and it
+    # still expires on time across a failed update.
+    #
+    # The upload holds the main loop until it ends, so the lights never get
+    # the loop pass that would send the black frame `render` asked for, and the
+    # power supply's keep_on_time never runs out. Left at that, the strips would
+    # keep their last frame, lit, through the whole update. The second lambda
+    # sends each strand its black frame now, which also hands back its claim
+    # on the rail, and then opens the relay without waiting.
     on_begin:
       - lambda: 'id(ota_active) = true;'
       - script.execute: render
+      - lambda: |-
+          esphome::light::AddressableLightState *strands[] = {
+            ${strand_ids},
+          };
+          for (auto *light : strands)
+            static_cast<esphome::light::AddressableLight *>(light->get_output())->all() = Color(0, 0, 0);
+          // The driver refuses a frame (and queues a retry the blocked loop
+          // would never run) until the previous one has left the wire: about
+          // 2.5 ms for a 74-pixel strand. Nothing else sends while this lambda
+          // runs, so after this wait every strand accepts its black frame and
+          // hands back its claim. No strand sets max_refresh_rate, which would
+          // lengthen that gate.
+          delay(10);
+          for (auto *light : strands)
+            light->get_output()->write_state(light);
+          // Only once no strand holds a claim: the supply counts them, and
+          // zeroing a claim still held would leave that strand unable to
+          // claim the rail again.
+          if (!id(led_rail)->is_enabled()) id(led_rail)->on_powerdown();
     on_error:
       - lambda: 'id(ota_active) = false;'
       - script.execute: render
@@ -614,6 +653,42 @@ sensor:
     entity_category: diagnostic
     update_interval: 60s
     lambda: 'return id(api_drops);'
+  # The least free heap since boot. A steady fall points at a leak; a board
+  # that restarts with little left ran out of memory.
+  - platform: debug
+    min_free:
+      name: Lowest free memory
+  # A software calculation, not a measurement: what the strands' current
+  # limit estimates this board's rows draw, an upper bound by design (see
+  # `power_estimation:` on the strands). Reads 0 while no strand requests the
+  # LED rail, including the keep_on_time after the last one lets go, when the
+  # strips still draw their idle current.
+  - platform: template
+    name: LED current estimate
+    unit_of_measurement: A
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: 30s
+    lambda: |-
+      if (!id(led_rail)->is_enabled()) return 0.0f;
+      esphome::light::AddressableLightState *strands[] = {
+        ${strand_ids},
+      };
+      float ma = 0.0f;
+      for (auto *light : strands) ma += light->get_estimated_current_ma();
+      return ma / 1000.0f;
+
+# On while any strand requests the LED rail. It is the request, not the relay
+# output: the relay opens up to keep_on_time after this goes off (see
+# `power_supply:`), and with no relay fitted nothing switches at all.
+binary_sensor:
+  - platform: template
+    name: LED power requested
+    device_class: power
+    entity_category: diagnostic
+    lambda: 'return id(led_rail)->is_enabled();'
 
 text_sensor:
   # How the last firmware update went: Idle, Started, In progress, Completed,
@@ -694,18 +769,27 @@ globals:
 # rail, so the node stays on the network with every pixel dead.
 #
 # A WS2815 draws about 1 mA just being powered: this half's 518 pixels burn
-# 6 W continuously to show nothing. The render script raises this whenever
-# any of this board's rows is lit and drops it when they all go dark.
+# 6 W continuously to show nothing.
+#
+# ESPHome's own power supply drives the relay. Every strand claims the rail
+# when it sends a frame with any pixel lit, before that frame goes out, and
+# gives its claim back when it sends an all-black one; the relay opens once no
+# strand holds a claim. That covers every way a row lights, not only the rack
+# picture: a row switched on by hand in Home Assistant powers the rail too,
+# which the render script's own relay switching used to miss.
+#
+# enable_time: a small relay's contacts close within about 10 ms, so 50 ms
+# lets them settle before the first frame. It blocks the loop, once for each
+# dark-to-lit change.
+# keep_on_time: a dashboard highlight clears the board and paints it again a
+# moment later. Two seconds keeps the relay from clicking off and on between.
 #
 # With no relay fitted this toggles a pin and does nothing, which is harmless.
-# `internal: true` keeps it out of Home Assistant - it is a consequence of the
-# picture, not something to switch by hand.
-switch:
-  - platform: gpio
-    id: led_power
+power_supply:
+  - id: led_rail
     pin: GPIO23
-    internal: true
-    restore_mode: ALWAYS_OFF
+    enable_time: 50ms
+    keep_on_time: 2s
 
 # --- RENDERING ---------------------------------------------------------------
 script:
@@ -753,7 +837,6 @@ script:
             id(row_h), id(row_i), id(row_j), id(row_k), id(row_l), id(row_m), id(row_n),
           };
 
-          bool any_lit = false;
           for (int s = 0; s < ${node_rows}; s++) {
             const int r = ${node_first_row} + s;
             bool lit = false;
@@ -761,7 +844,6 @@ script:
               const uint8_t *rgb = &id(cell_rgb)[(r * ${rack_cols} + c) * 3];
               lit = rgb[0] || rgb[1] || rgb[2];
             }
-            any_lit = any_lit || lit;
             // Only a strand whose on/off has to change is called. Every call
             // logs and sends Home Assistant a state message, so calling all
             // of them on every render made a burst of dashboard clicks a
@@ -778,18 +860,6 @@ script:
               }
             } else if (light->remote_values.is_on()) {
               light->turn_off().perform();
-            }
-          }
-
-          // Power the strips before they are asked to show anything, and cut
-          // the rail only once every row on this board is dark. The effect
-          // repaints every ${redraw_interval}, so a strand that was unpowered
-          // a moment ago is repainted within one interval of the relay closing.
-          if (any_lit != id(led_power).state) {
-            if (any_lit) {
-              id(led_power).turn_on();
-            } else {
-              id(led_power).turn_off();
             }
           }
 
@@ -862,6 +932,28 @@ script:
   # written. Brightness still scales the whole row, so Home Assistant's slider
   # is a master dimmer.
   gamma_correct: 1.0
+  # Every strand claims the LED rail through the power supply above.
+  power_supply: led_rail
+  # A software current limit. ESPHome estimates each frame's draw before it
+  # goes out and scales the whole strand down if it would pass
+  # max_current_ma. That covers every way a row lights: the rack picture, the
+  # locator, and a colour or effect picked by hand in Home Assistant. Manual
+  # control stays. It limits each strand, and so each board's feed, by an
+  # estimate; it does not limit the three boards together to the shared 16 A
+  # supply (HARDWARE.md, "Current limit"). It is not a fuse, and the fuses
+  # stay.
+  #
+  # The estimate is linear in each channel, and each channel is costed at
+  # ${led_ma_per_channel} mA, as if it alone drew a whole pixel's current.
+  # Whether a WS2815's three colours share one current or draw their own, that
+  # is never an underestimate: it can dim a hand-picked white more than it
+  # needs to, but never lets a single colour through too bright.
+  power_estimation:
+    ma_per_led_red: ${led_ma_per_channel}
+    ma_per_led_green: ${led_ma_per_channel}
+    ma_per_led_blue: ${led_ma_per_channel}
+    idle_ma_per_led: 1
+    max_current_ma: ${strand_max_current_ma}
 
 light:
   # --- Rows H-N: one unbroken piece of 13 bins each ----------------------

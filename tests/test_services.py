@@ -744,3 +744,19 @@ def test_a_refresh_that_comes_too_soon_is_skipped_not_raised():
     hass = make_hass(a=coordinator)
     call(hass, "refresh")
     assert coordinator.refresh_requests == 0
+
+
+def test_a_highlight_keeps_each_racks_grid_for_a_board_that_reboots(racked):
+    """The paint automation puts it back on a board that comes back mid-highlight."""
+    from cellar_tracker.rack_lights import highlight_grid
+
+    call(racked, "highlight_bottles", {"bottles": ["u1", "u3"]})
+    assert highlight_grid(racked, "Cellar") == "R..A"
+    assert highlight_grid(racked, "Fridge") == "."
+    assert highlight_grid(racked, "Garage") is None
+
+    call(racked, "highlight_bottles", {"bottles": ["u3"]})
+    assert highlight_grid(racked, "Cellar") == "...A", "the newest highlight"
+
+    call(racked, "show_overview")
+    assert highlight_grid(racked, "Cellar") is None

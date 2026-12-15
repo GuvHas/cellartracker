@@ -471,11 +471,89 @@ def test_render_only_calls_the_strands_that_change():
         body = render_script["then"][0]["lambda"]
         assert "remote_values.is_on()" in body, name
         assert "get_current_effect_index() != 1" in body, name
-        assert "id(led_power).state" in body, name
         for light in node["light"]:
             assert [e["addressable_lambda"]["name"] for e in light["effects"]] == ["Rack"], (
                 f"{name}: effect index 1 must be Rack"
             )
+
+
+# --------------------------------------------------------------------------
+# LED power and the current limit
+# --------------------------------------------------------------------------
+def test_every_strand_powers_the_rail_itself():
+    """ESPHome's power supply, not the render script, drives the GPIO23 relay.
+    A strand claims the rail whenever it sends a lit frame, so a row switched
+    on by hand in Home Assistant is powered too; render used to miss that."""
+    for name, node in NODES.items():
+        (supply,) = node["power_supply"]
+        assert supply["id"] == "led_rail" and supply["pin"] == "GPIO23", name
+        assert "switch" not in node, f"{name}: a second owner of GPIO23"
+        for light in node["light"]:
+            assert light["power_supply"] == "led_rail", (name, light["id"])
+        render_script = next(s for s in node["script"] if s["id"] == "render")
+        assert "led_rail" not in render_script["then"][0]["lambda"], name
+
+
+def test_the_relay_does_not_click_between_a_clear_and_a_repaint():
+    """A dashboard highlight is clear_all and then light_rack, a moment apart."""
+    for name, node in NODES.items():
+        (supply,) = node["power_supply"]
+        assert supply["keep_on_time"] == "2s", name
+        assert supply["enable_time"] == "50ms", name
+
+
+def _rgb(node: dict, key: str) -> tuple[int, int, int]:
+    r, g, b = (int(v) for v in node["substitutions"][key].split(","))
+    return r, g, b
+
+
+def _estimate_ma(node: dict, rgb: tuple[int, int, int], pixels: int) -> float:
+    """ESPHome's estimate for `pixels` LEDs at `rgb`: linear per channel, plus
+    the idle draw of every LED on the strand."""
+    per_channel = float(node["substitutions"]["led_ma_per_channel"])
+    est = node["light"][0]["power_estimation"]
+    return sum(rgb) / 255 * per_channel * pixels + est["idle_ma_per_led"] * pixels
+
+
+def test_every_strand_has_the_same_current_limit():
+    for name, node in NODES.items():
+        for light in node["light"]:
+            est = light["power_estimation"]
+            assert est["max_current_ma"] == "${strand_max_current_ma}", (name, light["id"])
+            for channel in ("red", "green", "blue"):
+                assert est[f"ma_per_led_{channel}"] == "${led_ma_per_channel}"
+            assert est["idle_ma_per_led"] == 1
+
+
+def test_the_current_limit_never_dims_the_racks_own_picture():
+    """The brightest status colour on every bin of the longest strand still
+    fits, so the limit only ever bites on something picked by hand. The
+    locator lights one bin and is far under it."""
+    statuses = ("colour_ready", "colour_urgent", "colour_past", "colour_aging", "colour_no_window")
+    for name, node in NODES.items():
+        limit = subs(node, "strand_max_current_ma")
+        longest = max(s["num_leds"] for s in strands(node))
+        worst = max(_estimate_ma(node, _rgb(node, key), longest) for key in statuses)
+        assert worst <= limit, f"{name}: a full row estimates at {worst:.0f} mA"
+
+
+def test_a_board_at_its_limit_stays_inside_its_feed():
+    """Seven strands at the limit, estimated, under the 10 A inline fuse on
+    each board's 16 AWG (11 A) feed. The estimate costs each channel as a
+    whole pixel, so the real draw is lower still."""
+    for name, node in NODES.items():
+        board_ma = subs(node, "strand_max_current_ma") * len(node["light"])
+        assert board_ma <= 10_000, f"{name}: {board_ma} mA"
+
+
+def test_full_white_is_held_well_below_its_unlimited_draw():
+    """What the limit is for: every row set to white by hand. Without it rack 1
+    asks 1.92 A of each strand (HARDWARE.md); with it ESPHome scales the
+    estimate down to the limit."""
+    for name, node in NODES.items():
+        longest = max(s["num_leds"] for s in strands(node))
+        full_white = _estimate_ma(node, (255, 255, 255), longest)
+        assert subs(node, "strand_max_current_ma") < full_white / 2, name
 
 
 def test_nodes_keep_the_radio_awake_and_report_why_they_restarted():
@@ -484,6 +562,21 @@ def test_nodes_keep_the_radio_awake_and_report_why_they_restarted():
         assert {s["platform"] for s in node["sensor"]} >= {"uptime", "wifi_signal"}, name
         debug = [s for s in node["text_sensor"] if s["platform"] == "debug"]
         assert debug and "reset_reason" in debug[0], name
+
+
+def test_nodes_report_memory_and_led_power():
+    """Lowest free heap tells a leak or an out-of-memory restart from a
+    network drop; LED power requested and the current estimate tell a dark row with no
+    rail from one that is powered and blank."""
+    for name, node in NODES.items():
+        debug = [s for s in node["sensor"] if s["platform"] == "debug"]
+        assert debug and "min_free" in debug[0], name
+        (estimate,) = [s for s in node["sensor"] if s.get("name") == "LED current estimate"]
+        assert "${strand_ids}" in estimate["lambda"], name
+        assert "id(led_rail)->is_enabled()" in estimate["lambda"], name
+        (power,) = node["binary_sensor"]
+        assert power["name"] == "LED power requested", name
+        assert power["lambda"] == "return id(led_rail)->is_enabled();", name
 
 
 #: A classic ESP32 has eight RMT channels with one 64-symbol memory block each.
@@ -527,13 +620,14 @@ def test_rack_one_needs_no_more_data_lines_than_before():
 
 
 def test_the_two_halves_of_rack_one_are_one_rack():
-    """1A and 1B differ in which rows they drive, their pins and their name.
+    """1A and 1B differ in which rows they drive (and so which strands they
+    list), their pins and their name.
 
     Everything else - the shape, the envelope, the arithmetic, the palette,
     the actions - is the same rack and must stay identical, or one half of the
     rack would disagree with the other about where a bottle is.
     """
-    allowed = {"device_name", "friendly_name", "node_first_row", "node_rows"}
+    allowed = {"device_name", "friendly_name", "node_first_row", "node_rows", "strand_ids"}
     a, b = NODE1A["substitutions"], NODE1B["substitutions"]
     assert set(a) == set(b)
     for key in set(a) - allowed:
@@ -1010,24 +1104,58 @@ def test_a_highlight_from_the_dashboard_cancels_a_locator_first():
 # --------------------------------------------------------------------------
 # Racks that go dark when left alone
 # --------------------------------------------------------------------------
-def _repaint_guard() -> str:
+def _repaint_picture() -> str:
     default = PAINT["actions"][0]["default"]
-    return default[0]["value_template"]
+    return default[0]["variables"]["picture"]
+
+
+def _render_picture(showing, trigger_id="synced", kept=None, grid="NNA.R") -> str:
+    """The default branch's picture, rendered the way Home Assistant would,
+    with its ``match`` test."""
+    jinja2 = pytest.importorskip("jinja2")
+    env = jinja2.Environment()
+    env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
+    attrs = {"showing": showing, "highlight_grid": kept}
+    return (
+        env.from_string(_repaint_picture())
+        .render(
+            state_attr=lambda entity, name: attrs[name],
+            states=lambda entity: grid,
+            grid_sensor="x",
+            trigger={"id": trigger_id},
+        )
+        .strip()
+    )
 
 
 def test_a_background_repaint_only_ever_paints_over_the_overview():
     """A sync, a grid change or a board coming back must not light a rack that
     went dark, nor wipe a highlight someone is looking at."""
-    jinja2 = pytest.importorskip("jinja2")
-    template = jinja2.Environment().from_string(_repaint_guard())
-    for showing, repaint in (
-        ("overview", True),
-        ("off", False),
-        ("highlight", False),
-        (None, True),
-    ):
-        rendered = template.render(state_attr=lambda entity, name, s=showing: s, grid_sensor="x")
-        assert rendered.strip() == str(repaint), showing
+    for trigger_id in ("synced", "grid", "reconnected"):
+        assert _render_picture("overview", trigger_id) == "NNA.R"
+        assert _render_picture(None, trigger_id) == "NNA.R", "before 'showing' existed"
+        assert _render_picture("off", trigger_id, kept="R....") == ""
+    for trigger_id in ("synced", "grid"):
+        assert _render_picture("highlight", trigger_id, kept="R....") == ""
+
+
+def test_a_board_back_during_a_highlight_gets_the_highlight():
+    """Rack 1 is two boards. One rebooting during a highlight used to stay dark,
+    because the repaint refused to wipe the highlight, while the other half
+    kept showing it. It now gets the highlight's own grid back."""
+    assert _render_picture("highlight", "reconnected", kept="R....") == "R...."
+
+
+def test_a_kept_highlight_that_does_not_fit_the_rack_sends_nothing():
+    for kept in (None, "", "R...", "R.....", "R..x."):
+        assert _render_picture("highlight", "reconnected", kept=kept) == "", kept
+
+
+def test_nothing_is_sent_when_there_is_no_picture():
+    default = PAINT["actions"][0]["default"]
+    assert default[1] == {"condition": "template", "value_template": "{{ picture | length > 0 }}"}
+    (call,) = _calls({"sequence": default})
+    assert call["data"]["grid"] == "{{ picture }}"
 
 
 def test_the_showing_attribute_changing_is_not_a_reason_to_repaint():
@@ -1043,7 +1171,7 @@ def test_the_showing_values_the_blueprint_checks_are_the_integrations():
 
     from cellar_tracker.rack_lights import Showing
 
-    (listed,) = re.findall(r"not in \[([^\]]*)\]", _repaint_guard())
+    (listed,) = re.findall(r"not in \[([^\]]*)\]", _repaint_picture())
     quoted = set(re.findall(r"'(\w+)'", listed))
     assert quoted == set(get_args(Showing)) - {"overview"}
 
