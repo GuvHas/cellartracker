@@ -20,18 +20,11 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .analytics import consume_year
 from .cellar_data import CellarData, CellarTrackerConfigEntry, RackState, WineCellarData
 from .const import CONF_CURRENCY, DEFAULT_CURRENCY, DOMAIN, normalize_currency
-from .rack_lights import (
-    SIGNAL_RACK_LIGHTS,
-    locator,
-    manual,
-    picture,
-    rack_attributes,
-    showing,
-)
-from .racks import EMPTY, STATES, Rack, bottles_in_bin, parse_bin
+from .rack_lights import SIGNAL_RACK_LIGHTS, locator, rack_attributes
+from .rack_status import LIGHTING_STATES, lighting_status
+from .racks import Rack
 
 # One typed place for what five constructors used to spell out. The key is
 # also the translation key and the unique-id suffix, so nothing can drift
@@ -82,7 +75,7 @@ SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
         translation_key="rack_lighting",
         icon="mdi:led-strip-variant",
         device_class=SensorDeviceClass.ENUM,
-        options=["off", "overview", "highlight", "locate", "manual"],
+        options=LIGHTING_STATES,
     ),
     SensorEntityDescription(
         key="last_synchronised",
@@ -97,9 +90,6 @@ DESCRIPTIONS_BY_KEY = {description.key: description for description in SENSOR_DE
 
 # Enough to work through after a rack is rebuilt; more means the rack line is wrong.
 MAX_OFF_RACK_LISTED = 25
-
-# A bin holds a few bottles; this only guards the attribute against a bad export.
-MAX_LOCATED_LISTED = 10
 
 
 def _count(
@@ -498,57 +488,35 @@ class RackLightingSensor(_RackSensor):
             self.hass, (current.until - now).total_seconds(), self._locator_ran_out
         )
 
-    @property
-    def native_value(self) -> str | None:
+    def _status(self) -> dict[str, Any] | None:
         hass: HomeAssistant | None = self.hass
         if hass is None:
             return None
-        location = self._rack.location
-        if manual(hass, location):
-            return "manual"
-        if locator(hass, location, dt_util.utcnow()) is not None:
-            return "locate"
-        return showing(hass, self.coordinator.racks_idle_off)
+        state = self._state()
+        data = self.coordinator.data
+        return lighting_status(
+            hass,
+            self._rack,
+            None if state is None else state["grid"],
+            None if data is None else data["bottles"],
+            self.coordinator.racks_idle_off,
+            dt_util.utcnow(),
+        )
+
+    @property
+    def native_value(self) -> str | None:
+        status = self._status()
+        return None if status is None else status["state"]
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        hass: HomeAssistant | None = self.hass
-        attributes: dict[str, Any] = {
-            "location": self._rack.location,
-            "lit_bins": None,
-            "bin": None,
-            "until": None,
-            "bottles": [],
-        }
-        state = self.native_value
-        if hass is None or state == "manual":
-            return attributes
-        current = locator(hass, self._rack.location, dt_util.utcnow())
-        if current is not None:
-            attributes["lit_bins"] = 1
-            attributes["bin"] = current.bin
-            attributes["until"] = None if current.until is None else current.until.isoformat()
-            attributes["bottles"] = self._bottles_at(current.bin)
-            return attributes
-        overview = self._state()
-        if overview is not None:
-            grid = picture(
-                hass,
-                self._rack.location,
-                overview["grid"],
-                self._rack.cells,
-                self.coordinator.racks_idle_off,
-            )
-            attributes["lit_bins"] = sum(1 for cell in grid if cell != STATES[EMPTY])
-        return attributes
-
-    def _bottles_at(self, bin_id: str) -> list[dict[str, Any]]:
-        data = self.coordinator.data
-        cell = parse_bin(bin_id)
-        if data is None or cell is None:
-            return []
-        found = bottles_in_bin(list(data["bottles"]), self._rack, cell)
-        return [
-            {"wine": bottle.get("Wine"), "vintage": consume_year(bottle.get("Vintage"))}
-            for bottle in found[:MAX_LOCATED_LISTED]
-        ]
+        status = self._status()
+        if status is None:
+            return {
+                "location": self._rack.location,
+                "lit_bins": None,
+                "bin": None,
+                "until": None,
+                "bottles": [],
+            }
+        return {key: status[key] for key in ("location", "lit_bins", "bin", "until", "bottles")}

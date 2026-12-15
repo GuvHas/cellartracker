@@ -128,6 +128,7 @@ def test_a_missing_page_still_leaves_the_api_usable(monkeypatch):
 
     assert sorted(hass.http.registered) == [
         "CellarTrackerInventoryView",
+        "CellarTrackerLightingView",
         "CellarTrackerSettingsView",
     ]
 
