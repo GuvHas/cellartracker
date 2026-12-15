@@ -12,17 +12,26 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from .analytics import consume_year
 from .cellar_data import CellarData, CellarTrackerConfigEntry, RackState, WineCellarData
 from .const import CONF_CURRENCY, DEFAULT_CURRENCY, DOMAIN, normalize_currency
-from .rack_lights import SIGNAL_RACK_LIGHTS, rack_attributes
-from .racks import Rack
+from .rack_lights import (
+    SIGNAL_RACK_LIGHTS,
+    locator,
+    manual,
+    picture,
+    rack_attributes,
+    showing,
+)
+from .racks import EMPTY, STATES, Rack, bottles_in_bin, parse_bin
 
 # One typed place for what five constructors used to spell out. The key is
 # also the translation key and the unique-id suffix, so nothing can drift
@@ -69,6 +78,13 @@ SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
+        key="rack_lighting",
+        translation_key="rack_lighting",
+        icon="mdi:led-strip-variant",
+        device_class=SensorDeviceClass.ENUM,
+        options=["off", "overview", "highlight", "locate", "manual"],
+    ),
+    SensorEntityDescription(
         key="last_synchronised",
         translation_key="last_synchronised",
         icon="mdi:cloud-check-outline",
@@ -81,6 +97,9 @@ DESCRIPTIONS_BY_KEY = {description.key: description for description in SENSOR_DE
 
 # Enough to work through after a rack is rebuilt; more means the rack line is wrong.
 MAX_OFF_RACK_LISTED = 25
+
+# A bin holds a few bottles; this only guards the attribute against a bad export.
+MAX_LOCATED_LISTED = 10
 
 
 def _count(
@@ -140,10 +159,11 @@ async def async_setup_entry(
         CellarLastSyncSensor(coordinator, device_info, entry.entry_id),
     ]
 
-    # Two per configured rack, and none for a cellar without LEDs.
+    # Three per configured rack, and none for a cellar without LEDs.
     for rack in coordinator.racks:
         sensors.append(RackGridSensor(coordinator, device_info, entry.entry_id, rack))
         sensors.append(RackOffRackSensor(coordinator, device_info, entry.entry_id, rack))
+        sensors.append(RackLightingSensor(coordinator, device_info, entry.entry_id, rack))
 
     async_add_entities(sensors)
 
@@ -287,7 +307,7 @@ class _RackSensor(CoordinatorEntity[WineCellarData], SensorEntity):
     """
 
     _attr_has_entity_name = True
-    _key: Literal["rack_grid", "rack_off_rack"]
+    _key: Literal["rack_grid", "rack_off_rack", "rack_lighting"]
 
     def __init__(
         self,
@@ -412,3 +432,123 @@ class RackOffRackSensor(_RackSensor):
         if len(off) > MAX_OFF_RACK_LISTED:
             attributes["not_listed"] = len(off) - MAX_OFF_RACK_LISTED
         return attributes
+
+
+class RackLightingSensor(_RackSensor):
+    """What a rack's lights are doing, as one state a dashboard can show.
+
+    ``manual`` while the rack's Manual control is on, ``locate`` while a
+    located bin is lit, and otherwise what every rack was last asked to show:
+    ``overview``, ``highlight`` or ``off``. Like the grid's attributes it is
+    what the integration asked for, not a reading from the boards.
+
+    ``lit_bins`` counts the bins the rack is asked to light (the located one
+    alone during a locate; unknown under Manual control or before the first
+    sync). ``bin``, ``until`` and ``bottles`` describe a locate: ``until`` is
+    None when it is held until something else changes the rack. The state is
+    written again the moment a locate's hold runs out.
+    """
+
+    _key = "rack_lighting"
+    # Changes with every dashboard request; the state itself is the history.
+    _unrecorded_attributes = frozenset({"lit_bins", "bin", "until", "bottles"})
+
+    def __init__(
+        self,
+        coordinator: WineCellarData,
+        device_info: DeviceInfo,
+        entry_id: str,
+        rack: Rack,
+    ) -> None:
+        super().__init__(coordinator, device_info, entry_id, rack)
+        self._cancel_wait: Any = None
+
+    async def async_added_to_hass(self) -> None:
+        """Follow every change to the racks, and the end of a locate's hold."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_RACK_LIGHTS, self._lights_changed)
+        )
+        self.async_on_remove(self._stop_waiting)
+        self._wait_for_locator()
+
+    @callback
+    def _lights_changed(self) -> None:
+        self._wait_for_locator()
+        self.async_write_ha_state()
+
+    @callback
+    def _locator_ran_out(self, _now: object) -> None:
+        self._cancel_wait = None
+        self.async_write_ha_state()
+
+    def _stop_waiting(self) -> None:
+        if self._cancel_wait is not None:
+            self._cancel_wait()
+            self._cancel_wait = None
+
+    def _wait_for_locator(self) -> None:
+        """Write the state again when the current locate's hold runs out."""
+        self._stop_waiting()
+        now = dt_util.utcnow()
+        current = locator(self.hass, self._rack.location, now)
+        if current is None or current.until is None:
+            return
+        self._cancel_wait = async_call_later(
+            self.hass, (current.until - now).total_seconds(), self._locator_ran_out
+        )
+
+    @property
+    def native_value(self) -> str | None:
+        hass: HomeAssistant | None = self.hass
+        if hass is None:
+            return None
+        location = self._rack.location
+        if manual(hass, location):
+            return "manual"
+        if locator(hass, location, dt_util.utcnow()) is not None:
+            return "locate"
+        return showing(hass, self.coordinator.racks_idle_off)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        hass: HomeAssistant | None = self.hass
+        attributes: dict[str, Any] = {
+            "location": self._rack.location,
+            "lit_bins": None,
+            "bin": None,
+            "until": None,
+            "bottles": [],
+        }
+        state = self.native_value
+        if hass is None or state == "manual":
+            return attributes
+        current = locator(hass, self._rack.location, dt_util.utcnow())
+        if current is not None:
+            attributes["lit_bins"] = 1
+            attributes["bin"] = current.bin
+            attributes["until"] = None if current.until is None else current.until.isoformat()
+            attributes["bottles"] = self._bottles_at(current.bin)
+            return attributes
+        overview = self._state()
+        if overview is not None:
+            grid = picture(
+                hass,
+                self._rack.location,
+                overview["grid"],
+                self._rack.cells,
+                self.coordinator.racks_idle_off,
+            )
+            attributes["lit_bins"] = sum(1 for cell in grid if cell != STATES[EMPTY])
+        return attributes
+
+    def _bottles_at(self, bin_id: str) -> list[dict[str, Any]]:
+        data = self.coordinator.data
+        cell = parse_bin(bin_id)
+        if data is None or cell is None:
+            return []
+        found = bottles_in_bin(list(data["bottles"]), self._rack, cell)
+        return [
+            {"wine": bottle.get("Wine"), "vintage": consume_year(bottle.get("Vintage"))}
+            for bottle in found[:MAX_LOCATED_LISTED]
+        ]

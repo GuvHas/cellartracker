@@ -4,8 +4,9 @@
 rack coordinate, for a script or automation to act on - an LED driver asking
 "what is in A1?" and lighting the answer.
 
-``locate_bottle``, ``highlight_bottles`` and ``show_overview`` are what the
-dashboard calls to put the cellar on the LED racks. They fire events rather
+``locate_bottle``, ``highlight_bottles``, ``show_overview`` and
+``turn_off_racks`` are what the dashboard calls to put the cellar on the LED
+racks, or to put the racks out. They fire events rather
 than calling the boards: the integration knows which rack a bottle is on but
 not which ESPHome nodes light it, and the rack's own automation does. The
 events name the rack by its Location, so each automation acts on its own.
@@ -70,12 +71,14 @@ BY_HAND = "switched by hand"
 BY_SEARCH = "dashboard search"
 BY_LOCATE = "dashboard locate"
 BY_OVERVIEW = "dashboard overview"
+BY_LIGHTS_OFF = "dashboard lights off"
 
 SERVICE_REFRESH = "refresh"
 SERVICE_GET_WINE_BY_BIN = "get_wine_by_bin"
 SERVICE_LOCATE_BOTTLE = "locate_bottle"
 SERVICE_HIGHLIGHT_BOTTLES = "highlight_bottles"
 SERVICE_SHOW_OVERVIEW = "show_overview"
+SERVICE_TURN_OFF_RACKS = "turn_off_racks"
 
 ATTR_BIN = "bin"
 ATTR_LOCATION = "location"
@@ -136,6 +139,8 @@ HIGHLIGHT_BOTTLES_SCHEMA = vol.Schema(
 # only_if_dark is for a door contact or a motion sensor: light the cellar for
 # whoever walked in, but never over something the dashboard is showing.
 SHOW_OVERVIEW_SCHEMA = vol.Schema({vol.Optional(ATTR_ONLY_IF_DARK, default=False): cv.boolean})
+
+TURN_OFF_RACKS_SCHEMA = vol.Schema({})
 
 
 def _loaded_coordinators(hass: HomeAssistant) -> list[WineCellarData]:
@@ -306,13 +311,19 @@ def _paint_overview(
         _fire_paint(hass, rack.location, grid, False)
 
 
-def _paint_off(hass: HomeAssistant, coordinator: WineCellarData) -> None:
+def _paint_off(
+    hass: HomeAssistant, coordinator: WineCellarData, *, asked_by: str | None = None
+) -> None:
     """Put every rack out, except those under Manual control.
 
     As an all-empty grid through the same paint event, so the automations
     need nothing new: replace_rack clears the board, which also ends a
-    locator, and lights nothing.
+    locator, and lights nothing. ``asked_by`` names a request made on
+    purpose, which takes every rack back from Manual control first.
     """
+    if asked_by is not None:
+        for rack in coordinator.racks:
+            _back_to_automatic(hass, rack, asked_by)
     racks = _automatic_racks(hass, coordinator)
     set_showing(hass, "off", painted=[rack.location for rack in racks])
     for rack in racks:
@@ -500,6 +511,15 @@ def async_setup_services(hass: HomeAssistant) -> None:
         )
         _keep_lit(hass, coordinator)
 
+    async def handle_turn_off_racks(call: ServiceCall) -> None:
+        coordinator = _require_loaded(hass)[0]
+        # Dark until something asks for them again: no restore is left to
+        # bring the overview back, and with the racks set to go dark by
+        # themselves there is nothing left to count down. The state is the
+        # same "off" the idle timer leaves, so a door sensor lights them again.
+        _cancel_restore(hass)
+        _paint_off(hass, coordinator, asked_by=BY_LIGHTS_OFF)
+
     hass.services.async_register(DOMAIN, SERVICE_REFRESH, handle_refresh, schema=REFRESH_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_LOCATE_BOTTLE, handle_locate_bottle, schema=LOCATE_BOTTLE_SCHEMA
@@ -512,6 +532,9 @@ def async_setup_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN, SERVICE_SHOW_OVERVIEW, handle_show_overview, schema=SHOW_OVERVIEW_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_TURN_OFF_RACKS, handle_turn_off_racks, schema=TURN_OFF_RACKS_SCHEMA
     )
     hass.services.async_register(
         DOMAIN,
