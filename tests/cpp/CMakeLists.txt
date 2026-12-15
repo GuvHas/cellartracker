@@ -42,7 +42,9 @@ foreach(RACK 1a 1b 2)
     ${OUT_DIR}/colour_of.inc
     ${OUT_DIR}/compose_cells.inc
     ${OUT_DIR}/row_lit.inc
-    ${OUT_DIR}/strand_command.inc)
+    ${OUT_DIR}/strand_command.inc
+    ${OUT_DIR}/accept_grid.inc
+    ${OUT_DIR}/take_picture.inc)
   add_custom_command(
     OUTPUT ${OUTS}
     COMMAND ${Python3_EXECUTABLE}

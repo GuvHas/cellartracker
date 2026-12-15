@@ -369,6 +369,37 @@ substitutions:
       return strand_on ? kStrandOff : kStrandKeep;
     };
 
+  # A grid sent to light_rack or replace_rack, checked whole before any cell
+  # changes: one state per bin of the envelope, each a letter state_ok knows.
+  # Only then is it stored, upper case, in `cells`. Returns kGridOk or why it
+  # was refused, so a malformed grid leaves the rack exactly as it was. Needs
+  # state_ok declared ahead of it. tests/cpp compiles this text.
+  accept_grid: |-
+    constexpr int kGridOk = 0;
+    constexpr int kGridWrongLength = 1;
+    constexpr int kGridUnknownState = 2;
+    auto accept_grid = [&state_ok](const std::string &sent, uint8_t *cells) -> int {
+      if (sent.length() != (size_t) ${rack_cells}) return kGridWrongLength;
+      for (char ch : sent)
+        if (!state_ok(ch)) return kGridUnknownState;
+      for (size_t i = 0; i < sent.length(); i++)
+        cells[i] = (uint8_t) toupper((unsigned char) sent[i]);
+      return kGridOk;
+    };
+
+  # What light_rack (`replace` false) and replace_rack (true) do to the state:
+  # store the grid, and for replace_rack also end a locator, so the new picture
+  # shows at once. A refused grid changes neither. The actions stop the
+  # locator's hold timer and render once when this returns kGridOk. Needs
+  # accept_grid declared ahead of it. tests/cpp compiles this text.
+  take_picture: |-
+    auto take_picture = [&accept_grid](const std::string &sent, bool replace, uint8_t *cells,
+                                       int *located) -> int {
+      const int verdict = accept_grid(sent, cells);
+      if (verdict == kGridOk && replace) *located = -1;
+      return verdict;
+    };
+
   redraw_interval: 200ms
 
   # --- Current limit, per strand ------------------------------------------
@@ -472,26 +503,50 @@ api:
       variables:
         grid: string
       then:
-        - lambda: |-
-            // Checked whole before any cell changes, so a malformed grid
-            // leaves the rack as it was. The integration always sends one
-            // state per cell, from these letters.
-            if (grid.length() != (size_t) ${rack_cells}) {
-              ESP_LOGW("winerack", "light_rack: grid has %u cells, expected %d",
-                       (unsigned) grid.length(), ${rack_cells});
-              return;
-            }
-            ${state_ok}
-            for (char ch : grid) {
-              if (!state_ok(ch)) {
-                ESP_LOGW("winerack", "light_rack: grid holds an unknown state");
-                return;
-              }
-            }
-            for (int i = 0; i < ${rack_cells}; i++) {
-              id(cell_state)[i] = (uint8_t) toupper((unsigned char) grid[i]);
-            }
-        - script.execute: render
+        # A background repaint: a running locator stays on top of the new
+        # picture, which shows when its hold runs out. Checked whole before
+        # any cell changes; see accept_grid.
+        - if:
+            condition:
+              lambda: |-
+                ${state_ok}
+                ${accept_grid}
+                ${take_picture}
+                const int verdict = take_picture(grid, false, id(cell_state), &id(locate_cell));
+                if (verdict == kGridWrongLength)
+                  ESP_LOGW("winerack", "light_rack: grid has %u cells, expected %d",
+                           (unsigned) grid.length(), ${rack_cells});
+                else if (verdict == kGridUnknownState)
+                  ESP_LOGW("winerack", "light_rack: grid holds an unknown state");
+                return verdict == kGridOk;
+            then:
+              - script.execute: render
+
+    # --- A picture asked for on purpose ----------------------------------
+    # What the dashboard sends for a highlight, an overview or the racks going
+    # dark: the grid replaces the picture and ends a running locator and its
+    # hold timer, in one call and one render. light_rack and then clear_all
+    # did the same in two, with a dark frame between them.
+    - action: replace_rack
+      variables:
+        grid: string
+      then:
+        - if:
+            condition:
+              lambda: |-
+                ${state_ok}
+                ${accept_grid}
+                ${take_picture}
+                const int verdict = take_picture(grid, true, id(cell_state), &id(locate_cell));
+                if (verdict == kGridWrongLength)
+                  ESP_LOGW("winerack", "replace_rack: grid has %u cells, expected %d",
+                           (unsigned) grid.length(), ${rack_cells});
+                else if (verdict == kGridUnknownState)
+                  ESP_LOGW("winerack", "replace_rack: grid holds an unknown state");
+                return verdict == kGridOk;
+            then:
+              - script.stop: hold_locator
+              - script.execute: render
 
     # --- Cellar overview, one row -----------------------------------------
     # `states` is rack_cols characters for bins 1..13 of that row. Any row of

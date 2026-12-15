@@ -1,0 +1,157 @@
+"""The rack blueprints, run: what each request actually sends to the boards.
+
+These tests execute the paint automation and the controls script with
+tests/blueprint_runner.py, over boards that can be up or down and a clock that
+only moves when a test moves it. They are about order and count - which
+action, to which board, how many times, and whether a newer request survives
+an older one - which reading the YAML cannot show.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import pathlib
+
+import pytest
+
+pytest.importorskip("jinja2")
+
+from blueprint_runner import Runner, World, load_blueprint  # noqa: E402
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+PAINT = load_blueprint(REPO_ROOT / "blueprints/automation/cellar_tracker/wine_rack_paint.yaml")
+CONTROLS = load_blueprint(REPO_ROOT / "blueprints/script/cellar_tracker/wine_rack_controls.yaml")
+
+GRID_SENSOR = "sensor.rack_1_grid"
+SYNC_SENSOR = "sensor.cellartracker_last_synchronised"
+LOCATION = "Rack 1"
+CELLS = 182
+OVERVIEW = ("RUPAN." * 31)[:CELLS]
+HIGHLIGHT = ("R" + "." * 12) * 14
+NODES = ("winerack1aled", "winerack1bled")
+LIGHTS = ("light.wine_rack_1a_row_a", "light.wine_rack_1b_row_h")
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def world() -> World:
+    w = World()
+    w.set(
+        GRID_SENSOR,
+        OVERVIEW,
+        location=LOCATION,
+        showing="overview",
+        highlight_grid=None,
+    )
+    w.set(SYNC_SENSOR, "2026-12-15T12:00:00+00:00")
+    for node, light in zip(NODES, LIGHTS, strict=True):
+        w.add_board(node, light)
+    return w
+
+
+def paint(w: World) -> Runner:
+    return Runner(
+        w,
+        PAINT,
+        {
+            "grid_sensor": GRID_SENSOR,
+            "sync_sensor": SYNC_SENSOR,
+            "nodes": ", ".join(NODES),
+            "board_lights": list(LIGHTS),
+        },
+    )
+
+
+def controls(w: World) -> Runner:
+    return Runner(w, CONTROLS, {"grid_sensor": GRID_SENSOR, "nodes": ", ".join(NODES)})
+
+
+def per_board(action: str) -> list[str]:
+    return [f"esphome.{node}_{action}" for node in NODES]
+
+
+# =============================================================================
+# One call per board for a picture asked for on purpose
+# =============================================================================
+
+
+def test_a_dashboard_highlight_is_one_replace_rack_per_board():
+    async def scenario():
+        w = world()
+        automation = paint(w)
+        await automation.event(
+            "cellartracker_rack_paint", {"location": LOCATION, "grid": HIGHLIGHT, "highlight": True}
+        )
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("replace_rack")
+    assert all(data == {"grid": HIGHLIGHT} for _, data in w.sent())
+
+
+def test_a_dashboard_overview_sends_no_clear_first():
+    async def scenario():
+        w = world()
+        automation = paint(w)
+        await automation.event(
+            "cellartracker_rack_paint", {"location": LOCATION, "grid": OVERVIEW, "highlight": False}
+        )
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert not [a for a in w.actions() if a.endswith("_clear_all")]
+    assert w.actions() == per_board("replace_rack")
+
+
+def test_another_racks_request_sends_nothing():
+    async def scenario():
+        w = world()
+        automation = paint(w)
+        await automation.event(
+            "cellartracker_rack_paint", {"location": "Rack 2", "grid": "R" * 49, "highlight": True}
+        )
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == []
+
+
+def test_a_background_sync_keeps_a_locator_with_light_rack():
+    async def scenario():
+        w = world()
+        automation = paint(w)
+        await automation.state_change(SYNC_SENSOR, "2026-12-15T12:00:00+00:00", "later")
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("light_rack")
+    assert all(data == {"grid": OVERVIEW} for _, data in w.sent())
+
+
+def test_the_controls_scripts_overview_is_one_replace_rack_per_board():
+    async def scenario():
+        w = world()
+        script = controls(w)
+        await script.run_script(command="overview")
+        await script.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("replace_rack")
+    assert all(data == {"grid": OVERVIEW} for _, data in w.sent())
+
+
+def test_the_controls_scripts_off_is_one_clear_all_per_board():
+    async def scenario():
+        w = world()
+        script = controls(w)
+        await script.run_script(command="off")
+        await script.settle()
+        return w
+
+    assert run(scenario()).actions() == per_board("clear_all")

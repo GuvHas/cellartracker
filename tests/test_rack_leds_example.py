@@ -850,7 +850,7 @@ def _blueprint_calls() -> list[dict]:
 def test_the_blueprints_call_the_nodes():
     """The rest of this section proves nothing if it finds no calls."""
     names = {_action(c) for c in _blueprint_calls()}
-    assert names == {"light_rack", "light_bin", "clear_all"}
+    assert names == {"light_rack", "replace_rack", "light_bin", "clear_all"}
 
 
 def test_every_call_goes_to_every_board_on_the_rack():
@@ -1063,12 +1063,6 @@ def test_every_sync_repaints_even_when_the_grid_has_not_changed():
     assert {"grid_sensor", "sync_sensor", "board_lights"} <= watched
 
 
-def test_show_overview_cancels_a_locator_before_painting():
-    """light_rack leaves a running locator on top; only clear_all cancels it."""
-    overview = CONTROLS["sequence"][0]["default"]
-    assert [_action(c) for c in _calls(overview)] == ["clear_all", "light_rack"]
-
-
 def test_each_command_does_what_its_label_says():
     options = CONTROLS["fields"]["command"]["selector"]["select"]["options"]
     assert {o["value"] for o in options} == {"locate", "overview", "off"}
@@ -1094,16 +1088,6 @@ def test_each_rack_answers_only_events_for_its_own_location():
     assert PAINT["variables"]["rack_location"] == "{{ state_attr(grid_sensor, 'location') }}"
 
 
-def test_a_highlight_from_the_dashboard_cancels_a_locator_first():
-    dashboard = next(
-        c for c in PAINT["actions"][0]["choose"] if c["conditions"][0]["id"] == "dashboard"
-    )
-    assert [_action(c) for c in _calls(dashboard)] == ["clear_all", "light_rack"]
-
-
-# --------------------------------------------------------------------------
-# Racks that go dark when left alone
-# --------------------------------------------------------------------------
 def _repaint_picture() -> str:
     default = PAINT["actions"][0]["default"]
     return default[0]["variables"]["picture"]
@@ -1275,12 +1259,20 @@ def test_the_locator_colour_comes_from_the_tested_function():
 
 
 def test_both_grid_actions_check_states_with_the_same_function():
+    """light_row checks states with state_ok; light_rack and replace_rack go
+    through take_picture, whose accept_grid uses the same state_ok and whose
+    every refusal tests/cpp/test_render.cpp runs."""
     for name, node in NODES.items():
-        for action in ("light_rack", "light_row"):
+        body = _node_action_lambda(node, "light_row")
+        assert "${state_ok}" in body and "state_ok(" in body, name
+        for action in ("light_rack", "replace_rack"):
             body = _node_action_lambda(node, action)
-            assert "${state_ok}" in body, f"{name} {action}"
-            assert "state_ok(" in body, f"{name} {action}"
+            for block in ("${state_ok}", "${accept_grid}", "${take_picture}"):
+                assert block in body, f"{name} {action}"
+        for action in ("light_row", "light_rack", "replace_rack"):
+            body = _node_action_lambda(node, action)
             assert "strchr(" not in body, f"{name} {action}: retyped, not the shared check"
+    assert "state_ok(" in NODE1A["substitutions"]["accept_grid"]
 
 
 def test_light_row_refuses_rather_than_guesses():

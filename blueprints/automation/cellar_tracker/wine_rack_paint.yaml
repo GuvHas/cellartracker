@@ -165,18 +165,13 @@ actions:
               {{ trigger.event.data.grid is string
                  and trigger.event.data.grid | length == states(grid_sensor) | length
                  and trigger.event.data.grid is match('^[.NARUP]*$') }}
-          # A highlight or an overview asked for on purpose replaces a running
-          # locator, which only clear_all cancels.
+          # A highlight, an overview or the racks going dark, asked for on
+          # purpose: replace_rack swaps the picture and ends a running locator
+          # in one call per board.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
-                - action: "esphome.{{ repeat.item }}_clear_all"
-                  continue_on_error: true
-                  data: {}
-          - repeat:
-              for_each: "{{ node_names }}"
-              sequence:
-                - action: "esphome.{{ repeat.item }}_light_rack"
+                - action: "esphome.{{ repeat.item }}_replace_rack"
                   continue_on_error: true
                   data:
                     grid: "{{ trigger.event.data.grid }}"

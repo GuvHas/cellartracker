@@ -20,6 +20,8 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -95,6 +97,13 @@ void paint(FakeLight &it, int kRow) {
 #include "rack1a/bin_first_led.inc"
 #include "rack1a/paint_row.inc"
 }
+/// light_rack (replace = false) or replace_rack (true): the state they leave.
+int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located) {
+#include "rack1a/state_ok.inc"
+#include "rack1a/accept_grid.inc"
+#include "rack1a/take_picture.inc"
+  return take_picture(in_grid, in_replace, in_cells, in_located);
+}
 }  // namespace rack1a
 
 namespace rack1b {
@@ -118,6 +127,13 @@ void paint(FakeLight &it, int kRow) {
 #include "rack1b/row_extent.inc"
 #include "rack1b/bin_first_led.inc"
 #include "rack1b/paint_row.inc"
+}
+/// light_rack (replace = false) or replace_rack (true): the state they leave.
+int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located) {
+#include "rack1b/state_ok.inc"
+#include "rack1b/accept_grid.inc"
+#include "rack1b/take_picture.inc"
+  return take_picture(in_grid, in_replace, in_cells, in_located);
 }
 }  // namespace rack1b
 
@@ -143,6 +159,13 @@ void paint(FakeLight &it, int kRow) {
 #include "rack2/bin_first_led.inc"
 #include "rack2/paint_row.inc"
 }
+/// light_rack (replace = false) or replace_rack (true): the state they leave.
+int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located) {
+#include "rack2/state_ok.inc"
+#include "rack2/accept_grid.inc"
+#include "rack2/take_picture.inc"
+  return take_picture(in_grid, in_replace, in_cells, in_located);
+}
 }  // namespace rack2
 
 // =============================================================================
@@ -166,6 +189,16 @@ struct Board {
   bool (*lit)(int);
   int (*command)(bool, bool, bool);
   void (*paint)(FakeLight &, int);
+  int (*picture)(const std::string &, bool, uint8_t *, int *);
+
+  /// Sends the board light_rack (replace = false) or replace_rack (true).
+  /// Returns the verdict, and changes nothing unless it is accepted.
+  int send(BoardState &s, const std::string &grid, bool replace) const {
+    std::vector<uint8_t> cells(s.cells.begin(), s.cells.end());
+    const int verdict = picture(grid, replace, cells.data(), &s.located);
+    s.cells.assign(cells.begin(), cells.end());
+    return verdict;
+  }
 
   BoardState fresh(const std::string &grid) const {
     BoardState s;
@@ -216,13 +249,16 @@ struct Board {
 
 const Board kRack1a{"rack 1A", rack1a::kRows, rack1a::kCols, rack1a::kFirstRow,
                     rack1a::kNodeRows, rack1a::kStrandLeds, false,
-                    rack1a::compose, rack1a::lit, rack1a::command, rack1a::paint};
+                    rack1a::compose, rack1a::lit, rack1a::command, rack1a::paint,
+                    rack1a::picture};
 const Board kRack1b{"rack 1B", rack1b::kRows, rack1b::kCols, rack1b::kFirstRow,
                     rack1b::kNodeRows, rack1b::kStrandLeds, false,
-                    rack1b::compose, rack1b::lit, rack1b::command, rack1b::paint};
+                    rack1b::compose, rack1b::lit, rack1b::command, rack1b::paint,
+                    rack1b::picture};
 const Board kRack2{"rack 2", rack2::kRows, rack2::kCols, rack2::kFirstRow,
                    rack2::kNodeRows, rack2::kStrandLeds, true,
-                   rack2::compose, rack2::lit, rack2::command, rack2::paint};
+                   rack2::compose, rack2::lit, rack2::command, rack2::paint,
+                    rack2::picture};
 
 const Board *const kBoards[] = {&kRack1a, &kRack1b, &kRack2};
 
@@ -484,6 +520,135 @@ TEST_SUITE("render: the boards agree") {
       const bool a = bits & 1, b = bits & 2, c = bits & 4;
       CHECK(kRack1a.command(a, b, c) == kRack1b.command(a, b, c));
       CHECK(kRack1a.command(a, b, c) == kRack2.command(a, b, c));
+    }
+  }
+}
+
+TEST_SUITE("pictures: light_rack and replace_rack") {
+  constexpr int kOk = 0, kWrongLength = 1, kUnknownState = 2;
+
+  std::string blank(const Board &board) {
+    return std::string(static_cast<size_t>(board.rows * board.cols), '.');
+  }
+
+  TEST_CASE("a grid is stored upper case and drawn on every pixel") {
+    for (const Board *board : kBoards) {
+      for (bool replace : {false, true}) {
+        BoardState state = board->fresh(blank(*board));
+        std::string sent = every_state_grid(*board);
+        for (char &ch : sent) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        REQUIRE(board->send(state, sent, replace) == kOk);
+        CHECK(state.cells == every_state_grid(*board));
+        check_every_pixel(*board, board->render(state), [&](int r, int c) {
+          return palette(state_at(*board, every_state_grid(*board), r, c));
+        });
+      }
+    }
+  }
+
+  TEST_CASE("a grid of the wrong length changes nothing, locator included") {
+    for (const Board *board : kBoards) {
+      for (bool replace : {false, true}) {
+        const std::string before = every_state_grid(*board);
+        BoardState state = board->fresh(before);
+        state.located = 3;
+        const size_t cells = static_cast<size_t>(board->rows * board->cols);
+        for (size_t length : {size_t{0}, cells - 1, cells + 1}) {
+          CHECK(board->send(state, std::string(length, 'R'), replace) == kWrongLength);
+          CHECK(state.cells == before);
+          CHECK(state.located == 3);
+        }
+      }
+    }
+  }
+
+  TEST_CASE("one unknown state anywhere changes nothing, not even the cells before it") {
+    for (const Board *board : kBoards) {
+      for (bool replace : {false, true}) {
+        const std::string before = every_state_grid(*board);
+        BoardState state = board->fresh(before);
+        state.located = 3;
+        std::string sent(static_cast<size_t>(board->rows * board->cols), 'R');
+        sent.back() = 'X';
+        CHECK(board->send(state, sent, replace) == kUnknownState);
+        CHECK(state.cells == before);
+        CHECK(state.located == 3);
+      }
+    }
+  }
+
+  TEST_CASE("light_rack under a locator keeps the locator, and the new picture shows when it ends") {
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(blank(*board));
+      const int bin = cell(*board, board->first_row, 2);
+      state.located = bin;
+      REQUIRE(board->send(state, every_state_grid(*board), false) == kOk);
+      CHECK(state.located == bin);
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return cell(*board, r, c) == bin ? Color(150, 120, 0) : kBlack;
+      });
+      state.located = -1;  // the hold runs out
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, every_state_grid(*board), r, c));
+      });
+    }
+  }
+
+  TEST_CASE("replace_rack ends a locator and shows the new picture in one render") {
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(blank(*board));
+      state.located = cell(*board, board->first_row, 2);
+      board->render(state);
+      REQUIRE(board->send(state, every_state_grid(*board), true) == kOk);
+      CHECK(state.located == -1);
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, every_state_grid(*board), r, c));
+      });
+    }
+  }
+
+  TEST_CASE("replace_rack goes straight from one picture to the next, with no dark frame") {
+    // The old dashboard paint was clear_all then light_rack: a render of an
+    // empty rack in between, which switched every strand off and on again.
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(every_state_grid(*board));
+      board->render(state);
+      std::string next = every_state_grid(*board);
+      std::rotate(next.begin(), next.begin() + 1, next.end());
+      REQUIRE(board->send(state, next, true) == kOk);
+      std::vector<bool> was_on;
+      for (const Strand &strand : state.strands) was_on.push_back(strand.on);
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, next, r, c));
+      });
+      // A strand lit before and after was never switched.
+      for (size_t i = 0; i < state.strands.size(); i++)
+        if (was_on[i]) CHECK(state.strands[i].on == board->lit(board->first_row + static_cast<int>(i)));
+    }
+  }
+
+  TEST_CASE("the boards agree about every grid") {
+    for (bool replace : {false, true}) {
+      for (const std::string &sent : {std::string(), std::string("R"), std::string(49, 'R'),
+                                      std::string(181, 'R'), std::string(182, 'r'),
+                                      std::string(183, 'R'), std::string(182, '?')}) {
+        uint8_t a[182] = {}, b[182] = {};
+        int la = 5, lb = 5;
+        CHECK(rack1a::picture(sent, replace, a, &la) == rack1b::picture(sent, replace, b, &lb));
+        CHECK(std::memcmp(a, b, sizeof a) == 0);
+        CHECK(la == lb);
+      }
+      // Rack 2 is a different size: the same letters over its own envelope.
+      for (int c = 1; c < 128; c++) {
+        const char letter = static_cast<char>(c);
+        uint8_t a[182] = {}, r2[49] = {};
+        int la = 5, l2 = 5;
+        CAPTURE(c);
+        CHECK(rack1a::picture(std::string(182, letter), replace, a, &la) ==
+              rack2::picture(std::string(49, letter), replace, r2, &l2));
+        CHECK(a[0] == r2[0]);
+        CHECK(la == l2);
+      }
     }
   }
 }

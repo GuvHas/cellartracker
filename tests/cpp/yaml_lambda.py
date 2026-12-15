@@ -38,6 +38,8 @@ CPP_BLOCKS = (
     "compose_cells",
     "row_lit",
     "strand_command",
+    "accept_grid",
+    "take_picture",
 )
 
 
