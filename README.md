@@ -513,7 +513,8 @@ highlight looks the same on the racks, but the integration still thinks a highli
 a door or motion sensor's `show_overview` with `only_if_dark: true` does not light them again.
 After `turn_off_racks` the racks are `off`, exactly as when they go dark by themselves, with two
 differences: they stay dark through a reload of the integration (also when you have just cleared
-the idle option), and they stay dark without the idle option until something asks for them.
+the idle option; a bin located since is put out with them), and they stay dark without the idle
+option until something asks for them.
 `show_overview` with `only_if_dark: true` never ends a bottle being located, even on racks that
 were turned off.
 

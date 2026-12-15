@@ -429,3 +429,45 @@ def test_once_relit_a_reload_treats_dark_racks_as_before():
     async_put_racks_out(hass, coordinator)
 
     assert showing(hass, 0) == "overview"
+
+
+@pytest.mark.parametrize(("idle_off", "seconds"), [(120, 120), (0, 0), (0, 120)])
+def test_a_reload_puts_out_a_bin_located_on_racks_switched_off(idle_off, seconds):
+    """Codex: the idle timer that would have ended it died with the reload, and
+    the paint automation skips background paints while the racks are off, so
+    nothing else would ever put it out."""
+    from cellar_tracker.services import async_put_racks_out
+
+    hass, coordinator = make(idle_off)
+    sensor = lighting(hass, coordinator)
+    call(hass, "turn_off_racks")
+    call(hass, "locate_bottle", {"location": "Cellar", "bin": "A1", "seconds": seconds})
+    hass.bus.events.clear()
+
+    async_put_racks_out(hass, coordinator)
+
+    assert locator(hass, "Cellar", NOW) is None
+    assert sensor.native_value == "off"
+    assert [(p["location"], p["grid"]) for p in paints(hass)] == [
+        ("Cellar", "...."),
+        ("Fridge", "."),
+    ]
+    # Still dark because someone asked: clearing the idle option keeps it so.
+    coordinator.racks_idle_off = 0
+    hass.bus.events.clear()
+    async_put_racks_out(hass, coordinator)
+    assert paints(hass) == []
+
+
+def test_a_reload_leaves_a_located_bin_on_a_manual_rack_alone():
+    from cellar_tracker.services import async_put_racks_out
+
+    hass, coordinator = make()
+    call(hass, "turn_off_racks")
+    call(hass, "locate_bottle", {"location": "Fridge", "bin": "A1", "seconds": 0})
+    asyncio.run(switch(hass, coordinator, 0).async_turn_on())
+    hass.bus.events.clear()
+
+    async_put_racks_out(hass, coordinator)
+
+    assert [p["location"] for p in paints(hass)] == ["Fridge"]

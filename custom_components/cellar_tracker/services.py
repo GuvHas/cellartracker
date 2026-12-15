@@ -314,21 +314,29 @@ def _paint_overview(
 
 
 def _paint_off(
-    hass: HomeAssistant, coordinator: WineCellarData, *, asked_by: str | None = None
+    hass: HomeAssistant,
+    coordinator: WineCellarData,
+    *,
+    asked_by: str | None = None,
+    on_request: bool = False,
 ) -> None:
     """Put every rack out, except those under Manual control.
 
     As an all-empty grid through the same paint event, so the automations
     need nothing new: replace_rack clears the board, which also ends a
     locator, and lights nothing. ``asked_by`` names a request made on
-    purpose, which takes every rack back from Manual control first.
+    purpose, which takes every rack back from Manual control first; it and
+    ``on_request`` both keep the racks dark through a reload.
     """
     if asked_by is not None:
         for rack in coordinator.racks:
             _back_to_automatic(hass, rack, asked_by)
     racks = _automatic_racks(hass, coordinator)
     set_showing(
-        hass, "off", painted=[rack.location for rack in racks], on_request=asked_by is not None
+        hass,
+        "off",
+        painted=[rack.location for rack in racks],
+        on_request=on_request or asked_by is not None,
     )
     for rack in racks:
         _fire_paint(hass, rack.location, "." * rack.cells, False)
@@ -343,10 +351,16 @@ def async_put_racks_out(hass: HomeAssistant, coordinator: WineCellarData) -> Non
     highlighted: the restore timer died with the old coordinator, and the
     paint automation would keep either for good. Racks someone turned off
     with ``turn_off_racks`` stay dark either way, and racks under Manual
-    control are left as they are.
+    control are left as they are. A bin located on racks turned off is put
+    out with them.
     """
     if off_on_request(hass):
         _cancel_restore(hass)
+        # A bin located since: the timer that would have ended it died with
+        # the reload, and nothing in the background paints dark racks.
+        now = dt_util.utcnow()
+        if any(locator(hass, r.location, now) for r in _automatic_racks(hass, coordinator)):
+            _paint_off(hass, coordinator, on_request=True)
         return
     if coordinator.racks_idle_off:
         if coordinator.racks:
