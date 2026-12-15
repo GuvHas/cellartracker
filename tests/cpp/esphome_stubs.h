@@ -77,6 +77,12 @@ class FakeLight {
 // global is just a global.
 #define id(name) (name)
 
+// ESPHome's millis(): the board's clock, which the locator's pulse is timed
+// by. Here a test sets it, so a frame can be taken at any millisecond -
+// including just past the 49.7-day wrap of a uint32_t.
+inline uint32_t fake_millis = 0;
+inline uint32_t millis() { return fake_millis; }
+
 // ESPHome's ota::OTAState, which an `ota: on_state_change:` lambda is handed as
 // `state`. Inside a lambda `esphome::` is already open, so `ota::` names it.
 // The labels are matched by name, never by number, so the order here does not

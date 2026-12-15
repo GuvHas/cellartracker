@@ -469,13 +469,38 @@ def test_render_only_calls_the_strands_that_change():
     Assistant a state message and a flood of them dropped rack 2's API.
 
     What is left to check here is the one fact the C++ takes on trust: the
-    effect it compares against, index 1, is "Rack" on every strand.
+    effects it compares against are index 1 "Rack" and index 2 "Locate" on
+    every strand.
     """
     for name, node in NODES.items():
         for light in node["light"]:
-            assert [e["addressable_lambda"]["name"] for e in light["effects"]] == ["Rack"], (
-                f"{name}: effect index 1 must be Rack"
-            )
+            assert [e["addressable_lambda"]["name"] for e in light["effects"]] == [
+                "Rack",
+                "Locate",
+            ], f"{name}: effect 1 must be Rack and effect 2 Locate"
+
+
+def test_the_locate_effect_redraws_fast_enough_to_breathe():
+    """The pulse is animated by the strand's own effect on the board, so it
+    costs Home Assistant nothing; how smooth it looks is how often that effect
+    redraws. Rack redraws at the slow interval, Locate - only ever the one row
+    holding a locator - at 50 frames a second. tests/cpp checks the frames
+    20 ms apart change by a few steps at most."""
+    for name, node in NODES.items():
+        subs = node["substitutions"]
+        assert subs["pulse_redraw_interval"] == "20ms", name
+        for light in node["light"]:
+            rack, locate = (e["addressable_lambda"] for e in light["effects"])
+            assert rack["update_interval"] == "${redraw_interval}", light["id"]
+            assert locate["update_interval"] == "${pulse_redraw_interval}", light["id"]
+
+
+def test_the_pulse_period_is_a_substitution_defaulting_to_two_seconds():
+    """Changed per board in its YAML; 0 holds the locator steady. The
+    pixel tests run the default."""
+    for name, node in NODES.items():
+        assert node["substitutions"]["locate_pulse_ms"] == "2000", name
+        assert "${locate_pulse_ms}" in node["substitutions"]["paint_pulse"], name
 
 
 # --------------------------------------------------------------------------
@@ -1057,13 +1082,16 @@ def test_the_lambdas_paste_the_map_rather_than_retyping_it():
     """
     for node in NODES.values():
         for light in node["light"]:
-            body = light["effects"][0]["addressable_lambda"]["lambda"]
+            bodies = {e["addressable_lambda"]["lambda"] for e in light["effects"]}
+            assert len(bodies) == 1, f"{light['id']}: Rack and Locate paint different frames"
+            (body,) = bodies
             statements = [line.strip() for line in body.splitlines() if line.strip()]
             assert statements == [
                 statements[0],
                 "${row_extent}",
                 "${bin_first_led}",
                 "${paint_row}",
+                "${paint_pulse}",
             ], f"{light['id']} has maths of its own"
             assert re.fullmatch(r"constexpr int kRow = \d+;", statements[0]), light["id"]
 
@@ -1313,14 +1341,28 @@ def test_a_request_made_on_purpose_ends_manual_control_on_the_board():
     clear_all in their own lambdas, once the request is accepted."""
     for name, node in NODES.items():
         bin_check = _node_action_lambda(node, "light_bin")
-        assert "id(manual_control) = false;" in bin_check, name
-        assert bin_check.index("id(manual_control) = false;") > bin_check.rindex("return false;")
+        # start_locate (run in tests/cpp) ends manual control and starts the
+        # pulse at the board's own clock.
+        started = "&id(locate_started), &id(manual_control));"
+        assert started in bin_check and "millis()" in bin_check, name
+        assert bin_check.index(started) > bin_check.rindex("return false;")
         clear = next(s["lambda"] for s in _actions(node)["clear_all"]["then"] if "lambda" in s)
         assert "id(manual_control) = false;" in clear, name
         replace = _node_action_lambda(node, "replace_rack")
         assert "take_picture(grid, true," in replace and "&id(manual_control)" in replace, name
         background = _node_action_lambda(node, "light_rack")
         assert "take_picture(grid, false," in background, name
+
+
+def test_the_pulse_state_starts_over_after_every_boot():
+    """A board that reboots comes back dark; Home Assistant sends light_bin
+    again, which starts the pulse afresh."""
+    for name, node in NODES.items():
+        globals_ = {g["id"]: g for g in node["globals"]}
+        assert globals_["pulse_cell"]["restore_value"] is False, name
+        assert globals_["pulse_cell"]["initial_value"] == "-1", name
+        assert globals_["locate_started"]["type"] == "uint32_t", name
+        assert globals_["locate_started"]["restore_value"] is False, name
 
 
 def test_manual_control_starts_off_after_every_boot():
@@ -1338,9 +1380,12 @@ def test_render_feeds_the_tested_functions_the_boards_real_state():
     render = next(s for s in NODE1A["script"] if s["id"] == "render")["then"][0]["lambda"]
     assert "hands_off(id(manual_control), id(ota_active))" in render
     assert "if (!leave_strands) {" in render
+    assert "id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active));" in render
     for wired in (
+        "strand_effect(id(pulse_cell), ${node_first_row} + s)",
+        'call.set_effect(wanted == kEffectLocate ? "Locate" : "Rack");',
         "light->remote_values.is_on()",
-        "light->get_current_effect_index() == 1",
+        "light->get_current_effect_index()",
         "light->remote_values.get_brightness() >= 0.999f",
         "call.set_brightness(1.0f);",
     ):

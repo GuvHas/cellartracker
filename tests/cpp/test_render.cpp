@@ -5,13 +5,15 @@
 // C++ in each node's `substitutions:` that this file includes verbatim:
 //
 //   compose_cells   cell_state + locator + OTA flag -> one colour per bin
-//   strand_command  whether a strand is switched on (Rack effect), off, or
-//                   left alone
+//   pulse_target    which bin, if any, breathes
+//   strand_command  whether a strand is switched on (to the Rack effect, or
+//                   Locate for the row that breathes), off, or left alone
 //
-// The light's effect then paints the strand with `paint_row`. A strand that is
+// The light's effect then paints the strand with `paint_row` and
+// `paint_pulse`, on every frame, at the board's own clock. A strand that is
 // off shows nothing, whatever its buffer holds. The harness below runs those
-// three blocks for every strand of a board and returns what the strips would
-// show, pixel by pixel.
+// blocks for every strand of a board and returns what the strips would show,
+// pixel by pixel, at any millisecond - which is what the pulse tests step.
 //
 // Expectations are not derived from the code under test. The palette is
 // written out below, and which bin a pixel belongs to comes from geometry: a
@@ -22,6 +24,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -56,7 +61,9 @@ int bin_from_feed(int led) { return (2 * led + 1) * 1000 / (2 * 60 * 95); }
 /// A strand switched by `strand_command`, as ESPHome's light would hold it.
 struct Strand {
   bool on{false};
-  bool rack_effect{false};
+  // The running effect's index, as ESPHome counts them: 0 none (a colour),
+  // 1 Rack, 2 Locate.
+  int effect{0};
   // The light's brightness, 0-1, which ESPHome applies to the effect's frame.
   float brightness{1.0f};
   // What the light last showed for itself while not running the Rack effect,
@@ -70,8 +77,13 @@ using Frame = std::vector<std::vector<Color>>;
 
 // The commands, as the shipped strand_command returns them.
 constexpr int kKeep = 0;
-constexpr int kRack = 1;
+constexpr int kOn = 1;
 constexpr int kOff = 2;
+
+// The effects, by index: what each strand lists, in order.
+constexpr int kNoEffect = 0;
+constexpr int kRackEffect = 1;
+constexpr int kLocateEffect = 2;
 
 // =============================================================================
 // One namespace per board, each including its own file's text
@@ -80,6 +92,9 @@ constexpr int kOff = 2;
 namespace rack1a {
 constexpr int kRows = 14, kCols = 13, kFirstRow = 0, kNodeRows = 7, kStrandLeds = 74;
 uint8_t cell_rgb[kRows * kCols * 3];
+// The globals the effect lambda reads besides cell_rgb.
+int pulse_cell = -1;
+uint32_t locate_started = 0;
 
 void compose(const uint8_t *states, int located, Color locator, bool updating) {
 #include "rack1a/colour_of.inc"
@@ -90,18 +105,43 @@ bool lit(int row) {
 #include "rack1a/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, bool is_on, bool running_rack, bool at_full, bool leave_alone) {
+int command(bool want_lit, int want_effect, bool is_on, int running_effect, bool at_full,
+            bool leave_alone) {
 #include "rack1a/strand_command.inc"
-  return strand_command(want_lit, is_on, running_rack, at_full, leave_alone);
+  return strand_command(want_lit, want_effect, is_on, running_effect, at_full, leave_alone);
+}
+int effect_for(int in_pulse_cell, int in_row) {
+#include "rack1a/strand_effect.inc"
+  return strand_effect(in_pulse_cell, in_row);
 }
 bool hands(bool manual_flag, bool updating_flag) {
 #include "rack1a/hands_off.inc"
   return hands_off(manual_flag, updating_flag);
 }
+int target(int in_located, bool in_leave, bool in_updating) {
+#include "rack1a/pulse_target.inc"
+  return pulse_target(in_located, in_leave, in_updating);
+}
+/// One frame of a strand's effect - Rack and Locate run the same text.
 void paint(FakeLight &it, int kRow) {
 #include "rack1a/row_extent.inc"
 #include "rack1a/bin_first_led.inc"
 #include "rack1a/paint_row.inc"
+#include "rack1a/paint_pulse.inc"
+}
+float level(uint32_t in_elapsed, uint32_t in_period) {
+#include "rack1a/pulse_level.inc"
+  return pulse_level(in_elapsed, in_period);
+}
+Color dimmed(Color in_full, float in_level) {
+#include "rack1a/pulse_colour.inc"
+  return pulse_colour(in_full, in_level);
+}
+/// light_bin, once the bin is accepted: the state it leaves.
+void locate(int in_cell, Color in_colour, uint32_t in_now, int *in_located, int *in_r, int *in_g,
+            int *in_b, uint32_t *in_started, bool *in_manual) {
+#include "rack1a/start_locate.inc"
+  start_locate(in_cell, in_colour, in_now, in_located, in_r, in_g, in_b, in_started, in_manual);
 }
 /// light_rack (replace = false) or replace_rack (true): the state they leave.
 int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located,
@@ -111,11 +151,19 @@ int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int 
 #include "rack1a/take_picture.inc"
   return take_picture(in_grid, in_replace, in_cells, in_located, in_manual);
 }
+/// Points the effect lambda's globals at a board's state before a frame.
+void set_pulse(int in_pulse_cell, uint32_t in_started) {
+  pulse_cell = in_pulse_cell;
+  locate_started = in_started;
+}
 }  // namespace rack1a
 
 namespace rack1b {
 constexpr int kRows = 14, kCols = 13, kFirstRow = 7, kNodeRows = 7, kStrandLeds = 74;
 uint8_t cell_rgb[kRows * kCols * 3];
+// The globals the effect lambda reads besides cell_rgb.
+int pulse_cell = -1;
+uint32_t locate_started = 0;
 
 void compose(const uint8_t *states, int located, Color locator, bool updating) {
 #include "rack1b/colour_of.inc"
@@ -126,18 +174,43 @@ bool lit(int row) {
 #include "rack1b/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, bool is_on, bool running_rack, bool at_full, bool leave_alone) {
+int command(bool want_lit, int want_effect, bool is_on, int running_effect, bool at_full,
+            bool leave_alone) {
 #include "rack1b/strand_command.inc"
-  return strand_command(want_lit, is_on, running_rack, at_full, leave_alone);
+  return strand_command(want_lit, want_effect, is_on, running_effect, at_full, leave_alone);
+}
+int effect_for(int in_pulse_cell, int in_row) {
+#include "rack1b/strand_effect.inc"
+  return strand_effect(in_pulse_cell, in_row);
 }
 bool hands(bool manual_flag, bool updating_flag) {
 #include "rack1b/hands_off.inc"
   return hands_off(manual_flag, updating_flag);
 }
+int target(int in_located, bool in_leave, bool in_updating) {
+#include "rack1b/pulse_target.inc"
+  return pulse_target(in_located, in_leave, in_updating);
+}
+/// One frame of a strand's effect - Rack and Locate run the same text.
 void paint(FakeLight &it, int kRow) {
 #include "rack1b/row_extent.inc"
 #include "rack1b/bin_first_led.inc"
 #include "rack1b/paint_row.inc"
+#include "rack1b/paint_pulse.inc"
+}
+float level(uint32_t in_elapsed, uint32_t in_period) {
+#include "rack1b/pulse_level.inc"
+  return pulse_level(in_elapsed, in_period);
+}
+Color dimmed(Color in_full, float in_level) {
+#include "rack1b/pulse_colour.inc"
+  return pulse_colour(in_full, in_level);
+}
+/// light_bin, once the bin is accepted: the state it leaves.
+void locate(int in_cell, Color in_colour, uint32_t in_now, int *in_located, int *in_r, int *in_g,
+            int *in_b, uint32_t *in_started, bool *in_manual) {
+#include "rack1b/start_locate.inc"
+  start_locate(in_cell, in_colour, in_now, in_located, in_r, in_g, in_b, in_started, in_manual);
 }
 /// light_rack (replace = false) or replace_rack (true): the state they leave.
 int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located,
@@ -147,11 +220,19 @@ int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int 
 #include "rack1b/take_picture.inc"
   return take_picture(in_grid, in_replace, in_cells, in_located, in_manual);
 }
+/// Points the effect lambda's globals at a board's state before a frame.
+void set_pulse(int in_pulse_cell, uint32_t in_started) {
+  pulse_cell = in_pulse_cell;
+  locate_started = in_started;
+}
 }  // namespace rack1b
 
 namespace rack2 {
 constexpr int kRows = 7, kCols = 7, kFirstRow = 0, kNodeRows = 7, kStrandLeds = 40;
 uint8_t cell_rgb[kRows * kCols * 3];
+// The globals the effect lambda reads besides cell_rgb.
+int pulse_cell = -1;
+uint32_t locate_started = 0;
 
 void compose(const uint8_t *states, int located, Color locator, bool updating) {
 #include "rack2/colour_of.inc"
@@ -162,18 +243,43 @@ bool lit(int row) {
 #include "rack2/row_lit.inc"
   return row_lit(cell_rgb, row);
 }
-int command(bool want_lit, bool is_on, bool running_rack, bool at_full, bool leave_alone) {
+int command(bool want_lit, int want_effect, bool is_on, int running_effect, bool at_full,
+            bool leave_alone) {
 #include "rack2/strand_command.inc"
-  return strand_command(want_lit, is_on, running_rack, at_full, leave_alone);
+  return strand_command(want_lit, want_effect, is_on, running_effect, at_full, leave_alone);
+}
+int effect_for(int in_pulse_cell, int in_row) {
+#include "rack2/strand_effect.inc"
+  return strand_effect(in_pulse_cell, in_row);
 }
 bool hands(bool manual_flag, bool updating_flag) {
 #include "rack2/hands_off.inc"
   return hands_off(manual_flag, updating_flag);
 }
+int target(int in_located, bool in_leave, bool in_updating) {
+#include "rack2/pulse_target.inc"
+  return pulse_target(in_located, in_leave, in_updating);
+}
+/// One frame of a strand's effect - Rack and Locate run the same text.
 void paint(FakeLight &it, int kRow) {
 #include "rack2/row_extent.inc"
 #include "rack2/bin_first_led.inc"
 #include "rack2/paint_row.inc"
+#include "rack2/paint_pulse.inc"
+}
+float level(uint32_t in_elapsed, uint32_t in_period) {
+#include "rack2/pulse_level.inc"
+  return pulse_level(in_elapsed, in_period);
+}
+Color dimmed(Color in_full, float in_level) {
+#include "rack2/pulse_colour.inc"
+  return pulse_colour(in_full, in_level);
+}
+/// light_bin, once the bin is accepted: the state it leaves.
+void locate(int in_cell, Color in_colour, uint32_t in_now, int *in_located, int *in_r, int *in_g,
+            int *in_b, uint32_t *in_started, bool *in_manual) {
+#include "rack2/start_locate.inc"
+  start_locate(in_cell, in_colour, in_now, in_located, in_r, in_g, in_b, in_started, in_manual);
 }
 /// light_rack (replace = false) or replace_rack (true): the state they leave.
 int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int *in_located,
@@ -182,6 +288,11 @@ int picture(const std::string &in_grid, bool in_replace, uint8_t *in_cells, int 
 #include "rack2/accept_grid.inc"
 #include "rack2/take_picture.inc"
   return take_picture(in_grid, in_replace, in_cells, in_located, in_manual);
+}
+/// Points the effect lambda's globals at a board's state before a frame.
+void set_pulse(int in_pulse_cell, uint32_t in_started) {
+  pulse_cell = in_pulse_cell;
+  locate_started = in_started;
 }
 }  // namespace rack2
 
@@ -196,6 +307,9 @@ struct BoardState {
   Color locator{150, 120, 0};
   bool updating{false};
   bool manual{false};  // the board's manual_control global
+  uint32_t now{0};      // millis()
+  uint32_t started{0};  // locate_started: when the last light_bin landed
+  int pulse{-1};        // pulse_cell: the bin that breathes, as render left it
   std::vector<Strand> strands;
 };
 
@@ -205,10 +319,24 @@ struct Board {
   bool fed_from_last_column;
   void (*compose)(const uint8_t *, int, Color, bool);
   bool (*lit)(int);
-  int (*command)(bool, bool, bool, bool, bool);
+  int (*command)(bool, int, bool, int, bool, bool);
+  int (*effect_for)(int, int);
   bool (*hands)(bool, bool);
+  int (*target)(int, bool, bool);
   void (*paint)(FakeLight &, int);
+  float (*level)(uint32_t, uint32_t);
+  Color (*dimmed)(Color, float);
+  void (*start)(int, Color, uint32_t, int *, int *, int *, int *, uint32_t *, bool *);
   int (*picture)(const std::string &, bool, uint8_t *, int *, bool *);
+  void (*set_pulse)(int, uint32_t);
+
+  /// Sends the board light_bin for `bin`, already accepted, at `s.now`.
+  /// `colour` is what locate_colour made of the r, g, b sent.
+  void locate(BoardState &s, int bin, Color colour) const {
+    int r = 0, g = 0, b = 0;
+    start(bin, colour, s.now, &s.located, &r, &g, &b, &s.started, &s.manual);
+    s.locator = Color(r, g, b);
+  }
 
   /// Sends the board light_rack (replace = false) or replace_rack (true).
   /// Returns the verdict, and changes nothing unless it is accepted.
@@ -226,34 +354,56 @@ struct Board {
     return s;
   }
 
+  /// Strand calls the last `render` made: each one is a state message to
+  /// Home Assistant.
+  mutable int calls{0};
+
   /// One run of `render` followed by one frame of every strand's effect.
   /// The render script's order: whether its hands are off the strands, then
-  /// the picture (left as it was when they are), then each strand's command.
+  /// the picture (left as it was when they are), which bin breathes, then
+  /// each strand's command.
   Frame render(BoardState &s) const {
     const bool leave_alone = hands(s.manual, s.updating);
     if (!leave_alone) {
       std::vector<uint8_t> states(s.cells.begin(), s.cells.end());
       compose(states.data(), s.located, s.locator, s.updating);
     }
-    Frame frame;
+    s.pulse = target(s.located, leave_alone, s.updating);
+    calls = 0;
     for (int i = 0; i < node_rows; i++) {
       Strand &strand = s.strands[static_cast<size_t>(i)];
       const int row = first_row + i;
-      switch (command(lit(row), strand.on, strand.rack_effect, strand.brightness >= 0.999f,
+      const int wanted = effect_for(s.pulse, row);
+      switch (command(lit(row), wanted, strand.on, strand.effect, strand.brightness >= 0.999f,
                       leave_alone)) {
-        case kRack:
+        case kOn:
           strand.on = true;
-          strand.rack_effect = true;
+          strand.effect = wanted;
           strand.brightness = 1.0f;  // render's turn_on sets full brightness
+          calls++;
           break;
         case kOff:
           strand.on = false;
+          calls++;
           break;
         default:
           break;
       }
+    }
+    return frame(s);
+  }
+
+  /// One frame of every strand's effect at `s.now`, with no render before
+  /// it: what the strips show between actions, as the effects keep running.
+  Frame frame(BoardState &s) const {
+    set_pulse(s.pulse, s.started);
+    fake_millis = s.now;
+    Frame frame;
+    for (int i = 0; i < node_rows; i++) {
+      Strand &strand = s.strands[static_cast<size_t>(i)];
+      const int row = first_row + i;
       FakeLight it(strand_leds);
-      if (strand.on && strand.rack_effect) {
+      if (strand.on && strand.effect != kNoEffect) {
         paint(it, row);
         for (int p = 0; p < strand_leds; p++) {
           const Color full = it[p];
@@ -279,18 +429,16 @@ struct Board {
   }
 };
 
-const Board kRack1a{"rack 1A", rack1a::kRows, rack1a::kCols, rack1a::kFirstRow,
-                    rack1a::kNodeRows, rack1a::kStrandLeds, false,
-                    rack1a::compose, rack1a::lit, rack1a::command, rack1a::hands, rack1a::paint,
-                    rack1a::picture};
-const Board kRack1b{"rack 1B", rack1b::kRows, rack1b::kCols, rack1b::kFirstRow,
-                    rack1b::kNodeRows, rack1b::kStrandLeds, false,
-                    rack1b::compose, rack1b::lit, rack1b::command, rack1b::hands, rack1b::paint,
-                    rack1b::picture};
-const Board kRack2{"rack 2", rack2::kRows, rack2::kCols, rack2::kFirstRow,
-                   rack2::kNodeRows, rack2::kStrandLeds, true,
-                   rack2::compose, rack2::lit, rack2::command, rack2::hands, rack2::paint,
-                    rack2::picture};
+#define RACK_BOARD(ns, label, mirrored)                                                     \
+  Board {                                                                                   \
+    label, ns::kRows, ns::kCols, ns::kFirstRow, ns::kNodeRows, ns::kStrandLeds, mirrored,   \
+        ns::compose, ns::lit, ns::command, ns::effect_for, ns::hands, ns::target, ns::paint, \
+        ns::level, ns::dimmed, ns::locate, ns::picture, ns::set_pulse                        \
+  }
+const Board kRack1a = RACK_BOARD(rack1a, "rack 1A", false);
+const Board kRack1b = RACK_BOARD(rack1b, "rack 1B", false);
+const Board kRack2 = RACK_BOARD(rack2, "rack 2", true);
+#undef RACK_BOARD
 
 const Board *const kBoards[] = {&kRack1a, &kRack1b, &kRack2};
 
@@ -299,9 +447,16 @@ char state_at(const Board &board, const std::string &grid, int row, int col) {
   return grid[static_cast<size_t>(row * board.cols + col)];
 }
 
-/// Every pixel of every strand of `board` against `expected(row, col)`.
+/// Whether two colours are within `tolerance` of each other on every channel.
+bool close(const Color &a, const Color &b, int tolerance) {
+  return std::abs(a.r - b.r) <= tolerance && std::abs(a.g - b.g) <= tolerance &&
+         std::abs(a.b - b.b) <= tolerance;
+}
+
+/// Every pixel of every strand of `board` against `expected(row, col)`, to
+/// within `tolerance` per channel (0: exactly).
 template <typename Expect>
-void check_every_pixel(const Board &board, const Frame &frame, Expect expected) {
+void check_every_pixel(const Board &board, const Frame &frame, Expect expected, int tolerance = 0) {
   REQUIRE(frame.size() == static_cast<size_t>(board.node_rows));
   for (int i = 0; i < board.node_rows; i++) {
     const int row = board.first_row + i;
@@ -315,7 +470,12 @@ void check_every_pixel(const Board &board, const Frame &frame, Expect expected) 
       CAPTURE(col);
       REQUIRE(col >= 0);
       REQUIRE(col < board.cols);
-      CHECK(pixels[static_cast<size_t>(p)] == expected(row, col));
+      const Color want = expected(row, col);
+      const Color got = pixels[static_cast<size_t>(p)];
+      if (tolerance == 0)
+        CHECK(got == want);
+      else
+        CHECK_MESSAGE(close(got, want, tolerance), got, " is not within ", tolerance, " of ", want);
     }
   }
 }
@@ -474,20 +634,26 @@ TEST_SUITE("render: switching strands") {
   TEST_CASE("the command for every combination") {
     for (const Board *board : kBoards) {
       CAPTURE(board->name);
-      // lit, on, running the Rack effect, at full brightness, hands off
-      CHECK(board->command(true, false, false, true, false) == kRack);
-      CHECK(board->command(true, false, true, true, false) == kRack);
-      CHECK(board->command(true, true, false, true, false) == kRack);  // another effect or colour
-      CHECK(board->command(true, true, true, true, false) == kKeep);   // already showing the rack
-      CHECK(board->command(true, true, true, false, false) == kRack);  // dimmed by hand
-      CHECK(board->command(false, true, true, true, false) == kOff);
-      CHECK(board->command(false, true, false, true, false) == kOff);
-      CHECK(board->command(false, true, true, false, false) == kOff);
-      CHECK(board->command(false, false, false, true, false) == kKeep);
-      CHECK(board->command(false, false, true, true, false) == kKeep);
-      // Hands off: whatever the row and the strand, nothing is called.
-      for (int bits = 0; bits < 16; bits++)
-        CHECK(board->command(bits & 1, bits & 2, bits & 4, bits & 8, true) == kKeep);
+      for (int wanted : {kRackEffect, kLocateEffect}) {
+        const int other = wanted == kRackEffect ? kLocateEffect : kRackEffect;
+        CAPTURE(wanted);
+        // lit, wanted effect, on, running effect, at full brightness, hands off
+        CHECK(board->command(true, wanted, false, kNoEffect, true, false) == kOn);
+        CHECK(board->command(true, wanted, false, wanted, true, false) == kOn);
+        CHECK(board->command(true, wanted, true, kNoEffect, true, false) == kOn);  // a colour
+        CHECK(board->command(true, wanted, true, other, true, false) == kOn);  // the other effect
+        CHECK(board->command(true, wanted, true, wanted, true, false) == kKeep);  // already showing it
+        CHECK(board->command(true, wanted, true, wanted, false, false) == kOn);  // dimmed by hand
+        CHECK(board->command(false, wanted, true, wanted, true, false) == kOff);
+        CHECK(board->command(false, wanted, true, kNoEffect, true, false) == kOff);
+        CHECK(board->command(false, wanted, true, wanted, false, false) == kOff);
+        CHECK(board->command(false, wanted, false, kNoEffect, true, false) == kKeep);
+        CHECK(board->command(false, wanted, false, wanted, true, false) == kKeep);
+        // Hands off: whatever the row and the strand, nothing is called.
+        for (int bits = 0; bits < 8; bits++)
+          for (int running = kNoEffect; running <= kLocateEffect; running++)
+            CHECK(board->command(bits & 1, wanted, bits & 2, running, bits & 4, true) == kKeep);
+      }
     }
   }
 
@@ -510,7 +676,7 @@ TEST_SUITE("render: switching strands") {
       board->compose(states.data(), -1, Color(), false);
       for (int i = 0; i < board->node_rows; i++) {
         const Strand &strand = state.strands[static_cast<size_t>(i)];
-        CHECK(board->command(board->lit(board->first_row + i), strand.on, strand.rack_effect,
+        CHECK(board->command(board->lit(board->first_row + i), kRackEffect, strand.on, strand.effect,
                              strand.brightness >= 0.999f, false) == kKeep);
       }
     }
@@ -522,10 +688,10 @@ TEST_SUITE("render: switching strands") {
     for (const Board *board : kBoards) {
       BoardState state = board->fresh(every_state_grid(*board));
       board->render(state);
-      state.strands[0].rack_effect = false;
+      state.strands[0].effect = kNoEffect;
       state.strands[0].own_colour = Color(255, 255, 255);
       const Frame frame = board->render(state);
-      CHECK(state.strands[0].rack_effect);
+      CHECK(state.strands[0].effect == kRackEffect);
       check_every_pixel(*board, frame, [&](int r, int c) { return palette(state_at(*board, state.cells, r, c)); });
     }
   }
@@ -563,10 +729,14 @@ TEST_SUITE("render: the boards agree") {
   }
 
   TEST_CASE("strand_command and hands_off are the same rule on every board") {
-    for (int bits = 0; bits < 32; bits++) {
-      const bool a = bits & 1, b = bits & 2, c = bits & 4, d = bits & 8, e = bits & 16;
-      CHECK(kRack1a.command(a, b, c, d, e) == kRack1b.command(a, b, c, d, e));
-      CHECK(kRack1a.command(a, b, c, d, e) == kRack2.command(a, b, c, d, e));
+    for (int bits = 0; bits < 16; bits++) {
+      const bool a = bits & 1, c = bits & 2, e = bits & 4, f = bits & 8;
+      for (int b = kRackEffect; b <= kLocateEffect; b++) {
+        for (int d = kNoEffect; d <= kLocateEffect; d++) {
+          CHECK(kRack1a.command(a, b, c, d, e, f) == kRack1b.command(a, b, c, d, e, f));
+          CHECK(kRack1a.command(a, b, c, d, e, f) == kRack2.command(a, b, c, d, e, f));
+        }
+      }
     }
     for (int bits = 0; bits < 4; bits++) {
       const bool a = bits & 1, b = bits & 2;
@@ -717,7 +887,7 @@ TEST_SUITE("manual control") {
     BoardState state = board.fresh(grid);
     board.render(state);
     state.manual = true;
-    state.strands[0].rack_effect = false;
+    state.strands[0].effect = kNoEffect;
     state.strands[0].on = true;
     state.strands[0].own_colour = Color(255, 0, 255);
     state.strands[1].brightness = 0.5f;
@@ -793,7 +963,7 @@ TEST_SUITE("manual control") {
       });
       for (const Strand &strand : state.strands) {
         if (strand.on) {
-          CHECK(strand.rack_effect);
+          CHECK(strand.effect == kRackEffect);
           CHECK(strand.brightness == doctest::Approx(1.0f));
         }
       }
@@ -819,6 +989,386 @@ TEST_SUITE("manual control") {
       check_every_pixel(*board, board->render(state), [&](int r, int c) {
         return palette(state_at(*board, grid, r, c));
       });
+    }
+  }
+}
+
+
+// =============================================================================
+// The pulsing locator
+// =============================================================================
+//
+// What it is meant to look like, written out rather than taken from the code:
+// the located bin breathes smoothly between 100 % and 20 % of its colour, a
+// raised cosine that starts at full brightness when light_bin lands, dims to
+// 20 % half a period later and is back at full after one period. The default
+// period is two seconds. A channel that is lit never rounds down to dark, so
+// the strand is never sent an all-black frame mid-pulse and the LED rail stays
+// claimed.
+
+TEST_SUITE("pulsing locator") {
+  constexpr uint32_t kDefaultPeriod = 2000;
+  const Color kLocator(150, 120, 0);
+  const double kPi = 3.14159265358979323846;
+
+  /// The brightness the spec asks for, `t` ms into a pulse of `period` ms.
+  double spec_level(uint32_t t, uint32_t period) {
+    if (period == 0) return 1.0;
+    const double phase = static_cast<double>(t % period) / static_cast<double>(period);
+    return 0.2 + 0.8 * 0.5 * (1.0 + std::cos(2.0 * kPi * phase));
+  }
+
+  /// A colour at that brightness: each lit channel scaled and rounded, never
+  /// below 1; a dark channel stays dark.
+  Color spec_dim(Color full, double lvl) {
+    auto ch = [lvl](uint8_t c) -> int {
+      if (c == 0) return 0;
+      const long v = std::lround(c * lvl);
+      return static_cast<int>(v < 1 ? 1 : v);
+    };
+    return Color(ch(full.r), ch(full.g), ch(full.b));
+  }
+
+  /// A board showing its overview, then located on `bin` at `at` ms with the
+  /// board's own locator colour, as the dashboard does it.
+  BoardState located(const Board &board, int bin, uint32_t at, Color colour = Color(150, 120, 0)) {
+    BoardState state = board.fresh(every_state_grid(board));
+    state.now = at > 5000 ? at - 5000 : 0;
+    board.render(state);
+    state.now = at;
+    board.locate(state, bin, colour);
+    board.render(state);
+    return state;
+  }
+
+  /// The bin the tests locate on `board`: its last row, second bin.
+  int test_bin(const Board &board) { return cell(board, board.first_row + board.node_rows - 1, 1); }
+
+  /// Only `bin` lit, in `colour`.
+  auto only(const Board &board, int bin, Color colour) {
+    return [&board, bin, colour](int r, int c) { return cell(board, r, c) == bin ? colour : kBlack; };
+  }
+
+  TEST_CASE("the located bin breathes from full down to 20 % and back over two seconds") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      const int bin = test_bin(*board);
+      const uint32_t at = 777777;
+      BoardState state = located(*board, bin, at);
+      // The ends of the breath exactly; everything between to within one
+      // step of rounding.
+      state.now = at;
+      check_every_pixel(*board, board->frame(state), only(*board, bin, kLocator));
+      state.now = at + kDefaultPeriod / 2;
+      check_every_pixel(*board, board->frame(state), only(*board, bin, Color(30, 24, 0)));
+      state.now = at + kDefaultPeriod;
+      check_every_pixel(*board, board->frame(state), only(*board, bin, kLocator));
+      for (uint32_t t = 0; t <= 2 * kDefaultPeriod; t += 100) {
+        CAPTURE(t);
+        state.now = at + t;
+        check_every_pixel(*board, board->frame(state),
+                          only(*board, bin, spec_dim(kLocator, spec_level(t, kDefaultPeriod))), 1);
+      }
+    }
+  }
+
+  TEST_CASE("a colour sent with light_bin breathes the same way") {
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      const Color sent(10, 200, 40);
+      BoardState state = located(*board, bin, 1000, sent);
+      state.now = 1000 + kDefaultPeriod / 2;
+      check_every_pixel(*board, board->frame(state), only(*board, bin, Color(2, 40, 8)));
+      state.now = 1000 + kDefaultPeriod / 4;
+      check_every_pixel(*board, board->frame(state),
+                        only(*board, bin, spec_dim(sent, spec_level(kDefaultPeriod / 4, kDefaultPeriod))), 1);
+    }
+  }
+
+  TEST_CASE("the breathing curve: full at the start, 20 % half way, smooth and periodic, for any period") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      for (uint32_t period : {500u, 1000u, 2000u, 3500u, 10000u}) {
+        CAPTURE(period);
+        CHECK(board->level(0, period) == doctest::Approx(1.0f));
+        CHECK(board->level(period / 2, period) == doctest::Approx(0.2f).epsilon(0.001));
+        CHECK(board->level(period, period) == doctest::Approx(1.0f));
+        float before = board->level(0, period);
+        for (uint32_t t = 0; t < period; t++) {
+          CAPTURE(t);
+          const float now = board->level(t, period);
+          CHECK(now >= 0.2f - 1e-4f);
+          CHECK(now <= 1.0f + 1e-4f);
+          CHECK(now == doctest::Approx(spec_level(t, period)).epsilon(0.001));
+          // Falling for the first half, rising for the second.
+          if (t > 0 && t <= period / 2) CHECK(now <= before + 1e-6f);
+          if (t > period / 2) CHECK(now >= before - 1e-6f);
+          CHECK(board->level(t + period, period) == doctest::Approx(now).epsilon(0.001));
+          before = now;
+        }
+      }
+      // Period 0 turns the pulse off: a steady locator.
+      for (uint32_t t : {0u, 1u, 999u, 4000000000u}) CHECK(board->level(t, 0) == doctest::Approx(1.0f));
+    }
+  }
+
+  TEST_CASE("a lit channel never dims to dark, so a pulse never sends an all-black frame") {
+    for (const Board *board : kBoards) {
+      CHECK(board->dimmed(Color(1, 1, 0), 0.2f) == Color(1, 1, 0));
+      CHECK(board->dimmed(Color(2, 0, 3), 0.2f) == Color(1, 0, 1));
+      CHECK(board->dimmed(Color(150, 120, 0), 0.2f) == Color(30, 24, 0));
+      CHECK(board->dimmed(Color(255, 255, 255), 1.0f) == Color(255, 255, 255));
+      CHECK(board->dimmed(Color(0, 0, 0), 1.0f) == Color(0, 0, 0));
+
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 0, Color(1, 0, 1));
+      for (uint32_t t = 0; t < kDefaultPeriod; t += 20) {
+        state.now = t;
+        check_every_pixel(*board, board->frame(state), only(*board, bin, Color(1, 0, 1)));
+      }
+    }
+  }
+
+  TEST_CASE("frames 20 ms apart change by a few steps at most: a breath, not a flash") {
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 0);
+      const int strand = board->node_rows - 1;
+      Color before = board->frame(state)[static_cast<size_t>(strand)][8];
+      REQUIRE(before == kLocator);  // pixel 8 is in bin 2 from either feed end
+      for (uint32_t t = 20; t <= 2 * kDefaultPeriod; t += 20) {
+        state.now = t;
+        const Color now = board->frame(state)[static_cast<size_t>(strand)][8];
+        CAPTURE(t);
+        CHECK(close(now, before, 5));
+        before = now;
+      }
+    }
+  }
+
+  TEST_CASE("the pulse runs on the board alone: no strand is called while it breathes") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 0);
+      // The breathing row runs Locate, the fast effect; every other row is
+      // dark under a locator.
+      for (int i = 0; i < board->node_rows; i++) {
+        const Strand &strand = state.strands[static_cast<size_t>(i)];
+        if (board->first_row + i == bin / board->cols) {
+          CHECK(strand.on);
+          CHECK(strand.effect == kLocateEffect);
+        } else {
+          CHECK_FALSE(strand.on);
+        }
+      }
+      // Frames alone animate it; a render half way through, as a background
+      // repaint would cause, calls nothing.
+      std::vector<Color> seen;
+      for (uint32_t t = 0; t <= kDefaultPeriod; t += 20) {
+        state.now = t;
+        seen.push_back(board->frame(state)[static_cast<size_t>(board->node_rows - 1)][8]);
+      }
+      CHECK(std::count(seen.begin(), seen.end(), seen.front()) < static_cast<long>(seen.size()));
+      state.now = 1234;
+      board->render(state);
+      CHECK(board->calls == 0);
+    }
+  }
+
+  TEST_CASE("a dashboard paint ends the pulse in the very next frame") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 0);
+      state.now = 700;  // mid-breath
+      board->frame(state);
+      std::string next = every_state_grid(*board);
+      std::rotate(next.begin(), next.begin() + 3, next.end());
+      REQUIRE(board->send(state, next, true) == 0);  // replace_rack
+      // The same millisecond: no dimmed pixel left anywhere.
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, next, r, c));
+      });
+      for (const Strand &strand : state.strands)
+        if (strand.on) CHECK(strand.effect == kRackEffect);
+      for (uint32_t t = 720; t <= 3000; t += 260) {
+        state.now = t;
+        check_every_pixel(*board, board->frame(state), [&](int r, int c) {
+          return palette(state_at(*board, next, r, c));
+        });
+      }
+    }
+  }
+
+  TEST_CASE("the hold running out ends the pulse and the overview comes back exactly") {
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 0);
+      state.now = 1300;
+      state.located = -1;  // hold_locator
+      check_every_pixel(*board, board->render(state), [&](int r, int c) {
+        return palette(state_at(*board, every_state_grid(*board), r, c));
+      });
+      for (const Strand &strand : state.strands)
+        if (strand.on) CHECK(strand.effect == kRackEffect);
+    }
+  }
+
+  TEST_CASE("a background light_rack keeps the pulse in step, and its picture shows when the hold ends") {
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 10000);
+      state.now = 10600;
+      std::string next(static_cast<size_t>(board->rows * board->cols), 'P');
+      REQUIRE(board->send(state, next, false) == 0);  // light_rack
+      board->render(state);
+      CHECK(board->calls == 0);
+      for (uint32_t t = 600; t <= 2600; t += 250) {
+        CAPTURE(t);
+        state.now = 10000 + t;
+        check_every_pixel(*board, board->frame(state),
+                          only(*board, bin, spec_dim(kLocator, spec_level(t, kDefaultPeriod))), 1);
+      }
+      state.located = -1;
+      check_every_pixel(*board, board->render(state), [](int, int) { return kPast; });
+    }
+  }
+
+  TEST_CASE("locating again restarts the breath at full brightness, on the new bin only") {
+    for (const Board *board : kBoards) {
+      const int first = test_bin(*board);
+      const int second = cell(*board, board->first_row, board->cols - 1);
+      BoardState state = located(*board, first, 0);
+      state.now = kDefaultPeriod / 2;  // the first bin at its dimmest
+      board->locate(state, second, kLocator);
+      check_every_pixel(*board, board->render(state), only(*board, second, kLocator));
+      state.now += kDefaultPeriod / 2;
+      check_every_pixel(*board, board->frame(state), only(*board, second, Color(30, 24, 0)));
+
+      // The same bin again restarts it too.
+      board->locate(state, second, kLocator);
+      check_every_pixel(*board, board->render(state), only(*board, second, kLocator));
+    }
+  }
+
+  TEST_CASE("a board that comes back breathes from the light_bin Home Assistant sends again") {
+    // Recovery after a reconnect: the board rebooted dark, and the paint
+    // blueprint sends the picture, then light_bin for the hold that is left.
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      BoardState state = board->fresh(std::string(static_cast<size_t>(board->rows * board->cols), '.'));
+      state.now = 4321;
+      check_every_pixel(*board, board->render(state), [](int, int) { return kBlack; });
+      REQUIRE(board->send(state, every_state_grid(*board), false) == 0);
+      board->render(state);
+      board->locate(state, bin, kLocator);
+      check_every_pixel(*board, board->render(state), only(*board, bin, kLocator));
+      state.now = 4321 + kDefaultPeriod / 2;
+      check_every_pixel(*board, board->frame(state), only(*board, bin, Color(30, 24, 0)));
+    }
+  }
+
+  TEST_CASE("the pulse keeps time across the 49.7-day wrap of millis()") {
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      const uint32_t at = UINT32_MAX - 999u;  // 1000 ms before the wrap
+      BoardState state = located(*board, bin, at);
+      state.now = 0;  // wrapped: 1000 ms later
+      check_every_pixel(*board, board->frame(state), only(*board, bin, Color(30, 24, 0)));
+      state.now = 1000;
+      check_every_pixel(*board, board->frame(state), only(*board, bin, kLocator));
+    }
+  }
+
+  TEST_CASE("manual control holds the locator steady, and Automatic picks the breath up again") {
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 0);
+      state.now = 500;
+      state.manual = true;  // set_manual_control
+      board->render(state);
+      CHECK(board->calls == 0);
+      for (uint32_t t = 500; t <= 2500; t += 250) {
+        state.now = t;
+        check_every_pixel(*board, board->frame(state), only(*board, bin, kLocator));
+      }
+      state.now = 3000;
+      state.manual = false;
+      board->render(state);
+      check_every_pixel(*board, board->frame(state), only(*board, bin, Color(30, 24, 0)));
+    }
+  }
+
+  TEST_CASE("a firmware update puts the pulse out, and an aborted one brings it back in step") {
+    for (const Board *board : kBoards) {
+      const int bin = test_bin(*board);
+      BoardState state = located(*board, bin, 0);
+      state.now = 300;
+      state.updating = true;
+      check_every_pixel(*board, board->render(state), [](int, int) { return kBlack; });
+      for (const Strand &strand : state.strands) CHECK_FALSE(strand.on);
+      state.now = 5000;
+      state.updating = false;
+      check_every_pixel(*board, board->render(state),
+                        only(*board, bin, spec_dim(kLocator, spec_level(5000, kDefaultPeriod))), 1);
+    }
+  }
+
+  TEST_CASE("a locator on the other half of rack 1 leaves this half dark, with no Locate strand") {
+    BoardState on_a = located(kRack1a, cell(kRack1a, 10, 4), 0);  // K5, on 1B
+    BoardState on_b = located(kRack1b, cell(kRack1b, 10, 4), 0);
+    for (uint32_t t : {0u, 500u, 1000u}) {
+      on_a.now = on_b.now = t;
+      check_every_pixel(kRack1a, kRack1a.frame(on_a), [](int, int) { return kBlack; });
+      check_every_pixel(kRack1b, kRack1b.frame(on_b), only(kRack1b, cell(kRack1b, 10, 4),
+                                                         spec_dim(kLocator, spec_level(t, kDefaultPeriod))), 1);
+    }
+    for (const Strand &strand : on_a.strands) CHECK_FALSE(strand.on);
+  }
+
+  TEST_CASE("which row runs Locate, and which bin breathes") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      for (int row = 0; row < board->rows; row++) {
+        CHECK(board->effect_for(-1, row) == kRackEffect);
+        for (int col : {0, board->cols - 1}) {
+          const int bin = cell(*board, row, col);
+          CHECK(board->effect_for(bin, row) == kLocateEffect);
+          CHECK(board->effect_for(bin, (row + 1) % board->rows) == kRackEffect);
+        }
+      }
+      // Hands off (manual) or updating: nothing breathes.
+      CHECK(board->target(5, false, false) == 5);
+      CHECK(board->target(-1, false, false) == -1);
+      CHECK(board->target(5, true, false) == -1);
+      CHECK(board->target(5, false, true) == -1);
+      CHECK(board->target(5, true, true) == -1);
+    }
+  }
+
+  TEST_CASE("light_bin starts a pulse now, ends manual control, and keeps the colour") {
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(every_state_grid(*board));
+      state.manual = true;
+      state.now = 98765;
+      board->locate(state, 7, Color(1, 2, 3));
+      CHECK(state.located == 7);
+      CHECK(state.started == 98765);
+      CHECK(state.locator == Color(1, 2, 3));
+      CHECK_FALSE(state.manual);
+    }
+  }
+
+  TEST_CASE("the boards agree about the pulse") {
+    for (uint32_t t = 0; t < 4000; t += 7) {
+      CHECK(kRack1a.level(t, 2000) == kRack1b.level(t, 2000));
+      CHECK(kRack1a.level(t, 2000) == kRack2.level(t, 2000));
+    }
+    for (int c = 0; c < 256; c += 5) {
+      const Color full(c, 255 - c, c / 2);
+      CHECK(kRack1a.dimmed(full, 0.37f) == kRack1b.dimmed(full, 0.37f));
+      CHECK(kRack1a.dimmed(full, 0.37f) == kRack2.dimmed(full, 0.37f));
     }
   }
 }
