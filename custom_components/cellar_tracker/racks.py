@@ -227,6 +227,13 @@ def rack_grid(bottles: list[dict[str, Any]], rack: Rack, year: int) -> str:
     return "".join(STATES[rank] for rank in cells)
 
 
+def bottles_in_bin(
+    bottles: list[dict[str, Any]], rack: Rack, cell: tuple[int, int]
+) -> list[dict[str, Any]]:
+    """The bottles a rack lights at ``cell``, matched the way its grid is."""
+    return [b for b in bottles if _at(b, rack) and parse_bin(b.get("Bin")) == cell]
+
+
 def off_rack_bottles(bottles: list[dict[str, Any]], rack: Rack) -> list[dict[str, Any]]:
     """Bottles filed at this rack that no bin will ever light.
 

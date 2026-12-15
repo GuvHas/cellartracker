@@ -58,3 +58,5 @@ show_overview:
       default: false
       selector:
         boolean:
+
+turn_off_racks:

@@ -73,6 +73,30 @@
       },
       "rack_off_rack": {
         "name": "{rack} bottles off the rack"
+      },
+      "rack_lighting": {
+        "name": "{rack} lighting",
+        "state": {
+          "off": "Off",
+          "overview": "Overview",
+          "highlight": "Highlight",
+          "locate": "Locating a bottle",
+          "manual": "Manual"
+        },
+        "state_attributes": {
+          "lit_bins": {
+            "name": "Lit bins"
+          },
+          "bin": {
+            "name": "Located bin"
+          },
+          "until": {
+            "name": "Located until"
+          },
+          "bottles": {
+            "name": "Bottles in the bin"
+          }
+        }
       }
     },
     "switch": {
@@ -149,6 +173,10 @@
           "description": "For a door or motion sensor: show the overview only when nothing is lit, and otherwise keep what is showing lit a while longer."
         }
       }
+    },
+    "turn_off_racks": {
+      "name": "Turn the racks off",
+      "description": "Puts every LED rack out and keeps it dark until something asks for it again, ending a highlight or a located bin. Takes a rack under Manual control back to Automatic first. A door or motion sensor's 'only if the racks are dark' overview lights them again."
     }
   },
   "exceptions": {

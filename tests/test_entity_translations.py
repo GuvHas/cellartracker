@@ -49,6 +49,7 @@ EXPECTED_KEYS = {
     # Built once per configured rack; tests/test_rack_sensors.py covers them.
     "rack_grid",
     "rack_off_rack",
+    "rack_lighting",
 }
 
 

@@ -99,11 +99,14 @@ reach that data.
 | Last synchronised | `2026-08-28 09:30:00` | — | `timestamp` | diagnostic |
 | *&lt;rack&gt;* grid | `..RRA.N…` | — | — | — |
 | *&lt;rack&gt;* bottles off the rack | `0` | `bottles` | — | `measurement` |
+| *&lt;rack&gt;* lighting | `locate` | — | `enum` | — |
 
-The two rack sensors exist only for racks configured under **LED racks**, so a cellar without LEDs
-gets exactly the first five. The grid sensor also carries the rack's `location`, `rows` and
+The three rack sensors exist only for racks configured under **LED racks**, so a cellar without
+LEDs gets exactly the first five. The grid sensor also carries the rack's `location`, `rows` and
 `columns` as attributes; *bottles off the rack* carries a `bottles` attribute listing them (wine,
 vintage and bin, at most 25, with `not_listed` counting the rest), kept out of the recorder.
+*Lighting* says what the rack's LEDs were last asked to show; see
+[What a rack is showing](#what-a-rack-is-showing).
 
 Upgrading from 0.0.17 or earlier: the diagnostic entity that reported `Connected` now reports
 when the cellar last synchronised. It keeps its entity ID, so nothing has to be repointed. Its old
@@ -119,8 +122,9 @@ sensor.<account>_total_value
 sensor.<account>_ready_to_drink
 sensor.<account>_past_drinking_window
 sensor.<account>_last_synchronised
-sensor.<account>_<rack>_grid                  # one pair per configured LED rack
+sensor.<account>_<rack>_grid                  # three per configured LED rack
 sensor.<account>_<rack>_bottles_off_the_rack
+sensor.<account>_<rack>_lighting
 ```
 
 For a rack whose CellarTracker location is `Wine Rack 1`, the grid is
@@ -490,8 +494,8 @@ a window with only one end, since there is no span to divide, and it is always a
 
 ### Driving the LED racks
 
-Three actions put the cellar on the [LED racks](#lighting-the-rack); the dashboard calls them, and
-so can an automation or a button. None of them talks to a board: each fires an event naming a rack
+Four actions put the cellar on the [LED racks](#lighting-the-rack), or put the racks out; the
+dashboard calls them, and so can an automation or a button. None of them talks to a board: each fires an event naming a rack
 by its CellarTracker location, and that rack's *paint a wine rack* automation does the lighting.
 
 | Action | Does | Event |
@@ -499,9 +503,44 @@ by its CellarTracker location, and that rack's *paint a wine rack* automation do
 | `cellar_tracker.locate_bottle` | `location`, `bin`, optional `seconds` (default 120): lights that bin on its own | `cellartracker_rack_locate` |
 | `cellar_tracker.highlight_bottles` | `bottles` (a list of `unique_bottle_id`), optional `seconds` (default 600, `0` until the overview is asked for): lights only those bottles' bins, on every rack | `cellartracker_rack_paint` |
 | `cellar_tracker.show_overview` | puts every rack back to the full overview; with `only_if_dark: true`, only when nothing is lit (for a door or motion sensor) | `cellartracker_rack_paint` |
+| `cellar_tracker.turn_off_racks` | puts every rack out and keeps it dark until something asks for it again; ends a highlight, a located bin and a pending return to the overview | `cellartracker_rack_paint` (an all-dark grid) |
 
 `locate_bottle` refuses a location that is not one of the LED racks, rather than firing an event
 nothing will answer. A highlight darkens a rack none of the chosen bottles are on.
+
+Use `turn_off_racks` for a "lights off" button rather than a highlight of no bottles. An empty
+highlight looks the same on the racks, but the integration still thinks a highlight is showing, so
+a door or motion sensor's `show_overview` with `only_if_dark: true` does not light them again.
+After `turn_off_racks` the racks are `off`, exactly as when they go dark by themselves, with two
+differences: they stay dark through a reload of the integration (also when you have just cleared
+the idle option; a bin located since is put out with them), and they stay dark without the idle
+option until something asks for them.
+`show_overview` with `only_if_dark: true` never ends a bottle being located, even on racks that
+were turned off.
+
+#### What a rack is showing
+
+Each rack's **lighting** sensor (*Wine Rack 1 lighting*) is one state for a dashboard:
+
+| State | When |
+|---|---|
+| `manual` | the rack's [Manual control](#manual-control) switch is on |
+| `locate` | a located bin is lit on this rack |
+| `highlight` | a dashboard search or filter is showing |
+| `overview` | the full cellar is showing |
+| `off` | the racks were turned off, or went dark by themselves |
+
+Its attributes, kept out of the recorder: `lit_bins`, how many bins the rack is asked to light
+(`1` during a locate, empty under Manual control or before the first sync); and during a locate,
+`bin`, `until` (when the hold ends, empty when it lasts until something else changes the rack) and
+`bottles` (each one's `wine` and `vintage`). The state changes back by itself the moment a hold
+ends. Like the grid's attributes, this is what the integration asked for, not a reading from the
+boards: a board that is offline or updating is shown by its own ESPHome entities.
+
+```yaml
+type: tile
+entity: sensor.<account>_wine_rack_1_lighting
+```
 
 **Racks that go dark by themselves.** Set **Turn the racks off after (seconds)** in the
 integration's options, for example `120`, and the racks are dark until something asks for them:
@@ -736,10 +775,11 @@ Wine Rack 1: 14x13
 Wine Rack 2: 7x7
 ```
 
-Each rack then gets two sensors on the CellarTracker device: **`<rack> grid`**, the string its
-LED node paints, and **`<rack> bottles off the rack`**, bottles filed at that rack in a bin no LED
-will ever show, with a `bottles` attribute listing each one's wine, vintage and bin. Both update
-with every sync. A cellar without LEDs leaves the field empty and gets neither.
+Each rack then gets three sensors on the CellarTracker device: **`<rack> grid`**, the string its
+LED node paints; **`<rack> bottles off the rack`**, bottles filed at that rack in a bin no LED
+will ever show, with a `bottles` attribute listing each one's wine, vintage and bin; and
+**`<rack> lighting`**, what the rack is showing ([see above](#what-a-rack-is-showing)). A cellar
+without LEDs leaves the field empty and gets none of them.
 
 The name before the colon must be the `Location` your bottles are filed under in CellarTracker —
 open a bottle in the dashboard to see it. Case and extra spaces do not matter (`rack 1` finds
@@ -848,12 +888,13 @@ row colours or brightness by hand in Home Assistant:
 | A board reconnects or reboots | It is told it is under manual control again and is not repainted. |
 | A firmware update | The rack still goes dark, then stays as it was. |
 | The rack's controls script | Refused, with a message in the log. Turn manual control off first. |
-| A dashboard search, chip, locate or overview | **Returns the rack to Automatic**, then shows what you asked for. |
+| A dashboard search, chip, locate, overview or `turn_off_racks` | **Returns the rack to Automatic**, then shows what you asked for. |
 
 Turning the switch off repaints the rack with the picture it should be showing now (the overview,
 a search highlight still on screen, or dark if the racks were turned off), at full brightness, so
 a row you dimmed or recoloured by hand is reset. The switch's `changed_by` attribute says what
-last moved it (`switched by hand`, `dashboard search`, `dashboard locate`, `dashboard overview`),
+last moved it (`switched by hand`, `dashboard search`, `dashboard locate`, `dashboard overview`,
+`dashboard lights off`),
 and the integration logs every return to Automatic, so a rack that went back to its colours
 because someone used the dashboard can be explained.
 

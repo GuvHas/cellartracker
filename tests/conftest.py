@@ -287,6 +287,7 @@ class SensorEntityDescription(EntityDescription):
     """Stub of homeassistant.components.sensor.SensorEntityDescription."""
 
     native_unit_of_measurement: str | None = None
+    options: list[str] | None = None
     state_class: object = None
     suggested_display_precision: int | None = None
 
@@ -310,6 +311,7 @@ class DeviceInfo(dict):
 
 # Attached after definition: the helpers.entity stub is registered above.
 sys.modules["homeassistant.helpers.entity"].EntityDescription = EntityDescription
+
 
 class FakeDeviceRegistry:
     """Stub of the device registry: ``devices`` keyed by device id, as upstream.
@@ -592,6 +594,7 @@ class SensorEntity:
     _attr_icon = None
     _attr_name = None
     _attr_native_unit_of_measurement = None
+    _attr_options = None
     _attr_state_class = None
     _attr_translation_key = None
     _attr_translation_placeholders = None
@@ -633,6 +636,10 @@ class SensorEntity:
     @property
     def native_unit_of_measurement(self):
         return self._described("native_unit_of_measurement")
+
+    @property
+    def options(self):
+        return self._described("options")
 
     @property
     def state_class(self):
@@ -684,7 +691,9 @@ class CoordinatorEntity(typing.Generic[_CoordinatorT]):  # noqa: UP046
 _module(
     "homeassistant.components.sensor",
     SensorEntity=SensorEntity,
-    SensorDeviceClass=types.SimpleNamespace(MONETARY="monetary", TIMESTAMP="timestamp"),
+    SensorDeviceClass=types.SimpleNamespace(
+        ENUM="enum", MONETARY="monetary", TIMESTAMP="timestamp"
+    ),
     SensorEntityDescription=SensorEntityDescription,
     SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement", TOTAL="total"),
 )
