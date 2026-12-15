@@ -862,8 +862,10 @@ def test_every_call_goes_to_every_board_on_the_rack():
     def check(node: object, in_loop: bool) -> None:
         if isinstance(node, dict):
             if "repeat" in node:
-                assert node["repeat"]["for_each"] == "{{ node_names }}"
-                check(node["repeat"]["sequence"], True)
+                # A loop over the boards; any other loop (the recovery's
+                # attempts) does not change whether a call is inside one.
+                looped = in_loop or node["repeat"].get("for_each") == "{{ node_names }}"
+                check(node["repeat"]["sequence"], looped)
                 return
             if isinstance(node.get("action"), str) and node["action"].startswith("esphome."):
                 assert in_loop, node["action"]
@@ -1088,58 +1090,9 @@ def test_each_rack_answers_only_events_for_its_own_location():
     assert PAINT["variables"]["rack_location"] == "{{ state_attr(grid_sensor, 'location') }}"
 
 
-def _repaint_picture() -> str:
-    default = PAINT["actions"][0]["default"]
-    return default[0]["variables"]["picture"]
-
-
-def _render_picture(showing, trigger_id="synced", kept=None, grid="NNA.R") -> str:
-    """The default branch's picture, rendered the way Home Assistant would,
-    with its ``match`` test."""
-    jinja2 = pytest.importorskip("jinja2")
-    env = jinja2.Environment()
-    env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
-    attrs = {"showing": showing, "highlight_grid": kept}
-    return (
-        env.from_string(_repaint_picture())
-        .render(
-            state_attr=lambda entity, name: attrs[name],
-            states=lambda entity: grid,
-            grid_sensor="x",
-            trigger={"id": trigger_id},
-        )
-        .strip()
-    )
-
-
-def test_a_background_repaint_only_ever_paints_over_the_overview():
-    """A sync, a grid change or a board coming back must not light a rack that
-    went dark, nor wipe a highlight someone is looking at."""
-    for trigger_id in ("synced", "grid", "reconnected"):
-        assert _render_picture("overview", trigger_id) == "NNA.R"
-        assert _render_picture(None, trigger_id) == "NNA.R", "before 'showing' existed"
-        assert _render_picture("off", trigger_id, kept="R....") == ""
-    for trigger_id in ("synced", "grid"):
-        assert _render_picture("highlight", trigger_id, kept="R....") == ""
-
-
-def test_a_board_back_during_a_highlight_gets_the_highlight():
-    """Rack 1 is two boards. One rebooting during a highlight used to stay dark,
-    because the repaint refused to wipe the highlight, while the other half
-    kept showing it. It now gets the highlight's own grid back."""
-    assert _render_picture("highlight", "reconnected", kept="R....") == "R...."
-
-
-def test_a_kept_highlight_that_does_not_fit_the_rack_sends_nothing():
-    for kept in (None, "", "R...", "R.....", "R..x."):
-        assert _render_picture("highlight", "reconnected", kept=kept) == "", kept
-
-
-def test_nothing_is_sent_when_there_is_no_picture():
-    default = PAINT["actions"][0]["default"]
-    assert default[1] == {"condition": "template", "value_template": "{{ picture | length > 0 }}"}
-    (call,) = _calls({"sequence": default})
-    assert call["data"]["grid"] == "{{ picture }}"
+# The background repaint, a board coming back during a highlight or while the
+# racks are dark, and a kept picture that does not fit the rack are run, not
+# read: tests/test_rack_blueprints_run.py and tests/test_rack_recovery.py.
 
 
 def test_the_showing_attribute_changing_is_not_a_reason_to_repaint():
@@ -1155,9 +1108,10 @@ def test_the_showing_values_the_blueprint_checks_are_the_integrations():
 
     from cellar_tracker.rack_lights import Showing
 
-    (listed,) = re.findall(r"not in \[([^\]]*)\]", _repaint_picture())
-    quoted = set(re.findall(r"'(\w+)'", listed))
-    assert quoted == set(get_args(Showing)) - {"overview"}
+    text = PAINT_FILE.read_text()
+    quoted = set(re.findall(r"showing[^\n]*?'(\w+)'", text)) - {"showing"}
+    assert quoted, "the blueprint no longer reads showing"
+    assert quoted <= set(get_args(Showing))
 
 
 def test_walking_in_asks_for_the_overview_only_if_the_racks_are_dark():

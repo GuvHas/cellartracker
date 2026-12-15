@@ -91,6 +91,9 @@ class Board:
     name: str
     light: str
     available: bool = True
+    # A board Home Assistant shows as available can still refuse actions for
+    # a moment while its API connection settles: calls before this time fail.
+    accepts_from: float = 0.0
 
 
 @dataclass
@@ -172,7 +175,7 @@ class World:
             )
             if board is None:
                 raise ServiceError(f"Action {action} not found")
-            delivered = board.available
+            delivered = board.available and self.now >= board.accepts_from
         record = Call(action, data, self.now, delivered)
         self.calls.append(record)
         if not delivered:
@@ -228,6 +231,7 @@ def make_env(world: World) -> jinja2.Environment:
         isinstance(value, str) and re.search(pattern, value) is not None
     )
     env.tests["list"] = lambda value: isinstance(value, list)
+    env.tests["is_state"] = lambda entity_id, state: world.state(entity_id) == state
     env.globals.update(
         states=world.state,
         state_attr=world.attr,

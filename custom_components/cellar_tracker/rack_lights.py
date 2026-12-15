@@ -1,20 +1,35 @@
-"""What the LED racks are showing, as far as the integration has asked.
+"""What the LED racks should be showing, as far as the integration has asked.
 
 The integration never talks to the boards, so this is what it last asked them
-to show, not a reading from them. It is enough for the one question the rack
-automations need answered: may a sync, a grid change or a board coming back
-repaint the overview, or would that light a rack that is meant to be dark or
-wipe a highlight someone is looking at?
+to show, not a reading from them. It answers the questions the paint
+automation has to answer without the integration's help:
 
-``overview``  - every rack shows the cellar; background repaints are welcome.
-``highlight`` - the dashboard asked for a filter or a search; leave it alone.
-``off``       - the racks went dark after being left alone; keep them dark.
+* May a sync, a grid change or a board coming back repaint the overview, or
+  would that light a rack that is meant to be dark or wipe a highlight someone
+  is looking at? (``showing``)
+* What should a board that has just come back show? (``picture`` and
+  ``locator``: the picture under it and the bin lit on top, if any)
+* Is a request it is about to send still the newest for that rack?
+  (``revision``)
+* Is the rack under manual control, so nothing in the background may touch
+  it? (``manual``)
 
-For a highlight it also keeps the grid each rack was sent. A board that
-reboots in the middle of one comes back dark, and the paint automation needs
-the picture to put back on it: not the overview, which would replace the
-highlight on one half of a rack, and not nothing, which would leave that half
-dark while the other half still shows it.
+``showing`` is shared by every rack, because the dashboard's requests and the
+idle timer are: ``overview`` - every rack shows the cellar; ``highlight`` - a
+filter or a search; ``off`` - the racks went dark after being left alone. For a
+highlight it also keeps the grid each rack was sent.
+
+The rest is per rack, by Location. ``revision`` goes up whenever what that rack
+should show changes, and every event the integration fires for a rack carries
+the revision it was fired at; the paint automation sends nothing for an event
+whose revision is no longer the rack's, because a newer request has replaced
+it. ``locator`` is the bin a locate lit and until when, kept so a board that
+reboots in the middle of the hold gets it back with the time it has left.
+
+``manual`` is the rack's Manual control switch. While it is on, nothing the
+integration does in the background paints that rack - not a sync, not the idle
+timer, not a board coming back - and anything the user asks for from the
+dashboard first turns it off again. ``manual_changed_by`` says which.
 
 The racks start dark when they are set to turn off by themselves, and on the
 overview otherwise, which is how they behaved before there was a choice.
@@ -22,21 +37,54 @@ overview otherwise, which is how they behaved before there was a choice.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Literal
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Literal
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import DOMAIN
+from .racks import Rack, location_key
 
 Showing = Literal["overview", "highlight", "off"]
 
-# Sent whenever `showing` changes, so the grid sensors can say so.
+# Sent whenever anything here changes, so the grid sensors and the Manual
+# control switches can say so.
 SIGNAL_RACK_LIGHTS = f"{DOMAIN}_rack_lights"
 
 _SHOWING = f"{DOMAIN}_rack_lights_showing"
 _HIGHLIGHT = f"{DOMAIN}_rack_lights_highlight"
+_RACKS = f"{DOMAIN}_rack_lights_racks"
+
+
+@dataclass(frozen=True)
+class Locator:
+    """A bin a locate lit, and until when; ``until`` None holds it."""
+
+    bin: str
+    until: datetime | None
+
+
+@dataclass
+class _RackLights:
+    revision: int = 0
+    locator: Locator | None = None
+    manual: bool = False
+    manual_changed_by: str | None = None
+
+
+def _rack(hass: HomeAssistant, location: str) -> _RackLights:
+    racks: dict[str, _RackLights] = hass.data.setdefault(_RACKS, {})
+    return racks.setdefault(location_key(location), _RackLights())
+
+
+def _changed(hass: HomeAssistant) -> None:
+    async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
+
+
+# --- Shared by every rack ----------------------------------------------------
 
 
 def showing(hass: HomeAssistant, idle_off: int) -> Showing:
@@ -56,15 +104,115 @@ def highlight_grid(hass: HomeAssistant, location: str) -> str | None:
 
 
 def set_showing(
-    hass: HomeAssistant, value: Showing, highlight: Mapping[str, str] | None = None
+    hass: HomeAssistant,
+    value: Showing,
+    highlight: Mapping[str, str] | None = None,
+    painted: Iterable[str] = (),
 ) -> None:
     """Record what the racks were asked to show.
 
     ``highlight`` is the grid each rack was sent, by Location; it is kept only
-    while ``value`` is ``highlight``.
+    while ``value`` is ``highlight``. ``painted`` are the racks the request is
+    about to repaint: each gets a new revision and loses its locator, because
+    the picture they are sent replaces both.
     """
     grids = dict(highlight or {}) if value == "highlight" else {}
-    if hass.data.get(_SHOWING) != value or (hass.data.get(_HIGHLIGHT) or {}) != grids:
-        hass.data[_SHOWING] = value
-        hass.data[_HIGHLIGHT] = grids
-        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
+    changed = hass.data.get(_SHOWING) != value or (hass.data.get(_HIGHLIGHT) or {}) != grids
+    hass.data[_SHOWING] = value
+    hass.data[_HIGHLIGHT] = grids
+    for location in painted:
+        rack = _rack(hass, location)
+        rack.revision += 1
+        rack.locator = None
+        changed = True
+    if changed:
+        _changed(hass)
+
+
+# --- Per rack ----------------------------------------------------------------
+
+
+def revision(hass: HomeAssistant, location: str) -> int:
+    """The rack's revision: the newest request for it carries this number."""
+    return _rack(hass, location).revision
+
+
+def set_locator(
+    hass: HomeAssistant, location: str, bin_id: str, seconds: int, now: datetime
+) -> int:
+    """Record a locate on this rack and return its new revision."""
+    rack = _rack(hass, location)
+    rack.locator = Locator(bin_id, None if seconds <= 0 else now + timedelta(seconds=seconds))
+    rack.revision += 1
+    _changed(hass)
+    return rack.revision
+
+
+def locator(hass: HomeAssistant, location: str, now: datetime) -> Locator | None:
+    """The bin lit on this rack now, or None, including when its hold is over."""
+    current = _rack(hass, location).locator
+    if current is None or (current.until is not None and current.until <= now):
+        return None
+    return current
+
+
+def manual(hass: HomeAssistant, location: str) -> bool:
+    """Whether the rack's Manual control switch is on."""
+    return _rack(hass, location).manual
+
+
+def manual_changed_by(hass: HomeAssistant, location: str) -> str | None:
+    """What last turned the rack's Manual control on or off."""
+    return _rack(hass, location).manual_changed_by
+
+
+def set_manual(hass: HomeAssistant, location: str, value: bool, changed_by: str) -> bool:
+    """Turn the rack's Manual control on or off; True when that changed it.
+
+    Either way the rack gets a new revision, so nothing sent before the change
+    is sent after it, and a running locator is forgotten: the integration no
+    longer asks for it.
+    """
+    rack = _rack(hass, location)
+    if rack.manual == value:
+        return False
+    rack.manual = value
+    rack.manual_changed_by = changed_by
+    rack.locator = None
+    rack.revision += 1
+    _changed(hass)
+    return True
+
+
+def picture(hass: HomeAssistant, location: str, overview: str, cells: int, idle_off: int) -> str:
+    """The grid a board of this rack should hold now, under any locator."""
+    now_showing = showing(hass, idle_off)
+    if now_showing == "off":
+        return "." * cells
+    if now_showing == "highlight":
+        kept = highlight_grid(hass, location)
+        if kept is not None and len(kept) == cells:
+            return kept
+    return overview
+
+
+def rack_attributes(
+    hass: HomeAssistant, rack: Rack, overview: str | None, idle_off: int, now: datetime
+) -> dict[str, Any]:
+    """What a rack's grid sensor says about its lights, for the paint automation."""
+    current = locator(hass, rack.location, now)
+    return {
+        "showing": showing(hass, idle_off),
+        "highlight_grid": highlight_grid(hass, rack.location),
+        "picture": None
+        if overview is None
+        else picture(hass, rack.location, overview, rack.cells, idle_off),
+        "locator": None
+        if current is None
+        else {
+            "bin": current.bin,
+            "until": None if current.until is None else current.until.isoformat(),
+        },
+        "manual": manual(hass, rack.location),
+        "revision": revision(hass, rack.location),
+    }

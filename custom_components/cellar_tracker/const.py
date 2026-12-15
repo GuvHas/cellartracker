@@ -44,6 +44,9 @@ EVENT_INVENTORY_CHANGED = "cellartracker_inventory_changed"
 # wine_rack_paint.yaml) decides how. Every event names its rack by Location.
 EVENT_RACK_PAINT = "cellartracker_rack_paint"
 EVENT_RACK_LOCATE = "cellartracker_rack_locate"
+# A rack's Manual control switch was turned on: its boards are to leave their
+# strands alone. (Turning it off is a paint event: the picture comes back.)
+EVENT_RACK_MANUAL = "cellartracker_rack_manual"
 
 # How long a highlight from the dashboard stays before the overview comes back,
 # and how long a located bin stays lit. The second matches the node's own

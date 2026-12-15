@@ -155,3 +155,77 @@ def test_the_controls_scripts_off_is_one_clear_all_per_board():
         return w
 
     assert run(scenario()).actions() == per_board("clear_all")
+
+
+# =============================================================================
+# Background repaints, and requests that a newer one has replaced
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("showing", "sent"),
+    [("overview", True), (None, True), ("highlight", False), ("off", False)],
+)
+def test_a_sync_repaints_only_over_the_overview(showing, sent):
+    """A sync must not light a rack that went dark, nor wipe a highlight
+    someone is looking at. Before ``showing`` existed it always repainted."""
+
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, showing=showing)
+        automation = paint(w)
+        await automation.state_change(SYNC_SENSOR, "before", "after")
+        await automation.state_change(GRID_SENSOR, "before", "after")
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == (per_board("light_rack") * 2 if sent else [])
+
+
+def test_a_request_a_newer_one_has_replaced_sends_nothing():
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, revision=7)
+        automation = paint(w)
+        event = {"location": LOCATION, "grid": HIGHLIGHT, "highlight": True}
+        await automation.event("cellartracker_rack_paint", {**event, "revision": 6})
+        await automation.event(
+            "cellartracker_rack_locate", {"location": LOCATION, "bin": "A1", "seconds": 5,
+                                          "revision": 6}
+        )
+        await automation.settle()
+        assert w.actions() == []
+        await automation.event("cellartracker_rack_paint", {**event, "revision": 7})
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == per_board("replace_rack")
+
+
+@pytest.mark.parametrize("picture", ["R" * (CELLS - 1), "X" * CELLS, 42])
+def test_a_board_coming_back_is_sent_no_picture_that_does_not_fit(picture):
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, picture=picture, revision=1)
+        automation = paint(w)
+        w.board_available(NODES[0], False)
+        await automation.state_change(LIGHTS[0], "on", "unavailable")
+        w.board_available(NODES[0], True)
+        await automation.state_change(LIGHTS[0], "unavailable", "off")
+        await w.advance(30)
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == []
+
+
+def test_a_bin_that_is_not_a_bin_is_not_sent():
+    async def scenario():
+        w = world()
+        automation = paint(w)
+        for bad in ("A1; drop", "AA1", "1A", 7):
+            await automation.event("cellartracker_rack_locate", {"location": LOCATION, "bin": bad})
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == []
