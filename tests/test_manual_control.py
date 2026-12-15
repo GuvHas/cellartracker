@@ -176,11 +176,13 @@ def test_a_locate_that_ends_manual_control_carries_the_picture_to_put_under_it()
     assert located["picture"] == coordinator.data["racks"]["Cellar"]["grid"]
 
 
-def test_a_locate_on_an_automatic_rack_carries_no_picture():
-    hass, _, _, _ = make()
+def test_a_locate_on_an_automatic_rack_carries_the_picture_under_it_too():
+    """Its revision makes a paint not yet delivered stale, so the picture that
+    paint carried has to come with the locate."""
+    hass, coordinator, _, _ = make()
     call(hass, "locate_bottle", {"location": "Cellar", "bin": "A1"})
     (located,) = [d for k, d in hass.bus.events if k == "cellartracker_rack_locate"]
-    assert "picture" not in located
+    assert located["picture"] == coordinator.data["racks"]["Cellar"]["grid"]
 
 
 def test_it_comes_back_on_after_a_restart_without_telling_the_boards():

@@ -443,11 +443,12 @@ def async_setup_services(hass: HomeAssistant) -> None:
             "seconds": hold,
             "revision": set_locator(hass, rack.location, canonical, hold, dt_util.utcnow()),
         }
-        # A rack under Manual control was sent no background repaints, so the
-        # picture under the locator is out of date: the event carries the one
-        # to put there first.
+        # The event carries the picture that goes under the locator. A rack
+        # leaving Manual control was sent no background repaints, and the new
+        # revision makes any paint not yet delivered (a search a moment ago)
+        # stale, so a board cannot be trusted to hold it already.
         grid = _overview_grid(coordinator, rack)
-        if left_manual and grid is not None:
+        if grid is not None:
             located["picture"] = picture(
                 hass, rack.location, grid, rack.cells, coordinator.racks_idle_off
             )

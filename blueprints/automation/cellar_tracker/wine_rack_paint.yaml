@@ -166,9 +166,10 @@ actions:
                         {{ trigger.event.data.revision is not defined
                            or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
                   then:
-                    # A rack coming off Manual control has an out-of-date
-                    # picture under the locator: the event carries the one
-                    # to store first, for when the hold runs out.
+                    # The picture that goes under the locator, stored first
+                    # for when the hold runs out. A paint the locate made
+                    # stale (a search a moment ago, or one held back under
+                    # Manual control) never reached the board.
                     - if:
                         - condition: template
                           value_template: >-
@@ -270,7 +271,6 @@ actions:
                     sequence:
                       - variables:
                           sent_revision: "{{ state_attr(grid_sensor, 'revision') }}"
-                          showing: "{{ state_attr(grid_sensor, 'showing') }}"
                           picture: "{{ state_attr(grid_sensor, 'picture') or states(grid_sensor) }}"
                           locator: "{{ state_attr(grid_sensor, 'locator') }}"
                           # Seconds the locator has left, 0 for one held
@@ -302,21 +302,35 @@ actions:
                                   continue_on_error: true
                                   data:
                                     manual: true
-                            # light_rack, never replace_rack: it leaves a
-                            # board that did not reboot exactly as it was,
-                            # running locator included.
+                            # With a locator running, light_rack: it leaves
+                            # a board that did not reboot exactly as it was,
+                            # and light_bin below ends its manual flag.
+                            # Without one, replace_rack: a board that only
+                            # lost its connection may have missed the rack
+                            # going back to Automatic (or a locator ending),
+                            # and replace_rack puts both right. A rack that
+                            # is off gets an all-dark picture.
                             - if:
                                 - condition: template
                                   value_template: >-
-                                    {{ not manual and showing != 'off'
+                                    {{ not manual
                                        and picture is string
                                        and picture | length == states(grid_sensor) | length
                                        and picture is match('^[.NARUP]*$') }}
                               then:
-                                - action: "esphome.{{ repeat.item }}_light_rack"
-                                  continue_on_error: true
-                                  data:
-                                    grid: "{{ picture }}"
+                                - if:
+                                    - condition: template
+                                      value_template: "{{ locator_left | int(-1) >= 0 }}"
+                                  then:
+                                    - action: "esphome.{{ repeat.item }}_light_rack"
+                                      continue_on_error: true
+                                      data:
+                                        grid: "{{ picture }}"
+                                  else:
+                                    - action: "esphome.{{ repeat.item }}_replace_rack"
+                                      continue_on_error: true
+                                      data:
+                                        grid: "{{ picture }}"
                             # The locator running when the board went away,
                             # with the time it has left; 0 holds it.
                             - if:

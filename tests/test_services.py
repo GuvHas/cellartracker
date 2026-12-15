@@ -407,7 +407,13 @@ def events(hass, event_type):
 def test_locate_names_the_rack_and_the_bin(racked):
     call(racked, "locate_bottle", {"location": " Cellar ", "bin": " B2 "})
     assert events(racked, "cellartracker_rack_locate") == [
-        {"location": "Cellar", "bin": "B2", "seconds": 120, "revision": 1}
+        {
+            "location": "Cellar",
+            "bin": "B2",
+            "seconds": 120,
+            "revision": 1,
+            "picture": racked.data[DOMAIN]["a"].data["racks"]["Cellar"]["grid"],
+        }
     ]
 
 

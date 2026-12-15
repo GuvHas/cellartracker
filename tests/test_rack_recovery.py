@@ -166,10 +166,16 @@ class Cellar:
             if event_type.startswith("cellartracker_rack_"):
                 await self.automation.event(event_type, data)
 
-    async def reboot(self, node: str, *, back_after: float, accepts_after: float = 0.0) -> None:
-        """A board drops off and comes back `back_after` seconds later."""
+    async def reboot(
+        self, node: str, *, back_after: float, accepts_after: float = 0.0, keeps_state: bool = False
+    ) -> None:
+        """A board drops off and comes back `back_after` seconds later.
+
+        keeps_state: only its connection dropped; it did not restart, so it
+        still has what it was showing (and its manual flag)."""
         board = self.world.boards[node]
-        self.boards[node].reboot()
+        if not keeps_state:
+            self.boards[node].reboot()
         self.world.board_available(node, False)
         await self.automation.state_change(board.light, "on", "unavailable")
         await self.world.advance(back_after)
@@ -350,8 +356,8 @@ def test_a_board_back_while_the_racks_are_dark_stays_dark():
 def test_a_healthy_board_is_not_disturbed_by_its_neighbours_recovery():
     """Recovery goes to every board on the rack (Home Assistant does not say
     which node a light belongs to), so what it sends must leave a board that
-    never rebooted exactly as it was: light_rack keeps a locator, and nothing
-    that clears or replaces is sent."""
+    never rebooted exactly as it was: while a locator runs, light_rack keeps
+    it, and nothing that clears or replaces is sent."""
 
     async def steps(c: Cellar):
         await c.act("locate_bottle", {"location": LOCATION, "bin": "A1", "seconds": 0})
@@ -517,3 +523,52 @@ def test_a_request_from_before_manual_control_is_not_sent_after_it():
     sent = [x.action.split("_", 1)[1] for x in c.world.calls if x.delivered]
     assert "replace_rack" not in sent
     assert all(c.boards[n].manual for n in NODES)
+
+
+# =============================================================================
+# Codex review on PR 52
+# =============================================================================
+
+
+def test_a_board_that_missed_the_return_to_automatic_is_put_back_in_automatic():
+    """The board lost Home Assistant without restarting, and manual control was
+    switched off while it was away: it never heard. Coming back, it must leave
+    manual control too, or it ignores every picture from then on."""
+
+    async def steps(c: Cellar):
+        node = "winerack1bled"
+        board = c.world.boards[node]
+        c.world.board_available(node, False)
+        await c.automation.state_change(board.light, "on", "unavailable")
+        c.coordinator.data["racks"][LOCATION]["grid"] = "U" * CELLS
+        await c.switch.async_turn_off()
+        await c.deliver_events()
+        assert c.boards[node].manual, "the board was away and should have missed it"
+        await c.world.advance(10)
+        c.world.board_available(node, True)
+        await c.automation.state_change(board.light, "unavailable", "off")
+
+    c = manual_scenario(steps)
+    for node in NODES:
+        assert not c.boards[node].manual, node
+        assert c.boards[node].cells == "U" * CELLS, node
+
+
+def test_a_locate_right_after_a_search_keeps_the_search_under_the_locator():
+    """The locate makes the search's request stale before a board got it, so
+    the locate itself has to carry the picture that goes under the bin."""
+
+    async def steps(c: Cellar):
+        await c.act("show_overview")
+        await c.hass.services.async_call(DOMAIN, "highlight_bottles", {"bottles": ["u2"]})
+        await c.hass.services.async_call(
+            DOMAIN, "locate_bottle", {"location": LOCATION, "bin": "H2", "seconds": 30}
+        )
+        await c.deliver_events()
+
+    c = scenario(steps)
+    wanted = c.world.attr(GRID_SENSOR, "picture")
+    assert wanted != c.overview
+    for node in NODES:
+        assert c.boards[node].locator == "H2", node
+        assert c.boards[node].cells == wanted, f"{node} would fall back to the overview"
