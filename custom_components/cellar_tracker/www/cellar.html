@@ -1268,8 +1268,10 @@
     const MAP_ZOOM_KEY = 'cellartracker_map_zoom';
     const zoomStored = remembered(MAP_ZOOM_KEY);
     let mapZoom = zoomStored === null ? (window.innerWidth || 1024) < 600 : zoomStored === 'zoom';
-    // The bin last scrolled to, so a poll does not pull the map back to it.
-    let mapScrolledTo = null;
+    // Each rack's located bin as last seen on the map, so a poll does not
+    // pull the map back to a bin it has already been to, and a new locate
+    // on one rack is told apart from one still running on another.
+    let mapScrolledTo = {};
     // The bin last tapped on the map, kept across redraws.
     let mapPick = null;
     // The bin to hand focus back to after a redraw, and its new button.
@@ -1857,25 +1859,35 @@
     let mapCells = [];
     let mapGrids = {};
 
-    // Mark the located bin on the map as it stands, in words too. A newly
-    // located bin on a zoomed rack is scrolled into view, once: a poll that
-    // finds the same bin leaves the map where you put it.
+    // Mark the located bin on the map as it stands, in words too. On a
+    // zoomed map, a bin newly located on a rack is scrolled into view, once:
+    // a poll that finds the same bins leaves the map where you put it, and a
+    // locate still running on another rack does not compete with the new one.
     function markLocated() {
         const lit = locatedBins();
         locatedButton = null;
+        let newlyLocated = null;
         mapCells.forEach(({ shape, cell, button }) => {
-            const located = (lit[locationKey(shape.location)] || null) === cell.bin;
+            const key = locationKey(shape.location);
+            const located = (lit[key] || null) === cell.bin;
             button.classList.toggle('located', located);
             button.setAttribute('aria-label', cellLabel(shape, cell, located));
             button.title = cellLabel(shape, cell, located);
-            if (located) locatedButton = button;
+            if (!located) return;
+            locatedButton = button;
+            if (!newlyLocated && mapScrolledTo[key] !== cell.bin) newlyLocated = button;
         });
-        const target = locatedButton ? locatedKey : null;
-        if (target && target !== mapScrolledTo && mapZoom
-                && typeof locatedButton.scrollIntoView === 'function') {
-            locatedButton.scrollIntoView({ block: 'nearest', inline: 'center' });
+        if (newlyLocated && mapZoom && typeof newlyLocated.scrollIntoView === 'function') {
+            newlyLocated.scrollIntoView({ block: 'nearest', inline: 'center' });
         }
-        mapScrolledTo = target;
+        // Only racks on the map have been seen: a locate on a rack left out
+        // of the map is still new when that rack is chosen.
+        const seen = {};
+        mapCells.forEach(({ shape }) => {
+            const key = locationKey(shape.location);
+            if (key in lit) seen[key] = lit[key];
+        });
+        mapScrolledTo = seen;
     }
 
     function renderMap() {
@@ -1948,7 +1960,7 @@
     function setZoom(on) {
         mapZoom = Boolean(on);
         remember(MAP_ZOOM_KEY, mapZoom ? 'zoom' : 'fit');
-        mapScrolledTo = null;
+        mapScrolledTo = {};
         renderMap();
     }
 

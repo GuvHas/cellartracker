@@ -835,3 +835,92 @@ def test_a_newly_located_bin_still_scrolls_into_view_on_the_zoomed_map():
         + f"lightingIs({json.dumps([status('Rack 1', 'locate', bin='A1')])});\n"
         + check("scrolled === null", "the same located bin pulled the map back")
     )
+
+
+# --------------------------------------------------------------------------
+# Locators on both racks: the map goes to the one that just changed
+# --------------------------------------------------------------------------
+SCROLLS = """
+const scrolledTo = [];
+function watchScrolls() {
+    [0, 1].forEach((i) => rackGrid(i).children.forEach((button) => {
+        button.scrollIntoView = () => scrolledTo.push(button.title.split(':')[0]);
+    }));
+}
+"""
+
+
+def test_a_new_locate_on_rack_1_is_scrolled_to_while_rack_2_keeps_its_own():
+    rack_2_only = [status("Rack 1", "overview"), status("Rack 2", "locate", bin="A1")]
+    both = [status("Rack 1", "locate", bin="C4"), status("Rack 2", "locate", bin="A1")]
+    page(
+        MAP
+        + LIT_ROW
+        + SCROLLS
+        + "mapOpen = true; setZoom(true); watchScrolls();\n"
+        + f"lightingIs({json.dumps(rack_2_only)});\n"
+        + equals("scrolledTo", ["Rack 2 A1"], "rack 2's locate was not scrolled to")
+        + f"lightingIs({json.dumps(both)});\n"
+        + equals(
+            "scrolledTo",
+            ["Rack 2 A1", "Rack 1 C4"],
+            "the map went to rack 2 instead of rack 1's new locate",
+        )
+        + check("cellButton(0, 'C4').classList.contains('located')", "C4 is not marked")
+        + check("cellButton(1, 'A1').classList.contains('located')", "rack 2's A1 lost its mark")
+    )
+
+
+def test_a_new_locate_on_rack_2_is_scrolled_to_while_rack_1_keeps_its_own():
+    rack_1_only = [status("Rack 1", "locate", bin="C4"), status("Rack 2", "overview")]
+    both = [status("Rack 1", "locate", bin="C4"), status("Rack 2", "locate", bin="A2")]
+    page(
+        MAP
+        + LIT_ROW
+        + SCROLLS
+        + "mapOpen = true; setZoom(true); watchScrolls();\n"
+        + f"lightingIs({json.dumps(rack_1_only)});\n"
+        + f"lightingIs({json.dumps(both)});\n"
+        + equals("scrolledTo", ["Rack 1 C4", "Rack 2 A2"], "the map did not go to rack 2")
+        + "lightingIs("
+        + json.dumps(both)
+        + ");\n"
+        + equals("scrolledTo", ["Rack 1 C4", "Rack 2 A2"], "an unchanged poll moved the map")
+    )
+
+
+def test_a_locator_ending_on_one_rack_does_not_pull_the_map_to_the_other():
+    both = [status("Rack 1", "locate", bin="C4"), status("Rack 2", "locate", bin="A1")]
+    rack_1_ends = [status("Rack 1", "overview"), status("Rack 2", "locate", bin="A1")]
+    page(
+        MAP
+        + LIT_ROW
+        + SCROLLS
+        + "mapOpen = true; setZoom(true); watchScrolls();\n"
+        + f"lightingIs({json.dumps(both)});\n"
+        + "scrolledTo.length = 0;\n"
+        + f"lightingIs({json.dumps(rack_1_ends)});\n"
+        + equals("scrolledTo", [], "an ending locator scrolled the map to the other rack")
+    )
+
+
+def test_a_locate_on_a_rack_left_off_the_map_is_scrolled_to_when_it_is_chosen():
+    both = [status("Rack 1", "locate", bin="C4"), status("Rack 2", "locate", bin="A1")]
+    page(
+        MAP
+        + LIT_ROW
+        + "const scrolled = [];\n"
+        + "const make = document.createElement;\n"
+        + "document.createElement = (tag) => {\n"
+        + "    const el = make(tag);\n"
+        + "    el.scrollIntoView = () => scrolled.push(String(el.title).split(':')[0]);\n"
+        + "    return el;\n"
+        + "};\n"
+        + "mapOpen = true; setZoom(true); chooseMapRack('Rack 1');\n"
+        + f"lightingIs({json.dumps(both)});\n"
+        + equals("scrolled", ["Rack 1 C4"], "rack 1's locate was not scrolled to")
+        + "chooseMapRack('Rack 2');\n"
+        + equals("scrolled", ["Rack 1 C4", "Rack 2 A1"], "rack 2's locate counted as seen")
+        + "chooseMapRack('Rack 2');\n"
+        + equals("scrolled", ["Rack 1 C4", "Rack 2 A1"], "a redraw went back to it")
+    )
