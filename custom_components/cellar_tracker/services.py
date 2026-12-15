@@ -434,7 +434,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             _keep_lit(hass, coordinator)
         else:
             _keep_restore_off_a_locator(hass, hold)
-        left_manual = _back_to_automatic(hass, rack, BY_LOCATE)
+        _back_to_automatic(hass, rack, BY_LOCATE)
         # The bin as the boards' parser reads it best, however it was written.
         canonical = f"{ROW_LETTERS[cell[0]]}{cell[1] + 1}"
         located = {
