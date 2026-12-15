@@ -41,6 +41,12 @@ CPP_BLOCKS = (
     "accept_grid",
     "take_picture",
     "hands_off",
+    "strand_effect",
+    "pulse_target",
+    "pulse_level",
+    "pulse_colour",
+    "paint_pulse",
+    "start_locate",
 )
 
 

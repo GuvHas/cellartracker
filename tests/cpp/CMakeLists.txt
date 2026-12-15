@@ -45,7 +45,13 @@ foreach(RACK 1a 1b 2)
     ${OUT_DIR}/strand_command.inc
     ${OUT_DIR}/accept_grid.inc
     ${OUT_DIR}/take_picture.inc
-    ${OUT_DIR}/hands_off.inc)
+    ${OUT_DIR}/hands_off.inc
+    ${OUT_DIR}/strand_effect.inc
+    ${OUT_DIR}/pulse_target.inc
+    ${OUT_DIR}/pulse_level.inc
+    ${OUT_DIR}/pulse_colour.inc
+    ${OUT_DIR}/paint_pulse.inc
+    ${OUT_DIR}/start_locate.inc)
   add_custom_command(
     OUTPUT ${OUTS}
     COMMAND ${Python3_EXECUTABLE}
