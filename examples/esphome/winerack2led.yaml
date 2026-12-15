@@ -293,7 +293,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.38"
+    version: "0.0.39"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -339,6 +339,10 @@ esp32:
 logger:
 
 api:
+  # Keep the picture when Home Assistant is away. ESPHome's default reboots
+  # a node after 15 minutes with no API client, and a reboot comes back
+  # dark. Wi-Fi keeps its own reboot_timeout for a network that is gone.
+  reboot_timeout: 0s
   # Counted for the diagnostics below.
   on_client_disconnected:
     - lambda: 'id(api_drops) += 1;'
@@ -413,36 +417,42 @@ api:
         b: int
         seconds: int
       then:
-        - lambda: |-
-            ${parse_bin_id}
-            int col = 0, row = 0;
-            if (!parse_bin_id(bin_id.c_str(), &col, &row)) {
-              ESP_LOGW("winerack", "light_bin: '%s' is not a bin id", bin_id.c_str());
-              return;
-            }
-            const int kRow = row;
-            ${row_extent}
-            ${bin_first_led}
-            if (bin_first_led(col, kFirstA, kBinsA, kFirstB, kBinsB, nullptr) < 0) {
-              ESP_LOGW("winerack", "light_bin: '%s' is not a bin in this rack", bin_id.c_str());
-              return;
-            }
-            ${locate_colour}
-            const Color colour = locate_colour(r, g, b);
-            id(locate_cell) = row * ${rack_cols} + col;
-            id(locate_r) = colour.r;
-            id(locate_g) = colour.g;
-            id(locate_b) = colour.b;
-        - script.execute: render
+        # Everything hangs off the check: a bin id that is refused changes
+        # nothing, not the picture and not a running locator's hold.
         - if:
             condition:
-              lambda: 'return seconds > 0;'
+              lambda: |-
+                ${parse_bin_id}
+                int col = 0, row = 0;
+                if (!parse_bin_id(bin_id.c_str(), &col, &row)) {
+                  ESP_LOGW("winerack", "light_bin: '%s' is not a bin id", bin_id.c_str());
+                  return false;
+                }
+                const int kRow = row;
+                ${row_extent}
+                ${bin_first_led}
+                if (bin_first_led(col, kFirstA, kBinsA, kFirstB, kBinsB, nullptr) < 0) {
+                  ESP_LOGW("winerack", "light_bin: '%s' is not a bin in this rack", bin_id.c_str());
+                  return false;
+                }
+                ${locate_colour}
+                const Color colour = locate_colour(r, g, b);
+                id(locate_cell) = row * ${rack_cols} + col;
+                id(locate_r) = colour.r;
+                id(locate_g) = colour.g;
+                id(locate_b) = colour.b;
+                return true;
             then:
-              - script.execute:
-                  id: hold_locator
-                  duration: !lambda 'return seconds;'
-            else:
-              - script.stop: hold_locator
+              - script.execute: render
+              - if:
+                  condition:
+                    lambda: 'return seconds > 0;'
+                  then:
+                    - script.execute:
+                        id: hold_locator
+                        duration: !lambda 'return seconds;'
+                  else:
+                    - script.stop: hold_locator
 
     - action: clear_all
       then:

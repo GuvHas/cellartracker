@@ -325,7 +325,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.38"
+    version: "0.0.39"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -370,6 +370,10 @@ esp32:
 logger:
 
 api:
+  # Keep the picture when Home Assistant is away. ESPHome's default reboots
+  # a node after 15 minutes with no API client, and a reboot comes back
+  # dark. Wi-Fi keeps its own reboot_timeout for a network that is gone.
+  reboot_timeout: 0s
   # Counted for the diagnostics below.
   on_client_disconnected:
     - lambda: 'id(api_drops) += 1;'
@@ -463,48 +467,54 @@ api:
         b: int
         seconds: int
       then:
-        - lambda: |-
-            // "A2", "a-2" and "A 02" all mean the same bin; anything that is
-            // not a row letter followed by digits is refused. Tested in
-            // tests/cpp rather than trusted - the same characters, compiled.
-            ${parse_bin_id}
-            int col = 0, row = 0;
-            if (!parse_bin_id(bin_id.c_str(), &col, &row)) {
-              ESP_LOGW("winerack", "light_bin: '%s' is not a bin id", bin_id.c_str());
-              return;
-            }
-            if (row < 0 || row >= ${rack_rows} || col < 0 || col >= ${rack_cols}) {
-              ESP_LOGW("winerack", "light_bin: '%s' is outside this rack", bin_id.c_str());
-              return;
-            }
-            // Inside the envelope but not a bin the rack actually has - only
-            // possible if rack_table is given a gap again. Worth saying out loud,
-            // because the locator will simply light nothing. Only the half
-            // that owns the row says it, so the log is not doubled.
-            const int kRow = row;
-            ${row_extent}
-            ${bin_first_led}
-            const bool mine = row >= ${node_first_row} && row < ${node_first_row} + ${node_rows};
-            if (mine && bin_first_led(col, kFirstA, kBinsA, kFirstB, kBinsB, nullptr) < 0) {
-              ESP_LOGI("winerack", "light_bin: '%s' is a bin this rack no longer has",
-                       bin_id.c_str());
-            }
-            ${locate_colour}
-            const Color colour = locate_colour(r, g, b);
-            id(locate_cell) = row * ${rack_cols} + col;
-            id(locate_r) = colour.r;
-            id(locate_g) = colour.g;
-            id(locate_b) = colour.b;
-        - script.execute: render
+        # Everything hangs off the check: a bin id that is refused changes
+        # nothing, not the picture and not a running locator's hold.
         - if:
             condition:
-              lambda: 'return seconds > 0;'
+              lambda: |-
+                // "A2", "a-2" and "A 02" all mean the same bin; anything that is
+                // not a row letter followed by digits is refused. Tested in
+                // tests/cpp rather than trusted - the same characters, compiled.
+                ${parse_bin_id}
+                int col = 0, row = 0;
+                if (!parse_bin_id(bin_id.c_str(), &col, &row)) {
+                  ESP_LOGW("winerack", "light_bin: '%s' is not a bin id", bin_id.c_str());
+                  return false;
+                }
+                if (row < 0 || row >= ${rack_rows} || col < 0 || col >= ${rack_cols}) {
+                  ESP_LOGW("winerack", "light_bin: '%s' is outside this rack", bin_id.c_str());
+                  return false;
+                }
+                // Inside the envelope but not a bin the rack actually has - only
+                // possible if rack_table is given a gap again. Worth saying out loud,
+                // because the locator will simply light nothing. Only the half
+                // that owns the row says it, so the log is not doubled.
+                const int kRow = row;
+                ${row_extent}
+                ${bin_first_led}
+                const bool mine = row >= ${node_first_row} && row < ${node_first_row} + ${node_rows};
+                if (mine && bin_first_led(col, kFirstA, kBinsA, kFirstB, kBinsB, nullptr) < 0) {
+                  ESP_LOGI("winerack", "light_bin: '%s' is a bin this rack no longer has",
+                           bin_id.c_str());
+                }
+                ${locate_colour}
+                const Color colour = locate_colour(r, g, b);
+                id(locate_cell) = row * ${rack_cols} + col;
+                id(locate_r) = colour.r;
+                id(locate_g) = colour.g;
+                id(locate_b) = colour.b;
+                return true;
             then:
-              - script.execute:
-                  id: hold_locator
-                  duration: !lambda 'return seconds;'
-            else:
-              - script.stop: hold_locator
+              - script.execute: render
+              - if:
+                  condition:
+                    lambda: 'return seconds > 0;'
+                  then:
+                    - script.execute:
+                        id: hold_locator
+                        duration: !lambda 'return seconds;'
+                  else:
+                    - script.stop: hold_locator
 
     # --- Everything off ---------------------------------------------------
     - action: clear_all
@@ -656,7 +666,7 @@ globals:
     restore_value: false
 
   - id: cell_rgb
-    type: uint8_t[507] # rack_cells * 3
+    type: uint8_t[546] # rack_cells * 3
     restore_value: false
 
   # The cell the locator is showing, or -1 when it is not showing one.

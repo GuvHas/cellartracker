@@ -79,7 +79,7 @@ most of the LED controllers on the market.
 |---|---|---|
 | **WS2815** strip, 12 V, 60 LEDs/m | **5 × 5 m reels** | 21.9 m used. Confirm `DI` *and* `BI` pads on the listing, and that it cuts at every LED |
 | **Mean Well XLG-200-12** (plain, **not** `-A`) | 1 | 12 V, 16 A, 192 W, IP67, ENEC + CB. Runs both racks at 63 % load |
-| **Lightish E8-WiFi Plus** | **3** | 8 buffered 5 V outputs each. 1 for rack 2, 2 for rack 1 (7 + 6) |
+| **Lightish E8-WiFi Plus** | **3** | 8 buffered 5 V outputs each. 1 for rack 2, 2 for rack 1 (7 + 7: rows A–G and H–N) |
 | **ROLANCHE 3-core 0.42 mm²** (red/black/yellow) | **7 × 5 m** | 2 reels for rack 2, 5 for rack 1's 14 feeds |
 | **Mini blade fuses, 2 A** | 21 + spares | Littelfuse `0287002.PXCN`. **Not** the 5 A supplied — see *Fusing* |
 | **Ferrules, 0.5 mm²** | 25 | Required: the cable is under the terminal's minimum — see *Terminations* |
@@ -320,8 +320,12 @@ With the shorter strands nothing clears at full white any more, and nothing need
 strand at full white is under the cable's rating. Full white is not a state the design
 produces — it only happens if someone selects effect "None" in Home Assistant and turns a row
 up — and all 21 strands at full white would ask **34 A** of a 16 A supply, which then current-
-limits and drops the lot. A 1 A fuse would catch rack 1's rows at full white
-while holding every designed state, but not rack 2's; that trade is listed under **OPEN**.
+limits and drops the lot. The row lights stay fully controllable from Home Assistant on
+purpose (decided 2026-12), so this is a state you can reach by hand: don't set every row to
+white at once. The rack's own palette tops out at 10.1 A for all three boards.
+
+A 1 A fuse would catch rack 1's rows at full white while holding every designed state, but not
+rack 2's; that trade is listed under **OPEN**.
 
 The holder takes normal, mini or low-profile mini blades; the board ships with **mini**
 (Littelfuse 287 series), so buy mini.

@@ -1,3 +1,4 @@
-# The ESPHome the example nodes are validated against in CI
-# (tests/test_esphome_config.py). Validation only: nothing is compiled.
+# The ESPHome the example nodes are checked against in CI: the esphome job
+# validates them (tests/test_esphome_config.py) and the firmware job compiles
+# each one with `esphome compile`.
 esphome==2026.11.2
