@@ -15,6 +15,7 @@ from .services import async_put_racks_out, async_setup_services
 from .views import (
     CellarTrackerDashboardView,
     CellarTrackerInventoryView,
+    CellarTrackerLightingView,
     CellarTrackerSettingsView,
 )
 
@@ -41,6 +42,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """
     hass.http.register_view(CellarTrackerInventoryView(hass))
     hass.http.register_view(CellarTrackerSettingsView(hass))
+    hass.http.register_view(CellarTrackerLightingView(hass))
     await _async_register_dashboard(hass)
     async_setup_services(hass)
     return True

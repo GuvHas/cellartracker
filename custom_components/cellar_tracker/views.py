@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.http import HomeAssistantView
 
 from .const import CURRENCY_SYMBOLS, DASHBOARD_URL, DEFAULT_CURRENCY, DOMAIN
+from .rack_status import lighting_status
 
 if TYPE_CHECKING:
     from .cellar_data import CellarTrackerConfigEntry, WineCellarData
@@ -155,6 +157,63 @@ class CellarTrackerSettingsView(_CellarTrackerView):
             },
             headers=PRIVATE_HEADERS,
         )
+
+
+class CellarTrackerLightingView(_CellarTrackerView):
+    """What each LED rack is showing, for the dashboard's lighting panel.
+
+    The same answer as each rack's lighting sensor (both come from
+    rack_status.py), plus ``seconds_left`` so the page counts a locate down
+    from Home Assistant's clock rather than the phone's, and the entity ids of
+    the rack's Manual control switch and lighting sensor. Those are looked up
+    in the entity registry by unique id, so a renamed entity is still found,
+    and are None when not registered.
+
+    Polled by the page while it is open: cheap, since nothing here walks the
+    cellar except the few bottles in a located bin.
+    """
+
+    url = "/api/cellartracker/lighting"
+    name = "api:cellartracker:lighting"
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Handle GET request for the racks' lighting."""
+        # Imported here: sensor.py imports the coordinator, which this module
+        # must not pull in at import time.
+        from .sensor import rack_slug
+
+        coordinator = self._coordinator(request)
+        if coordinator is None:
+            return web.json_response({"racks": []}, headers=PRIVATE_HEADERS)
+        entries: list[CellarTrackerConfigEntry] = self.hass.config_entries.async_entries(DOMAIN)
+        entry_id = next(
+            (e.entry_id for e in entries if getattr(e, "runtime_data", None) is coordinator), ""
+        )
+        registry = er.async_get(self.hass)
+        data = coordinator.data
+        states = {} if data is None else data.get("racks") or {}
+        racks = []
+        for rack in coordinator.racks:
+            slug = rack_slug(rack.location)
+            state = states.get(rack.location)
+            racks.append(
+                {
+                    **lighting_status(
+                        self.hass,
+                        rack,
+                        None if state is None else state["grid"],
+                        None if data is None else data["bottles"],
+                        coordinator.racks_idle_off,
+                    ),
+                    "manual_switch": registry.async_get_entity_id(
+                        "switch", DOMAIN, f"{entry_id}_rack_manual_control_{slug}"
+                    ),
+                    "lighting_sensor": registry.async_get_entity_id(
+                        "sensor", DOMAIN, f"{entry_id}_rack_lighting_{slug}"
+                    ),
+                }
+            )
+        return web.json_response({"racks": racks}, headers=PRIVATE_HEADERS)
 
 
 class CellarTrackerDashboardView(HomeAssistantView):

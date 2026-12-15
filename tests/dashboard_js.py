@@ -103,10 +103,26 @@ globalThis.sessionStorage = {
     getItem: () => null, setItem: () => {}, removeItem: () => {},
 };
 
+// What the page remembers between visits, seeded by the fixture and readable
+// by a test.
+const stored = Object.assign({}, fixture.storage || {});
+globalThis.localStorage = {
+    getItem: (key) => (key in stored ? stored[key] : null),
+    setItem: (key, value) => { stored[key] = String(value); },
+    removeItem: (key) => { delete stored[key]; },
+};
+
 globalThis.window = {
     location: { search: fixture.search || '', pathname: '/cellartracker/cellar.html' },
     history: { replaceState() {} },
-    parent: { document: { querySelector: () => null } },
+    // Home Assistant's own frame. Only its theme is modelled: the session
+    // lookup in the token tests has its own prelude.
+    parent: { document: { querySelector: (selector) => (
+        selector === 'home-assistant' && fixture.hassDark != null
+            ? { hass: { themes: { darkMode: fixture.hassDark } } }
+            : null
+    ) } },
+    innerWidth: fixture.width || 1024,
     matchMedia: () => ({ matches: false, addEventListener() {} }),
 };
 
@@ -118,6 +134,7 @@ globalThis.document = {
     createDocumentFragment: () => makeElement('#fragment'),
     addEventListener() {},
     body: makeElement('body'),
+    documentElement: makeElement('html'),
     // The legacy path, and the only one that works without a secure context.
     execCommand(command) {
         if (fixture.execCommand === false) return false;
@@ -162,12 +179,20 @@ if (clipboard !== 'missing' && !navigator.clipboard) {
 // Action calls are recorded, not answered from the fixture: what the page asks
 // Home Assistant to do is the thing under test.
 const posted = [];
+const fetched = [];
 globalThis.fetch = (url, options) => {
     const path = String(url);
+    if (!(options && options.method === 'POST')) fetched.push(path);
     if (options && options.method === 'POST') {
         posted.push({ url: path, body: JSON.parse(options.body), headers: options.headers });
         const ok = fixture.serviceOk !== false;
         return Promise.resolve({ ok, status: ok ? 200 : 400, json: async () => [] });
+    }
+    if (path.indexOf('/lighting') !== -1) {
+        if (!fixture.lighting) {
+            return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => fixture.lighting });
     }
     if (!fixture.wines) return Promise.resolve({ ok: false, status: 401, json: async () => ({}) });
     const body = path.indexOf('settings') !== -1
@@ -196,6 +221,10 @@ def run_js(
     racks=None,
     service_ok=True,
     rack_shapes=None,
+    lighting=None,
+    storage=None,
+    hass_dark=None,
+    width=None,
 ) -> str:
     """Load the page script, then run `checks`. Non-zero exit means a failure."""
     fixture = json.dumps(
@@ -207,6 +236,10 @@ def run_js(
             "racks": racks,
             "serviceOk": service_ok,
             "rackShapes": rack_shapes,
+            "lighting": lighting,
+            "storage": storage,
+            "hassDark": hass_dark,
+            "width": width,
         }
     )
     source = "\n".join(

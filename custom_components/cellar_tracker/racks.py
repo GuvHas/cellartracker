@@ -23,6 +23,7 @@ as off the rack instead of being silently dropped.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -204,7 +205,7 @@ def location_key(value: object) -> str:
     return " ".join(str(value or "").split()).casefold()
 
 
-def _at(bottle: dict[str, Any], rack: Rack) -> bool:
+def _at(bottle: Mapping[str, Any], rack: Rack) -> bool:
     return location_key(bottle.get("Location")) == location_key(rack.location)
 
 
@@ -228,8 +229,8 @@ def rack_grid(bottles: list[dict[str, Any]], rack: Rack, year: int) -> str:
 
 
 def bottles_in_bin(
-    bottles: list[dict[str, Any]], rack: Rack, cell: tuple[int, int]
-) -> list[dict[str, Any]]:
+    bottles: Sequence[Mapping[str, Any]], rack: Rack, cell: tuple[int, int]
+) -> list[Mapping[str, Any]]:
     """The bottles a rack lights at ``cell``, matched the way its grid is."""
     return [b for b in bottles if _at(b, rack) and parse_bin(b.get("Bin")) == cell]
 

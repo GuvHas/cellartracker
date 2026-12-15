@@ -475,6 +475,28 @@ _module(
 )
 
 
+class FakeEntityRegistry:
+    """Stub of the entity registry: entity ids by (domain, platform, unique id)."""
+
+    def __init__(self):
+        self._ids = {}
+
+    def add(self, domain, platform, unique_id, entity_id):
+        self._ids[(domain, platform, unique_id)] = entity_id
+
+    def async_get_entity_id(self, domain, platform, unique_id):
+        return self._ids.get((domain, platform, unique_id))
+
+
+def _entity_registry(hass):
+    if getattr(hass, "entity_registry", None) is None:
+        hass.entity_registry = FakeEntityRegistry()
+    return hass.entity_registry
+
+
+_module("homeassistant.helpers.entity_registry", async_get=_entity_registry)
+
+
 def _async_at_started(hass, at_start):
     """Stub of helpers.start.async_at_started: these hass doubles have started."""
     at_start(hass)
@@ -832,6 +854,7 @@ class ViewHass:
         self.services = FakeServices(self)
         self.bus = FakeBus()
         self.later = []
+        self.entity_registry = FakeEntityRegistry()
 
     async def async_add_executor_job(self, func, *args):
         return func(*args)
