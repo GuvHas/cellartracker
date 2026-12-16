@@ -9,16 +9,17 @@ from __future__ import annotations
 import pytest
 
 from cellar_tracker.power import (
+    Display,
     RackLoad,
     bin_first_led,
     effective_levels,
-    envelope,
     load_rows,
     locator_rows,
+    picture_of,
     picture_rows,
     row_leds,
     scale_channel,
-    transition_levels,
+    step_levels,
 )
 from cellar_tracker.racks import parse_racks
 
@@ -134,78 +135,101 @@ def halves(top, bottom):
     return top * (7 * 13) + bottom * (7 * 13)
 
 
+def lv(level, locate=100):
+    return (level, locate, AMBIENT)
+
+
+def amber(rack):
+    return RackLoad(rack, "U" * rack.cells, 100, None, 100)
+
+
+def dark(rack):
+    return RackLoad(rack, "." * rack.cells, 100, None, 100)
+
+
 def test_a_row_brightening_before_another_dims_is_counted():
     """Gustav's example: 1A dims while 1B brightens. The rack total stays
     the same, but row by row both can be bright at once."""
-    old = {"rack 1": picture_rows(RACK_1, halves("U", "."), 100, AMBIENT)}
-    new = {"rack 1": picture_rows(RACK_1, halves(".", "U"), 100, AMBIENT)}
-    assert sum(old["rack 1"]) == pytest.approx(sum(new["rack 1"]))
-    assert envelope(old, new) > sum(new["rack 1"]) + 7000
+    top = RackLoad(RACK_1, halves("U", "."), 100, None, 100)
+    bottom = RackLoad(RACK_1, halves(".", "U"), 100, None, 100)
+    display = Display(top, lv(100))
+    display.send_picture(bottom)
+    new = load_rows(bottom, 100, AMBIENT)
+    assert sum(display.rows()) > sum(new) + 7000
+    display.settled()
+    assert display.rows() == new
+
+
+def test_a_picture_lands_with_its_levels_or_any_still_on_the_way():
+    display = Display(dark(RACK_1), lv(100))
+    display.send_picture(amber(RACK_1))
+    # Sent with 100 % and nothing else on the way: 100 % only.
+    assert sum(display.rows()) == pytest.approx(sum(load_rows(amber(RACK_1), 100, AMBIENT)))
+    display.settled()
+    display.send_levels(lv(10))
+    display.send_picture(dark(RACK_1))
+    display.send_levels(lv(50))
+    # The amber picture may still show at 100 % (the dimming not landed yet)
+    # and a set_levels(10) still on its way may land on the dark one.
+    assert sum(display.rows()) == pytest.approx(sum(load_rows(amber(RACK_1), 100, AMBIENT)))
+    assert (picture_of(dark(RACK_1)), lv(10)) in display.states
+    display.settled()
+    assert sum(display.rows()) == pytest.approx(sum(load_rows(dark(RACK_1), 50, AMBIENT)))
 
 
 def test_a_transition_within_budget_goes_straight_to_the_target():
     loads = full_and_ambient()
-    target = {"rack 1": 66, "rack 2": 16}
-    shown = {key: load_rows(load, target[key], AMBIENT) for key, load in loads.items()}
-    assert transition_levels(loads, target, target, shown, AMBIENT, 14.0) == target
+    target = {"rack 1": lv(66), "rack 2": lv(16)}
+    displays = {key: Display(load, target[key]) for key, load in loads.items()}
+    assert step_levels(displays, loads, target, {}, 14.0) == (target, False)
 
 
 def test_a_rack_brightening_while_the_other_dims_goes_in_two_steps():
     """Rack 1 Night -> Full while rack 2 is at Full: the first step only
     dims, and nothing brightens until the second."""
-    loads = {
-        "rack 1": RackLoad(RACK_1, "U" * RACK_1.cells, 100, None, 100),
-        "rack 2": RackLoad(RACK_2, "U" * RACK_2.cells, 100, None, 100),
+    loads = {"rack 1": amber(RACK_1), "rack 2": amber(RACK_2)}
+    displays = {
+        "rack 1": Display(loads["rack 1"], lv(10)),
+        "rack 2": Display(loads["rack 2"], lv(100)),
     }
-    sent = {"rack 1": 10, "rack 2": 100}
-    shown = {key: load_rows(load, sent[key], AMBIENT) for key, load in loads.items()}
-    target = effective_levels(loads, AMBIENT, 14.0)
-    assert target["rack 1"] > 10 and target["rack 2"] < 100
-    first = transition_levels(loads, target, sent, shown, AMBIENT, 14.0)
-    assert first["rack 1"] <= 10
-    assert first["rack 2"] <= target["rack 2"]
-    rows = {key: load_rows(load, first[key], AMBIENT) for key, load in loads.items()}
-    assert envelope(shown, rows) <= 14000
+    levels = effective_levels(loads, AMBIENT, 14.0)
+    target = {key: lv(level) for key, level in levels.items()}
+    assert levels["rack 1"] > 10 and levels["rack 2"] < 100
+    first, _ = step_levels(displays, loads, target, {}, 14.0)
+    assert first["rack 1"][0] <= 10
+    assert first["rack 2"][0] <= levels["rack 2"]
+    for key in displays:
+        displays[key].send_levels(first[key])
+    assert sum(sum(d.rows()) for d in displays.values()) <= 14000
 
 
-def test_a_brighter_picture_at_the_same_level_is_stepped_too():
-    """An overview coming back after a highlight, while the other rack is lit."""
-    loads = {
-        "rack 1": RackLoad(RACK_1, "U" * RACK_1.cells, 100, None, 100),
-        "rack 2": RackLoad(RACK_2, "U" * RACK_2.cells, 100, None, 100),
+def test_a_new_picture_that_cannot_fit_yet_is_dimmed_or_waits():
+    """Gustav's: rack 1 amber at 76 %, rack 2 dark, a white locator on rack 2:
+    14.35 A if it landed while rack 1 still shows 76 %. It goes at a locator
+    brightness that fits (or waits), and reaches its own once rack 1 dimmed."""
+    loads = {"rack 1": amber(RACK_1), "rack 2": dark(RACK_2)}
+    displays = {
+        key: Display(load, lv(76 if key == "rack 1" else 100)) for key, load in loads.items()
     }
-    shown = {
-        "rack 1": picture_rows(RACK_1, "." * RACK_1.cells, 100, AMBIENT),
-        "rack 2": picture_rows(RACK_2, "U" * RACK_2.cells, 100, AMBIENT),
-    }
-    sent = {"rack 1": 100, "rack 2": 100}
-    target = effective_levels(loads, AMBIENT, 14.0)
-    first = transition_levels(loads, target, sent, shown, AMBIENT, 14.0)
-    rows = {key: load_rows(load, first[key], AMBIENT) for key, load in loads.items()}
-    assert envelope(shown, rows) <= 14000
+    located = RackLoad(RACK_2, "." * RACK_2.cells, 100, (0, 0), 100)
+    loads["rack 2"] = located
+    target = {"rack 1": lv(75), "rack 2": lv(100)}
+    first, with_picture = step_levels(displays, loads, target, {"rack 2": located}, 14.0)
+    assert first != target
+    for key in displays:
+        displays[key].send_levels(first[key])
+    if with_picture:
+        displays["rack 2"].send_picture(located)
+    assert sum(sum(d.rows()) for d in displays.values()) <= 14000
+    for display in displays.values():
+        display.settled()
+    pictures = {} if with_picture else {"rack 2": located}
+    second, with_picture = step_levels(displays, loads, target, pictures, 14.0)
+    assert with_picture or not pictures
 
 
-def test_levels_alone_cannot_brighten_the_picture_a_board_still_holds():
-    """Codex, PR #58: both racks full of amber fit at about 59 %. Turned off,
-    the target is 100 %, but set_levels may reach a board before the dark
-    picture does, and would light the old picture at 100 %."""
-    lit = {
-        "rack 1": RackLoad(RACK_1, "U" * RACK_1.cells, 100, None, 100),
-        "rack 2": RackLoad(RACK_2, "U" * RACK_2.cells, 100, None, 100),
-    }
-    sent = effective_levels(lit, AMBIENT, 14.0)
-    shown = {key: load_rows(load, sent[key], AMBIENT) for key, load in lit.items()}
-    dark = {
-        key: RackLoad(load.rack, "." * load.rack.cells, 100, None, 100) for key, load in lit.items()
-    }
-    target = effective_levels(dark, AMBIENT, 14.0)
-    assert target == {"rack 1": 100, "rack 2": 100}
-    retained = {key: [load] for key, load in lit.items()}
-    first = transition_levels(dark, target, sent, shown, AMBIENT, 14.0, retained=retained)
-    held = {key: load_rows(load, first[key], AMBIENT) for key, load in lit.items()}
-    assert sum(sum(rows) for rows in held.values()) <= 14000
-    assert first == sent
-    # Once the dark picture is what the boards hold, nothing stops 100 %.
-    settled = {key: [load] for key, load in dark.items()}
-    again = transition_levels(dark, target, first, shown, AMBIENT, 14.0, retained=settled)
-    assert again == target
+def test_racks_already_over_get_no_step_that_fits():
+    loads = {"rack 1": amber(RACK_1), "rack 2": amber(RACK_2)}
+    displays = {key: Display(load, lv(100)) for key, load in loads.items()}
+    target = {key: lv(59) for key in loads}
+    assert step_levels(displays, loads, target, {}, 14.0) is None

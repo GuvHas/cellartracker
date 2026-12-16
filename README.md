@@ -980,14 +980,18 @@ default, 87.5 % of the XLG-200-12's 16 A), every automatic rack is dimmed by the
 example Full on rack 1 (17.7 A) with Ambient on rack 2 (2.7 A) becomes 66 % and 16 % (13.8 A).
 The dashboard then shows *Effective 66 % · Power budget active* under the slider, and the lighting
 sensor `power_limited`. A located bin reserves the picture it goes back to, because the board
-brings that picture back by itself when the hold ends. Changes that would brighten one row before
-another dims go in two steps, first only down, then the rest two seconds later, worked out again
-from what is asked for then. New levels can reach a board before its new picture, so every picture
-sent until the racks settle stays reserved: after *Lights off* the levels rise only once the dark
-picture has had its two seconds, and a request in between starts the two seconds again. The same
-holds for levels: until the racks settle, every level each rack was sent stays reserved row by row,
-so a rack only brightens once the other's dimming has had its two seconds, whatever order the boards
-take the calls in. The estimated current shows that reservation while it lasts. Two seconds
+brings that picture back by itself when the hold ends.
+
+Changes go to the boards one call at a time, in any order, so until the racks settle (two seconds
+after the last change) a rack may show any picture it was sent since it last settled with any
+level sent since. The integration keeps all of them and costs every step against the worst mix of
+both racks, row by row: levels go first only down and the rest two seconds later; a new picture or
+locator that would not fit yet goes with a lower locator brightness, or waits for the other rack to
+dim (a newer request replaces one still waiting). A request in between starts the two seconds
+again rather than releasing what the boards may still show, and the estimated current shows that
+reservation while it lasts. A new style (Ambient picked or left) is sent the same way, as a paint
+that keeps a running locator. A sync's new grid is painted by the automation itself, so for it the
+levels can only follow. Two seconds
 is a schedule, not an acknowledgement: a board that was offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
 `estimate_complete: false` and the `manual_racks` while a rack is under Manual control, whose
 hand-set rows are unknown. It is an estimate: the fuses, the boards' current limits and measuring

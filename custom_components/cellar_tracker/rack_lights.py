@@ -228,6 +228,16 @@ def set_locator(
     return rack.revision
 
 
+def locator_ran_out(hass: HomeAssistant, location: str, now: datetime) -> bool:
+    """Whether the rack's last locator ended by its hold running out.
+
+    Rather than by a request replacing it: the board brings the picture
+    under it back by itself then.
+    """
+    current = _rack(hass, location).locator
+    return current is not None and current.until is not None and current.until <= now
+
+
 def locator(hass: HomeAssistant, location: str, now: datetime) -> Locator | None:
     """The bin lit on this rack now, or None, including when its hold is over."""
     current = _rack(hass, location).locator

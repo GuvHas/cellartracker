@@ -68,6 +68,7 @@ from .rack_lights import (
     showing,
     styled_overview,
 )
+from .rack_power import send_event
 from .rack_settings import async_store_lighting
 from .racks import ROW_LETTERS, Rack, location_key, parse_bin, rack_grid
 
@@ -317,12 +318,13 @@ async def async_change_rack_lighting(
 ) -> None:
     """Change the racks' brightness or preset, and keep it for the next start.
 
-    Nothing is painted and no revision changes: the boards scale what they
-    show when the grid sensor's ``levels`` change, and a new style changes its
-    ``overview``, which the paint automation puts on a rack showing the
-    overview. A rack under Manual control keeps it, and gets the new levels
-    when it goes back to Automatic. Raises ServiceValidationError for a
-    request that is refused, before any rack changes.
+    No revision changes: the boards scale what they show when the grid
+    sensor's ``levels`` change. A new style changes the picture of a rack
+    showing the overview (a locator on top of it included), which is sent as
+    a paint that keeps the locator, through the power budget like any other.
+    A rack under Manual control keeps it, and gets the new levels when it
+    goes back to Automatic. Raises ServiceValidationError for a request that
+    is refused, before any rack changes.
     """
     levels = coordinator.lighting_options.levels
     try:
@@ -342,18 +344,44 @@ async def async_change_rack_lighting(
             translation_key="lighting_refused",
             translation_placeholders={"reason": str(err)},
         ) from err
+    idle_off = coordinator.racks_idle_off
+
+    def pictures() -> dict[str, str]:
+        out = {}
+        for rack in _automatic_racks(hass, coordinator):
+            grid = _overview_grid(hass, coordinator, rack)
+            if grid is not None:
+                out[rack.location] = picture(hass, rack.location, grid, rack.cells, idle_off)
+        return out
+
+    before = pictures()
     await async_store_lighting(hass, changes)
+    for location, grid in pictures().items():
+        if before.get(location) not in (None, grid):
+            _fire_paint(hass, location, grid, False, keep_locator=True)
 
 
-def _fire_paint(hass: HomeAssistant, location: str, grid: str, highlight: bool) -> None:
-    """Ask a rack's automation to replace its picture, at its current revision."""
-    hass.bus.async_fire(
+def _fire_paint(
+    hass: HomeAssistant, location: str, grid: str, highlight: bool, *, keep_locator: bool = False
+) -> None:
+    """Ask a rack's automation to replace its picture, at its current revision.
+
+    ``keep_locator``: the same request in another style, under a locator that
+    keeps running (light_rack rather than replace_rack).
+
+    Through the power budget, which holds it back while the other racks
+    still have to dim for it.
+    """
+    send_event(
+        hass,
+        location,
         EVENT_RACK_PAINT,
         {
             "location": location,
             "grid": grid,
             "highlight": highlight,
             "revision": revision(hass, location),
+            "keep_locator": keep_locator,
         },
     )
 
@@ -628,7 +656,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             located["picture"] = picture(
                 hass, rack.location, grid, rack.cells, coordinator.racks_idle_off
             )
-        hass.bus.async_fire(EVENT_RACK_LOCATE, located)
+        send_event(hass, rack.location, EVENT_RACK_LOCATE, located)
 
     async def handle_highlight_bottles(call: ServiceCall) -> None:
         coordinator = _require_loaded(hass)[0]
@@ -680,12 +708,13 @@ def async_setup_services(hass: HomeAssistant) -> None:
             now = dt_util.utcnow()
             # A bin located on dark racks counts: someone is looking for it.
             idle_off = coordinator.racks_idle_off
-            # Each rack's own state: racks turned off one by one are dark
-            # although every rack was last asked for the overview.
-            lit = (
-                any(rack_showing(hass, r.location, idle_off) != "off" for r in coordinator.racks)
-                or hass.data.get(_RESTORE_TIMER) is not None
-                or any(locator(hass, rack.location, now) for rack in coordinator.racks)
+            # Each automatic rack's own state: racks turned off one by one
+            # are dark although every rack was last asked for the overview,
+            # and the idle timer still counting down for them is no sign of
+            # anything lit (it is cancelled below).
+            racks = _automatic_racks(hass, coordinator)
+            lit = any(rack_showing(hass, r.location, idle_off) != "off" for r in racks) or any(
+                locator(hass, rack.location, now) for rack in coordinator.racks
             )
             if lit:
                 # Someone is still there: keep what is showing a while longer.

@@ -129,8 +129,13 @@ def test_a_newer_request_replaces_a_waiting_second_step():
     run_later(hass)
     call(hass, {"location": "Rack 1", "preset": "full"})
     assert [t for t in hass.later if not t[2]], "no second step was scheduled"
+    first = [t for t in hass.later if not t[2]]
     call(hass, {"location": "Rack 1", "preset": "night"})
-    assert not [t for t in hass.later if not t[2]], "the old second step is still waiting"
+    # The old second step is cancelled; one settling step is left, which
+    # only ends the reservation of what the boards may still show.
+    assert all(t[2] for t in first), "the old second step is still waiting"
+    assert len([t for t in hass.later if not t[2]]) == 1
+    assert levels(hass, "Rack 1") == 10
     run_later(hass)
     assert levels(hass, "Rack 1") == 10
 
@@ -245,7 +250,7 @@ def test_a_removed_rack_is_forgotten():
     undo = async_setup_rack_power(hass, coordinator)
     _reload(hass, coordinator, undo, "Rack 2: 7x7")
     assert set(_power(hass).racks) == {"rack 2"}
-    assert set(_power(hass).retained) == {"rack 2"}
+    assert set(_power(hass).displays) == {"rack 2"}
 
 
 def test_an_ordinary_reload_keeps_the_reservation():
@@ -344,3 +349,24 @@ def test_the_racks_settle_to_the_target_after_the_last_change():
         run_later(hass)
     assert levels(hass, "Rack 1") == levels(hass, "Rack 2") == 59
     assert not [t for t in hass.later if not t[2]]
+
+
+def test_the_estimate_is_published_when_the_reservation_ends():
+    """P3 (Gustav's re-review of 7350454): Full to Night keeps the old draw
+    reserved for two seconds; when it ends, the sensor must hear of it even
+    though no level changes then."""
+    from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+    from cellar_tracker.rack_lights import SIGNAL_RACK_LIGHTS
+
+    hass, _ = make()
+    heard = []
+    async_dispatcher_connect(hass, SIGNAL_RACK_LIGHTS, lambda: heard.append(estimate(hass)["amps"]))
+    call(hass, {"preset": "night"})
+    assert heard and heard[-1] > 13.0  # reserved while the boards dim
+    revisions = (levels_revision(hass, "Rack 1"), levels_revision(hass, "Rack 2"))
+    heard.clear()
+    run_later(hass)
+    assert heard and heard[-1] < 4.0
+    # Nothing was sent to the boards for it.
+    assert (levels_revision(hass, "Rack 1"), levels_revision(hass, "Rack 2")) == revisions

@@ -308,13 +308,23 @@ def ambient_world() -> World:
 
 
 def test_a_new_style_repaints_the_overview_without_ending_a_locator():
-    """Ambient picked: the grid is unchanged, only the overview attribute."""
+    """Ambient picked: the integration sends the overview in the new style
+    through the power budget, as a paint that keeps a running locator."""
 
     async def scenario():
         w = world()
-        w.set_attr(GRID_SENSOR, overview=OVERVIEW)
+        w.set_attr(GRID_SENSOR, overview=AMBIENT, revision=3)
         automation = paint(w)
-        await automation.attribute_change(GRID_SENSOR, overview=AMBIENT)
+        await automation.event(
+            "cellartracker_rack_paint",
+            {
+                "location": LOCATION,
+                "grid": AMBIENT,
+                "highlight": False,
+                "revision": 3,
+                "keep_locator": True,
+            },
+        )
         await automation.settle()
         return w
 
@@ -323,10 +333,12 @@ def test_a_new_style_repaints_the_overview_without_ending_a_locator():
     assert all(data["grid"] == AMBIENT for _, data in w.sent())
 
 
-def test_a_new_style_leaves_a_highlight_alone():
+def test_a_new_style_alone_paints_nothing_by_itself():
+    """Only the integration's event paints it, so the budget sees it first."""
+
     async def scenario():
         w = world()
-        w.set_attr(GRID_SENSOR, overview=OVERVIEW, showing="highlight")
+        w.set_attr(GRID_SENSOR, overview=OVERVIEW)
         automation = paint(w)
         await automation.attribute_change(GRID_SENSOR, overview=AMBIENT)
         await automation.settle()

@@ -28,8 +28,8 @@ from conftest import FakeCoordinator, ViewHass
 NOW = datetime(2026, 12, 16, 12, tzinfo=UTC)
 
 
-def make():
-    coordinator = FakeCoordinator(racks="Rack 1: 14x13\nRack 2: 7x7")
+def make(idle_off=0):
+    coordinator = FakeCoordinator(racks="Rack 1: 14x13\nRack 2: 7x7", idle_off=idle_off)
     coordinator.lighting_options = LightingOptions(budget_a=14.0)
     for rack in coordinator.racks:
         coordinator.data["racks"][rack.location]["grid"] = "U" * rack.cells
@@ -154,9 +154,11 @@ def test_a_locator_colour_out_of_range_is_refused():
 # --- Gustav's re-review of 78140eb -------------------------------------------
 
 
-def test_a_wake_lights_racks_each_turned_off_on_its_own():
-    """P2: both racks off one by one is dark, so a door sensor lights them."""
-    hass, _ = make()
+@pytest.mark.parametrize("idle_off", [0, 120])
+def test_a_wake_lights_racks_each_turned_off_on_its_own(idle_off):
+    """P2: both racks off one by one is dark, so a door sensor lights them,
+    also while the idle timer counts down (Gustav's re-review of 7350454)."""
+    hass, _ = make(idle_off)
     call(hass, "show_overview")
     call(hass, "turn_off_racks", {"location": "Rack 1"})
     call(hass, "turn_off_racks", {"location": "Rack 2"})
@@ -219,3 +221,24 @@ def test_a_locator_keeps_its_colour_on_the_grid_sensor():
     grid = coordinator.data["racks"][rack.location]["grid"]
     attrs = rack_attributes(hass, rack, grid, 0, NOW)
     assert attrs["locator"]["colour"] == [0, 0, 255]
+
+
+@pytest.mark.parametrize("idle_off", [0, 120])
+def test_a_wake_with_a_locator_on_a_rack_turned_off_lights_nothing(idle_off):
+    hass, _ = make(idle_off)
+    call(hass, "show_overview")
+    call(hass, "turn_off_racks", {"location": "Rack 1"})
+    call(hass, "turn_off_racks", {"location": "Rack 2"})
+    call(hass, "locate_bottle", {"location": "Rack 2", "bin": "B3"})
+    hass.bus.events.clear()
+    call(hass, "show_overview", {"only_if_dark": True})
+    assert paints(hass) == []
+
+
+def test_a_wake_with_the_idle_timer_running_keeps_lit_racks_lit():
+    hass, _ = make(120)
+    call(hass, "show_overview")
+    call(hass, "turn_off_racks", {"location": "Rack 1"})
+    hass.bus.events.clear()
+    call(hass, "show_overview", {"only_if_dark": True})
+    assert paints(hass) == []

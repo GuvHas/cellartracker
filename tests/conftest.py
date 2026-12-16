@@ -985,6 +985,8 @@ class SetupHass:
         self.config_entries = _SetupEntries(unload_ok)
         self.services = FakeServices(self)
         self.bus = FakeBus()
+        # Timers async_call_later recorded (the power budget's settling).
+        self.later = []
 
     async def async_add_executor_job(self, func, *args):
         return func(*args)

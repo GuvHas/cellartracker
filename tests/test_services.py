@@ -462,6 +462,7 @@ def test_highlight_paints_only_the_chosen_bottles_on_every_rack(racked):
         "grid": "R..A",
         "highlight": True,
         "revision": 1,
+        "keep_locator": False,
     }
     # Nothing chosen in the fridge, so it goes dark rather than keeping colour.
     assert painted["Fridge"]["grid"] == "."

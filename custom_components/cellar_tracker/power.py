@@ -25,7 +25,7 @@ The rows are the rack's own: a bin is ``BIN_WIDTH_MM`` of strip at
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .racks import Rack
 
@@ -118,24 +118,6 @@ def total(rows_by_rack: Iterable[Rows]) -> float:
     return sum(sum(rows) for rows in rows_by_rack)
 
 
-def envelope(old: Mapping[str, Rows], new: Mapping[str, Rows]) -> float:
-    """The most the racks can draw on the way from ``old`` to ``new``.
-
-    Each row takes whichever is more, its old or its new current: the boards
-    and the strands on them change one at a time, in any order, so a row that
-    brightens may do so before another dims.
-    """
-    out = 0.0
-    for key, rows in new.items():
-        before = old.get(key)
-        # Rows for another shape of rack are not what the boards show now.
-        if before is None or len(before) != len(rows):
-            out += sum(rows)
-        else:
-            out += sum(reserve(before, rows))
-    return out
-
-
 @dataclass(frozen=True)
 class RackLoad:
     """What a rack is asked to show, for the estimate.
@@ -176,32 +158,6 @@ def _rows_at(
     return {key: load_rows(load, levels[key], ambient) for key, load in loads.items()}
 
 
-def held_rows(
-    loads: Mapping[str, RackLoad],
-    retained: Mapping[str, Sequence[RackLoad]] | None,
-    levels: Mapping[str, int],
-    ambient: Sequence[int],
-) -> dict[str, Rows]:
-    """Each rack's rows at ``levels``, on its new picture or any it may still hold.
-
-    A retained picture for another shape of rack (the rack line changed) is
-    not one the boards can show now, and is left out.
-    """
-    out = {}
-    for key, load in loads.items():
-        rows = load_rows(load, levels[key], ambient)
-        for old in () if retained is None else retained.get(key, ()):
-            if old.rack == load.rack and shown_alike(old) != shown_alike(load):
-                rows = reserve(rows, load_rows(old, levels[key], ambient))
-        out[key] = rows
-    return out
-
-
-def shown_alike(load: RackLoad) -> tuple[object, ...]:
-    """What a board shows of a load, whatever level it was asked for."""
-    return (load.rack, load.grid, load.locator, load.locator_level)
-
-
 def _largest_factor(fits: Callable[[float], bool], steps: int = 20) -> float:
     """The largest factor in [0, 1] that ``fits``, which only gets harder as it grows."""
     if fits(1.0):
@@ -232,47 +188,138 @@ def effective_levels(
     return _levels_at(loads, factor)
 
 
-def transition_levels(
+# --- What a rack's boards may be showing -------------------------------------
+
+#: A rack's levels as sent to its boards: overview %, locator %, Ambient's colour.
+Levels = tuple[int, int, tuple[int, int, int]]
+
+
+def picture_of(load: RackLoad) -> tuple[object, ...]:
+    """What a board shows of a load, whatever levels it was sent."""
+    return (load.rack, load.grid, load.locator)
+
+
+def shown_rows(load: RackLoad, levels: Levels) -> Rows:
+    """mA per row of ``load`` at ``levels``.
+
+    With a locator, the bin alone or the picture under it: the board brings
+    the picture back by itself when the hold runs out.
+    """
+    level, locate, ambient = levels
+    rows = picture_rows(load.rack, load.grid or "." * load.rack.cells, level, ambient)
+    if load.locator is not None:
+        rows = reserve(rows, locator_rows(load.rack, load.locator, locate))
+    return rows
+
+
+@dataclass
+class Display:
+    """Every picture-and-levels a rack's boards may show until they settle.
+
+    A picture reaches a board in one call with the levels current when it is
+    sent; but levels sent before it (set_levels) may still be on their way and
+    land after it, and levels sent later land on whatever the board shows.
+    So: a picture is costed with the levels sent since the rack last settled
+    and the current ones; new levels with every picture it may show. Once the
+    boards had time to take everything (``settled``), it shows the last.
+    """
+
+    last: RackLoad
+    levels: Levels
+    states: dict[tuple[object, ...], tuple[RackLoad, Levels]] = field(default_factory=dict)
+    in_flight: set[Levels] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        if not self.states:
+            self.states = {(picture_of(self.last), self.levels): (self.last, self.levels)}
+
+    def copy(self) -> Display:
+        return Display(self.last, self.levels, dict(self.states), set(self.in_flight))
+
+    def send_levels(self, levels: Levels) -> None:
+        if levels == self.levels:
+            return
+        for load, _ in list(self.states.values()):
+            self.states[(picture_of(load), levels)] = (load, levels)
+        self.in_flight.add(levels)
+        self.levels = levels
+
+    def send_picture(self, load: RackLoad) -> None:
+        if picture_of(load) == picture_of(self.last):
+            self.last = load
+            return
+        for levels in self.in_flight | {self.levels}:
+            self.states[(picture_of(load), levels)] = (load, levels)
+        self.last = load
+
+    def settled(self) -> None:
+        self.states = {(picture_of(self.last), self.levels): (self.last, self.levels)}
+        self.in_flight = set()
+
+    @property
+    def unsettled(self) -> bool:
+        return len(self.states) > 1 or bool(self.in_flight)
+
+    def rows(self) -> Rows:
+        return reserve(*(shown_rows(load, levels) for load, levels in self.states.values()))
+
+
+def display_rows(display: Display, levels: Levels, picture: RackLoad | None = None) -> Rows:
+    """The rack's reserved rows were ``levels`` sent now, with ``picture`` after them."""
+    trial = display.copy()
+    trial.send_levels(levels)
+    if picture is not None:
+        trial.send_picture(picture)
+    return trial.rows()
+
+
+def step_levels(
+    displays: Mapping[str, Display],
     loads: Mapping[str, RackLoad],
-    target: Mapping[str, int],
-    sent: Mapping[str, int],
-    shown: Mapping[str, Rows],
-    ambient: Sequence[int],
+    target: Mapping[str, Levels],
+    pictures: Mapping[str, RackLoad],
     budget_a: float,
-    retained: Mapping[str, Sequence[RackLoad]] | None = None,
-) -> dict[str, int]:
-    """The levels to send now on the way from ``shown`` to ``target``.
+) -> tuple[dict[str, Levels], bool] | None:
+    """The levels to send now on the way to ``target``, and whether ``pictures``
+    (new pictures to send right after) can go with them.
 
-    ``sent`` is each rack's level as last sent, ``shown`` what its rows were
-    estimated to draw then. ``retained`` are, by rack, the pictures and
-    locators the boards may still hold: new levels can reach a board before
-    its new picture does, so every step is costed on all of them and the new
-    one, row by row (``held_rows``).
-
-    ``target`` itself when the way there stays within budget row by row.
-    Otherwise a first step: every rack at no more than it shows now or its
-    target, lower still if a new picture needs it, so that this step's way
-    stays within budget. The caller sends the rest after the boards had time
-    to dim, and works it out again then.
+    ``target`` itself when that, with the new pictures, keeps every mix the
+    boards may show within budget. Otherwise each rack at no more than it was
+    sent and its target, times the largest common factor that fits. If even
+    1 % does not fit with the new pictures, they wait (False) and the levels
+    are worked out without them. None when not even that fits: the racks
+    are already over (a board left at its own 100 %), so the caller dims all
+    it can and sends no picture.
     """
     budget = budget_a * 1000
 
-    def rows(levels: Mapping[str, int]) -> dict[str, Rows]:
-        return held_rows(loads, retained, levels, ambient)
+    def cost(levels: Mapping[str, Levels], with_pictures: bool) -> float:
+        return sum(
+            sum(
+                display_rows(
+                    displays[key], levels[key], pictures.get(key) if with_pictures else None
+                )
+            )
+            for key in displays
+        )
 
-    if envelope(shown, rows(target)) <= budget:
-        return dict(target)
+    def at(factor: float) -> dict[str, Levels]:
+        out = {}
+        for key, load in loads.items():
+            level, locate, ambient = target[key]
+            if load.fixed is None:
+                now_level, now_locate, _ = displays[key].levels
+                level = max(1, int(min(now_level, level) * factor + 1e-9))
+                locate = max(1, int(min(now_locate, locate) * factor + 1e-9))
+            out[key] = (level, locate, ambient)
+        return out
 
-    def step(factor: float) -> dict[str, int]:
-        return {
-            key: load.fixed
-            if load.fixed is not None
-            else max(1, int(min(sent.get(key, target[key]), target[key]) * factor + 1e-9))
-            for key, load in loads.items()
-        }
+    for with_pictures in (True, False) if pictures else (False,):
+        if cost(target, with_pictures) <= budget:
+            return dict(target), with_pictures
+        if cost(at(0.0), with_pictures) <= budget:
+            def fits(factor: float, with_pictures: bool = with_pictures) -> bool:
+                return cost(at(factor), with_pictures) <= budget
 
-    factor = _largest_factor(
-        lambda f: envelope(shown, rows(step(f))) <= budget
-    )
-    return step(factor)
-
+            return at(_largest_factor(fits)), with_pictures
+    return None

@@ -10,19 +10,18 @@ The effective levels go to the boards through the grid sensor's ``levels``
 attribute, with their own ``revision``: a new level never makes a picture or a
 locator out of date, and a picture never makes levels out of date.
 
-When the way from what the racks show now to the new levels could pass the
-budget, row by row, the levels go in two steps: first only down, and two
-seconds later the rest, worked out again from whatever is asked for then.
-New levels can reach a board before its new picture does, so a step is
-costed on the new picture and every one sent since the racks last settled:
-turning a bright rack off keeps its levels until the dark picture has had its
-two seconds, and a request in between starts those two seconds again rather
-than releasing the bright picture early. A
-newer change replaces a second step still waiting. Two seconds is a
-schedule, not an acknowledgement: the integration cannot see whether a
-board took the first step (a board that is offline did not), so this is
-best effort until the boards report back (planned for 0.0.48). The
-boards' own per-strand current limit and the fuses stay the protection.
+Until the boards have had time to take everything sent (two seconds after the
+last change), a rack may show any picture sent since it last settled with any
+level sent since, in whatever order the calls land: power.Display keeps them
+all, and every step is costed against the worst mix of every rack. Levels
+then go in steps, first only down; a new picture or locator (an event to the
+rack's automation, ``send_event``) waits for the dimming when even 1 % on the
+other racks would not make room for it yet. A newer change restarts the two
+seconds rather than releasing what the boards may still show. Two seconds is
+a schedule, not an acknowledgement: the integration cannot see whether a
+board took a step (a board that is offline did not), so this is best effort
+until the boards report back (planned for 0.0.48). The boards' own
+per-strand current limit and the fuses stay the protection.
 """
 
 from __future__ import annotations
@@ -38,22 +37,15 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .lighting import LightingOptions
-from .power import (
-    RackLoad,
-    Rows,
-    effective_levels,
-    held_rows,
-    load_rows,
-    reserve,
-    shown_alike,
-    transition_levels,
-)
+from .power import Display, Levels, RackLoad, effective_levels, picture_of, step_levels
 from .rack_lights import (
     SIGNAL_RACK_LIGHTS,
     lighting,
     locator,
+    locator_ran_out,
     manual,
     picture,
+    revision,
     set_change_hook,
     styled_overview,
 )
@@ -71,18 +63,28 @@ class _Sent:
     locate: int = 100
     ambient: tuple[int, int, int] = (255, 140, 40)
     revision: int = 0
-    rows: Rows | None = None
+
+    @property
+    def levels(self) -> Levels:
+        return (self.level, self.locate, self.ambient)
 
 
 @dataclass
 class _Power:
     coordinator: Any = None
     racks: dict[str, _Sent] = field(default_factory=dict)
-    # By rack, every picture and locator sent since the racks last settled:
-    # any of them may still be on a board when new levels reach it first.
-    retained: dict[str, list[RackLoad]] = field(default_factory=dict)
+    # What each rack's boards may show until they settle.
+    displays: dict[str, Display] = field(default_factory=dict)
+    # What each rack was asked for at the last rebalance.
+    loads: dict[str, RackLoad] = field(default_factory=dict)
+    # Events held back until the racks have dimmed enough, the newest per
+    # rack, with what the rack was asked for when it was sent.
+    waiting: dict[str, tuple[str, dict[str, Any], RackLoad | None]] = field(default_factory=dict)
+    hold: bool = False
     cancel_step: Callable[[], None] | None = None
     busy: bool = False
+    # The estimate the sensors were last told about.
+    published: float | None = None
 
 
 def _power(hass: HomeAssistant) -> _Power:
@@ -152,112 +154,191 @@ def _loads(hass: HomeAssistant, coordinator: Any) -> dict[str, RackLoad]:
     return loads
 
 
-def rebalance(hass: HomeAssistant) -> None:
-    """Work the effective levels out again from everything asked for now."""
+def rebalance(hass: HomeAssistant, *, background: bool = False, settled: bool = False) -> None:
+    """Work the effective levels out again from everything asked for now.
+
+    ``background``: a change the boards get without an event (a sync's new
+    grid, which the rack's automation paints by itself), so it is on its way
+    already and only the levels can be adjusted for it.
+    """
     state = _power(hass)
     coordinator = state.coordinator
     if coordinator is None or state.busy:
         return
     state.busy = True
     try:
-        _rebalance(hass, state, coordinator)
+        _rebalance(hass, state, coordinator, background=background, settled=settled)
     finally:
         state.busy = False
 
 
 def _prune(state: _Power, coordinator: Any) -> None:
-    """Forget racks that are gone, and estimates made for another shape of rack.
+    """Forget racks that are gone, and what was kept for another shape of rack.
 
     Kept across an ordinary reload: the boards did not reload with it.
     """
     racks = {location_key(rack.location): rack for rack in getattr(coordinator, "racks", ())}
-    for key in [key for key in state.racks if key not in racks]:
-        del state.racks[key]
-    for key in [key for key in state.retained if key not in racks]:
-        del state.retained[key]
-    for key, sent in state.racks.items():
-        if sent.rows is not None and len(sent.rows) != racks[key].rows:
-            sent.rows = None
-    for key, kept in state.retained.items():
-        kept[:] = [load for load in kept if load.rack == racks[key]]
+    for table in (state.racks, state.displays, state.waiting, state.loads):
+        for key in [key for key in table if key not in racks]:
+            del table[key]
+    for key in [key for key, d in state.displays.items() if d.last.rack != racks[key]]:
+        del state.displays[key]
 
 
-def _retain(state: _Power, loads: dict[str, RackLoad]) -> bool:
-    """Add what is asked for now to what the boards may show; True while unsettled."""
-    unsettled = False
-    for key, load in loads.items():
-        kept = state.retained.setdefault(key, [])
-        kept[:] = [old for old in kept if shown_alike(old) != shown_alike(load)] + [load]
-        unsettled = unsettled or len(kept) > 1
-    return unsettled
+def _ends_by_itself(hass: HomeAssistant, old: RackLoad, new: RackLoad) -> bool:
+    """A locator's hold running out: the board brings the picture back itself.
 
-
-def _settled(state: _Power) -> None:
-    """The settling time passed: the boards show what was asked for last.
-
-    Each rack's reserved rows are worked out again from that alone.
+    Not one a request ended: that one stays until the request's paint lands.
     """
-    for kept in state.retained.values():
-        del kept[:-1]
-    for sent in state.racks.values():
-        sent.rows = None
+    return (
+        old.locator is not None
+        and new.locator is None
+        and old.grid == new.grid
+        and locator_ran_out(hass, new.rack.location, dt_util.utcnow())
+    )
 
 
-def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
+def _rebalance(
+    hass: HomeAssistant, state: _Power, coordinator: Any, *, background: bool, settled: bool
+) -> None:
     options = _options(coordinator)
     ambient = options.ambient_rgb
     _prune(state, coordinator)
     loads = _loads(hass, coordinator)
-    target = effective_levels(loads, ambient, options.budget_a)
+    state.loads = loads
+    target_level = effective_levels(loads, ambient, options.budget_a)
     sent = {key: state.racks.setdefault(key, _Sent()) for key in loads}
-    shown = {
-        key: s.rows if s.rows is not None else load_rows(loads[key], s.level, s.ambient)
-        for key, s in sent.items()
-    }
-    step = transition_levels(
-        loads,
-        target,
-        {key: s.level for key, s in sent.items()},
-        shown,
-        ambient,
-        options.budget_a,
-        retained=state.retained,
-    )
-    held = held_rows(loads, state.retained, step, ambient)
-    unsettled = _retain(state, loads)
-    changed = False
+    target: dict[str, Levels] = {}
     for key, load in loads.items():
+        # Under Manual control nothing is sent; the rack keeps what it has.
+        target[key] = (
+            sent[key].levels
+            if load.fixed is not None
+            else (target_level[key], load.locator_level, ambient)
+        )
+    pictures: dict[str, RackLoad] = {}
+    for key, load in loads.items():
+        display = state.displays.get(key)
+        if display is None:
+            # First sight of the rack: it shows what it is asked for, at the
+            # levels last sent (the boards' own 100 % after a start).
+            state.displays[key] = Display(load, sent[key].levels)
+        elif picture_of(display.last) != picture_of(load):
+            if (
+                background
+                or load.fixed is not None
+                or _ends_by_itself(hass, display.last, load)
+                or (settled and key not in state.waiting)
+            ):
+                display.send_picture(load)
+            else:
+                pictures[key] = load
+    result = step_levels(state.displays, loads, target, pictures, options.budget_a)
+    if result is None:
+        # Already over, every mix included (a board left at its own 100 %):
+        # dim everything that can be, and send no picture until it settles.
+        step = {
+            key: target[key] if load.fixed is not None else (1, 1, ambient)
+            for key, load in loads.items()
+        }
+        state.hold = True
+    else:
+        step, with_pictures = result
+        state.hold = bool(pictures) and not with_pictures
+    changed = False
+    for key in loads:
         record = sent[key]
-        payload = (step[key], load.locator_level, ambient)
-        if load.fixed is not None:
-            # Under Manual control nothing is sent; the rack keeps what it has.
-            payload = (record.level, record.locate, record.ambient)
-        if payload != (record.level, record.locate, record.ambient):
-            record.level, record.locate, record.ambient = payload
+        if step[key] != record.levels:
+            record.level, record.locate, record.ambient = step[key]
             record.revision += 1
+            state.displays[key].send_levels(step[key])
             changed = True
-        now_rows = held[key] if load.fixed is None else load_rows(load, record.level, ambient)
-        # Until the racks settle, a board may still show any level and
-        # picture it was sent since they last did: row by row, the most of
-        # them all stays reserved, so a level step taken in between is
-        # costed against all of them (Gustav's re-review of 78140eb).
-        record.rows = now_rows if record.rows is None else reserve(record.rows, now_rows)
-        unsettled = unsettled or record.rows != now_rows
+    if changed:
+        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
+    if not state.hold:
+        for key, (event_type, data, queued) in list(state.waiting.items()):
+            del state.waiting[key]
+            # One a newer request made stale is dropped here, as the rack's
+            # automation would drop it; so is one for a picture the rack is
+            # no longer asked for (a style changed back, a hold run out).
+            current = state.loads.get(key)
+            if (
+                data.get("revision") == revision(hass, data.get("location", ""))
+                and queued is not None
+                and current is not None
+                and picture_of(queued) == picture_of(current)
+            ):
+                _fire(hass, state, key, event_type, data)
+    _schedule_settle(hass, state, unsettled=step != target)
+    _publish(hass, state)
+
+
+def _fire(
+    hass: HomeAssistant, state: _Power, key: str, event_type: str, data: dict[str, Any]
+) -> None:
+    load = state.loads.get(key)
+    display = state.displays.get(key)
+    if load is not None and display is not None:
+        display.send_picture(load)
+    hass.bus.async_fire(event_type, data)
+
+
+def send_event(hass: HomeAssistant, location: str, event_type: str, data: dict[str, Any]) -> None:
+    """Fire an event that paints a rack, once the racks have room for it.
+
+    Held back (the newest per rack) while the other racks still have to dim
+    for it; the rack's automation drops one a newer request made stale.
+    """
+    state = _power(hass)
+    key = location_key(location)
+    if state.coordinator is None or key not in state.displays:
+        hass.bus.async_fire(event_type, data)
+        return
+    if state.hold:
+        state.waiting[key] = (event_type, data, state.loads.get(key))
+        _schedule_settle(hass, state, unsettled=True)
+        return
+    _fire(hass, state, key, event_type, data)
+    _schedule_settle(hass, state, unsettled=False)
+    _publish(hass, state)
+
+
+def _schedule_settle(hass: HomeAssistant, state: _Power, *, unsettled: bool) -> None:
+    """Two seconds after the last change, the boards show what they got last.
+
+    A newer change starts the two seconds again.
+    """
+    unsettled = (
+        unsettled
+        or state.hold
+        or bool(state.waiting)
+        or any(display.unsettled for display in state.displays.values())
+    )
     if state.cancel_step is not None:
         state.cancel_step()
         state.cancel_step = None
-    # A newer request does not end the settling: it starts it again, with
-    # every picture sent meanwhile still reserved.
-    if step != target or unsettled:
+    if not unsettled:
+        return
 
-        @callback
-        def second_step(_now: object) -> None:
-            state.cancel_step = None
-            _settled(state)
-            rebalance(hass)
+    @callback
+    def second_step(_now: object) -> None:
+        state.cancel_step = None
+        for display in state.displays.values():
+            display.settled()
+        rebalance(hass, settled=True)
 
-        state.cancel_step = async_call_later(hass, SETTLE_SECONDS, second_step)
-    if changed:
+    state.cancel_step = async_call_later(hass, SETTLE_SECONDS, second_step)
+
+
+def _amps(state: _Power) -> float:
+    return round(sum(sum(d.rows()) for d in state.displays.values()) / 1000, 2)
+
+
+def _publish(hass: HomeAssistant, state: _Power) -> None:
+    """Tell the sensors when the estimate moved, a reservation ending included."""
+    amps = _amps(state)
+    if amps != state.published:
+        state.published = amps
         async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
 
 
@@ -266,7 +347,6 @@ def estimate(hass: HomeAssistant) -> dict[str, Any]:
     state = _power(hass)
     coordinator = state.coordinator
     racks = [] if coordinator is None else list(coordinator.racks)
-    rows = [_sent(hass, rack.location).rows for rack in racks]
     manual_racks = [rack.location for rack in racks if manual(hass, rack.location)]
     limited = [
         rack.location
@@ -275,7 +355,8 @@ def estimate(hass: HomeAssistant) -> dict[str, Any]:
         and levels(hass, rack.location) < lighting(hass, rack.location).brightness
     ]
     return {
-        "amps": round(sum(sum(r) for r in rows if r is not None) / 1000, 2),
+        # Everything the boards may show until they settle, reserved.
+        "amps": _amps(state),
         "budget": _options(coordinator).budget_a,
         # Rows set by hand under Manual control are not the integration's
         # to know: their rack is counted as it was before.
@@ -294,7 +375,7 @@ def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[]
     remove_listener: Callable[[], None] | None = None
     add_listener = getattr(coordinator, "async_add_listener", None)
     if callable(add_listener):
-        remove_listener = add_listener(lambda: rebalance(hass))
+        remove_listener = add_listener(lambda: rebalance(hass, background=True))
     rebalance(hass)
 
     def undo() -> None:

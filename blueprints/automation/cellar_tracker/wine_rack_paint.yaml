@@ -122,13 +122,8 @@ triggers:
     entity_id: !input grid_sensor
     to: null
     id: grid
-  # The overview in the rack's style changing without the grid: Ambient
-  # picked or left. A state trigger ignores attribute-only changes, so this
-  # one watches that attribute alone.
-  - trigger: state
-    entity_id: !input grid_sensor
-    attribute: overview
-    id: grid
+  # A new style (Ambient picked or left) is not watched here: the
+  # integration sends it as a paint event, through the power budget.
   # New levels alone: a brightness, a locator brightness, Ambient's colour
   # or the power budget. Watched apart from the picture for the same reason.
   - trigger: state
@@ -253,7 +248,8 @@ actions:
                  and trigger.event.data.grid is match('^[.NARUPW]*$') }}
           # A highlight, an overview or the racks going dark, asked for on
           # purpose: replace_rack swaps the picture and ends a running locator
-          # in one call per board.
+          # in one call per board. The overview in a new style keeps the
+          # locator (keep_locator): light_rack.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
@@ -263,15 +259,29 @@ actions:
                         {{ trigger.event.data.revision is not defined
                            or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
                   then:
-                    - action: "esphome.{{ repeat.item }}_replace_rack_levels"
-                      continue_on_error: true
-                      data:
-                        grid: "{{ trigger.event.data.grid }}"
-                        level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
-                        locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
-                        ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
-                        ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
-                        ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
+                    - if:
+                        - condition: template
+                          value_template: "{{ trigger.event.data.keep_locator | default(false) is true }}"
+                      then:
+                        - action: "esphome.{{ repeat.item }}_light_rack_levels"
+                          continue_on_error: true
+                          data:
+                            grid: "{{ trigger.event.data.grid }}"
+                            level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                            locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                            ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                            ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                            ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
+                      else:
+                        - action: "esphome.{{ repeat.item }}_replace_rack_levels"
+                          continue_on_error: true
+                          data:
+                            grid: "{{ trigger.event.data.grid }}"
+                            level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                            locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                            ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                            ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                            ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
 
       - conditions:
           - condition: trigger

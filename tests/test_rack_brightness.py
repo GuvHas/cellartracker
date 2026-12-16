@@ -305,6 +305,7 @@ def test_the_levels_say_what_the_boards_should_scale_by():
 def test_a_highlight_in_ambient_keeps_its_drinking_window_colours():
     hass, coordinator = make()
     call(hass, {"location": "Cellar", "preset": "ambient"})
+    hass.bus.events.clear()
     asyncio.run(
         hass.services.async_call(DOMAIN, "highlight_bottles", {"bottles": ["u1"]})
     )
