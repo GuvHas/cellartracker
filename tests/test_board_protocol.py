@@ -648,6 +648,30 @@ def test_lost_probes_are_resent_at_a_bounded_rate():
     assert tracker.candidate("rack2")[1] == nonces[-1]
 
 
+def test_the_challenge_history_stays_bounded():
+    """Fresh challenges never repeat a recent one, and the tracker does not
+    remember every nonce it ever issued."""
+    tracker = ReportTracker(nonce=Nonces())
+    tracker.observe("rack2", _report(rack2()), now=0.0)
+    t = 0.0
+    while t < 100_000:
+        tracker.probes_due("rack2", t)
+        t += 5.0
+    assert tracker.remembered_nonces <= 256
+    assert tracker.candidate("rack2") is not None
+
+
+def test_a_fresh_challenge_skips_recent_ones():
+    values = iter([5, 5, 5, 6, 5, 7])
+    tracker = ReportTracker(nonce=lambda: next(values))
+    tracker.observe("rack2", _report(rack2()))
+    assert tracker.candidate("rack2")[1] == 5
+    tracker.observe("rack2", _report(rack2(boot=OTHER_BOOT)))
+    assert tracker.candidate("rack2")[1] == 6
+    tracker.observe("rack2", _report(rack2(boot=0x00C0FFEE)))
+    assert tracker.candidate("rack2")[1] == 7
+
+
 def test_no_probe_is_due_once_answered():
     tracker = ReportTracker(nonce=Nonces())
     board = rack2()

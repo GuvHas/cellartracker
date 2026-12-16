@@ -452,6 +452,8 @@ substitutions:
         v2_ok = false;
       int v2_col = 0, v2_row = 0;
       if (cmd.kind == kV2Locate) {
+        // parse_bin_id reads a C string: "A1\0junk" would pass as A1.
+        if (cmd.bin.find('\0') != std::string::npos) v2_ok = false;
         if (!parse_bin_id(cmd.bin.c_str(), &v2_col, &v2_row) || v2_row >= ${rack_rows} ||
             v2_col >= ${rack_cols} || cmd.seconds < 0)
           v2_ok = false;

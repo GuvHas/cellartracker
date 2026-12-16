@@ -274,6 +274,22 @@ TEST_SUITE("board protocol") {
     CHECK_FALSE(r2::publish(sim));
   }
 
+  TEST_CASE("a bin id with an embedded NUL is refused, not cut short") {
+    Sim sim;
+    r2::boot(sim, 0x8fa21c04u, 255, 140, 40);
+    V2Args w;
+    w.kind = 1;
+    w.boot = "8fa21c04";
+    w.pseq = 1;
+    w.lseq = 1;
+    w.grid = std::string(49, '.');
+    w.bin = std::string("A1\0bad", 6);
+    w.level = w.locate_level = 50;
+    w.amb_r = 1;
+    CHECK(r2::v2(sim, w) == 3);
+    CHECK(sim.pseq == 0);
+  }
+
   TEST_CASE("a hold longer than an hour is clamped like hold_locator") {
     Sim sim;
     r2::boot(sim, 0x8fa21c04u, 255, 140, 40);

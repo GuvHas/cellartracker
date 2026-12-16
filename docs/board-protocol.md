@@ -128,7 +128,8 @@ boards' `parse_bin_id` and the model's `parse_bin`: optional spaces or tabs,
 one letter A-Z in either case, then ASCII digits with spaces, tabs, `-` or
 `_` anywhere among them, the number 1-999. `A2`, `a-2`, `A 02` and ` c_0_5`
 all parse; `A0`, `A1000`, `A+1`, `AA1`, `A²` and anything non-ASCII are
-refused, never raised. A bin is canonicalised (`C5`) before it is
+refused, never raised; so is a bin id holding a NUL byte (the boards check
+this before `parse_bin_id`, which reads a C string). A bin is canonicalised (`C5`) before it is
 fingerprinted or reserved. It must lie on the rack (row < rack rows, column
 <= rack columns); a bin on the other half of rack 1 is valid on both halves.
 
@@ -232,7 +233,8 @@ So a boot is **established** only by a fresh, correlated answer:
    a back-off of 10 s doubling to at most 60 s, for as long as the question
    stands. Until it is answered the board stays at its maximum; a timeout
    alone never releases anything, and a board that stays unresolved is
-   reported (Repairs) rather than guessed.
+   reported (Repairs) rather than guessed. A fresh nonce differs from the
+   last 256 issued; older ones are forgotten, so memory stays bounded.
 
 This holds for the very first report after a Home Assistant restart too. The
 integration sends sequenced commands only to an established boot. The
