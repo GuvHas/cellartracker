@@ -372,6 +372,13 @@ actions:
                               {%- endif -%}
                             {%- else -%} -1
                             {%- endif -%}
+                          # Its colour, checked like a locate event's;
+                          # [0, 0, 0] is the board's own.
+                          locator_rgb: >-
+                            {% set c = locator.colour if locator is mapping and locator.colour is defined else none %}
+                            {% if c is sequence and c is not string and c is not mapping and c | length == 3
+                                  and c | select('integer') | list | length == 3
+                                  and c | min >= 0 and c | max <= 255 %}{{ c | list }}{% else %}[0, 0, 0]{% endif %}
                           manual: "{{ state_attr(grid_sensor, 'manual') is true }}"
                       - repeat:
                           for_each: "{{ recover_nodes }}"
@@ -437,9 +444,9 @@ actions:
                                   continue_on_error: true
                                   data:
                                     bin_id: "{{ locator.bin }}"
-                                    r: 0
-                                    g: 0
-                                    b: 0
+                                    r: "{{ locator_rgb[0] | int(0) }}"
+                                    g: "{{ locator_rgb[1] | int(0) }}"
+                                    b: "{{ locator_rgb[2] | int(0) }}"
                                     seconds: "{{ [locator_left | int(0), 3600] | min }}"
                     until:
                       - condition: template

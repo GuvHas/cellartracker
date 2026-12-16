@@ -149,3 +149,73 @@ def test_a_locator_colour_out_of_range_is_refused():
     hass, _ = make()
     with pytest.raises(vol.Invalid):
         call(hass, "locate_bottle", {"location": "Rack 2", "bin": "B3", "colour": [0, 0, 256]})
+
+
+# --- Gustav's re-review of 78140eb -------------------------------------------
+
+
+def test_a_wake_lights_racks_each_turned_off_on_its_own():
+    """P2: both racks off one by one is dark, so a door sensor lights them."""
+    hass, _ = make()
+    call(hass, "show_overview")
+    call(hass, "turn_off_racks", {"location": "Rack 1"})
+    call(hass, "turn_off_racks", {"location": "Rack 2"})
+    hass.bus.events.clear()
+    call(hass, "show_overview", {"only_if_dark": True})
+    assert sorted(p["location"] for p in paints(hass)) == ["Rack 1", "Rack 2"]
+    assert rack_showing(hass, "Rack 1", 0) == rack_showing(hass, "Rack 2", 0) == "overview"
+
+
+def test_a_wake_does_not_paint_over_a_lit_rack():
+    hass, _ = make()
+    call(hass, "show_overview")
+    call(hass, "turn_off_racks", {"location": "Rack 1"})
+    hass.bus.events.clear()
+    call(hass, "show_overview", {"only_if_dark": True})
+    assert paints(hass) == []
+
+
+def test_a_wake_does_not_paint_over_a_locator_on_a_rack_turned_off():
+    hass, _ = make()
+    call(hass, "turn_off_racks")
+    call(hass, "locate_bottle", {"location": "Rack 2", "bin": "B3"})
+    hass.bus.events.clear()
+    call(hass, "show_overview", {"only_if_dark": True})
+    assert paints(hass) == []
+
+
+def test_a_wake_for_one_rack_keeps_manual_control():
+    """P2: a door sensor is not a request to take a rack back from Manual."""
+    hass, _ = make()
+    call(hass, "turn_off_racks")
+    set_manual(hass, "Rack 1", True, "by hand")
+    hass.bus.events.clear()
+    call(hass, "show_overview", {"location": "Rack 1", "only_if_dark": True})
+    assert manual(hass, "Rack 1")
+    assert paints(hass) == []
+
+
+def test_a_highlight_running_out_leaves_a_rack_turned_off_dark():
+    """P2: the overview comes back on rack 2 only."""
+    hass, _ = make()
+    call(hass, "highlight_bottles", {"bottles": [], "seconds": 60})
+    call(hass, "turn_off_racks", {"location": "Rack 1"})
+    hass.bus.events.clear()
+    restore = [t for t in hass.later if not t[2] and t[0] == 60]
+    assert restore
+    restore[0][1](NOW)
+    assert [p["location"] for p in paints(hass)] == ["Rack 2"]
+    assert rack_showing(hass, "Rack 1", 0) == "off"
+    assert rack_showing(hass, "Rack 2", 0) == "overview"
+
+
+def test_a_locator_keeps_its_colour_on_the_grid_sensor():
+    """P3: a board that reconnects gets the colour back from here."""
+    from cellar_tracker.rack_lights import rack_attributes
+
+    hass, coordinator = make()
+    call(hass, "locate_bottle", {"location": "Rack 2", "bin": "B3", "colour": [0, 0, 255]})
+    rack = coordinator.racks[1]
+    grid = coordinator.data["racks"][rack.location]["grid"]
+    attrs = rack_attributes(hass, rack, grid, 0, NOW)
+    assert attrs["locator"]["colour"] == [0, 0, 255]

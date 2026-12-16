@@ -44,6 +44,7 @@ from .power import (
     effective_levels,
     held_rows,
     load_rows,
+    reserve,
     shown_alike,
     transition_levels,
 )
@@ -192,9 +193,14 @@ def _retain(state: _Power, loads: dict[str, RackLoad]) -> bool:
 
 
 def _settled(state: _Power) -> None:
-    """The settling time passed: the boards show what was asked for last."""
+    """The settling time passed: the boards show what was asked for last.
+
+    Each rack's reserved rows are worked out again from that alone.
+    """
     for kept in state.retained.values():
         del kept[:-1]
+    for sent in state.racks.values():
+        sent.rows = None
 
 
 def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
@@ -230,9 +236,13 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
             record.level, record.locate, record.ambient = payload
             record.revision += 1
             changed = True
-        record.rows = (
-            held[key] if load.fixed is None else load_rows(load, record.level, ambient)
-        )
+        now_rows = held[key] if load.fixed is None else load_rows(load, record.level, ambient)
+        # Until the racks settle, a board may still show any level and
+        # picture it was sent since they last did: row by row, the most of
+        # them all stays reserved, so a level step taken in between is
+        # costed against all of them (Gustav's re-review of 78140eb).
+        record.rows = now_rows if record.rows is None else reserve(record.rows, now_rows)
+        unsettled = unsettled or record.rows != now_rows
     if state.cancel_step is not None:
         state.cancel_step()
         state.cancel_step = None

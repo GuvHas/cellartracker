@@ -67,6 +67,9 @@ class Locator:
 
     bin: str
     until: datetime | None
+    # The colour asked for; (0, 0, 0) is the board's own. Kept so a board
+    # that reconnects gets the locator back as it was.
+    colour: tuple[int, int, int] = (0, 0, 0)
 
 
 @dataclass
@@ -143,10 +146,13 @@ def set_showing(
     painted: Iterable[str] = (),
     *,
     on_request: bool = False,
+    keep: Iterable[str] = (),
 ) -> None:
     """Record what the racks were asked to show.
 
     ``on_request`` marks an ``off`` someone asked for; see off_on_request.
+    ``keep`` are racks whose own request (``set_rack_showing``) stands: every
+    other rack's ends here.
 
     ``highlight`` is the grid each rack was sent, by Location; it is kept only
     while ``value`` is ``highlight``. ``painted`` are the racks the request is
@@ -158,8 +164,9 @@ def set_showing(
     hass.data[_SHOWING] = value
     hass.data[_HIGHLIGHT] = grids
     hass.data[_OFF_ON_REQUEST] = value == "off" and on_request
-    for rack_state in (hass.data.get(_RACKS) or {}).values():
-        if rack_state.showing is not None:
+    kept = {location_key(location) for location in keep}
+    for key, rack_state in (hass.data.get(_RACKS) or {}).items():
+        if rack_state.showing is not None and key not in kept:
             rack_state.showing = None
             changed = True
     for location in painted:
@@ -178,6 +185,11 @@ def rack_showing(hass: HomeAssistant, location: str, idle_off: int) -> Showing:
     """What this rack was last asked to show: on its own, or with every rack."""
     own = _rack(hass, location).showing
     return own if own is not None else showing(hass, idle_off)
+
+
+def own_showing(hass: HomeAssistant, location: str) -> Showing | None:
+    """What this rack alone was asked to show, if anything."""
+    return _rack(hass, location).showing
 
 
 def set_rack_showing(hass: HomeAssistant, location: str, value: Showing) -> None:
@@ -199,11 +211,18 @@ def revision(hass: HomeAssistant, location: str) -> int:
 
 
 def set_locator(
-    hass: HomeAssistant, location: str, bin_id: str, seconds: int, now: datetime
+    hass: HomeAssistant,
+    location: str,
+    bin_id: str,
+    seconds: int,
+    now: datetime,
+    colour: tuple[int, int, int] = (0, 0, 0),
 ) -> int:
     """Record a locate on this rack and return its new revision."""
     rack = _rack(hass, location)
-    rack.locator = Locator(bin_id, None if seconds <= 0 else now + timedelta(seconds=seconds))
+    rack.locator = Locator(
+        bin_id, None if seconds <= 0 else now + timedelta(seconds=seconds), colour
+    )
     rack.revision += 1
     _changed(hass)
     return rack.revision
@@ -325,6 +344,7 @@ def rack_attributes(
         else {
             "bin": current.bin,
             "until": None if current.until is None else current.until.isoformat(),
+            "colour": list(current.colour),
         },
         "manual": manual(hass, rack.location),
         "revision": revision(hass, rack.location),

@@ -552,7 +552,7 @@ by its CellarTracker location, and that rack's *paint a wine rack* automation do
 | `cellar_tracker.locate_bottle` | `location`, `bin`, optional `seconds` (default 120) and `colour` (`[r, g, b]`; unset or `[0, 0, 0]` is the board's own): lights that bin on its own | `cellartracker_rack_locate` |
 | `cellar_tracker.highlight_bottles` | `bottles` (a list of `unique_bottle_id`), optional `seconds` (default 600, `0` until the overview is asked for): lights only those bottles' bins, on every rack | `cellartracker_rack_paint` |
 | `cellar_tracker.show_overview` | puts every rack back to the full overview; with `only_if_dark: true`, only when nothing is lit (for a door or motion sensor); with `location`, only that rack | `cellartracker_rack_paint` |
-| `cellar_tracker.turn_off_racks` | puts every rack out and keeps it dark until something asks for it again; ends a highlight, a located bin and a pending return to the overview; with `location`, only that rack (the others keep what they show) | `cellartracker_rack_paint` (an all-dark grid) |
+| `cellar_tracker.turn_off_racks` | puts every rack out and keeps it dark until something asks for it again; ends a highlight, a located bin and a pending return to the overview; with `location`, only that rack: the others keep what they show, and a highlight running out on them leaves it dark | `cellartracker_rack_paint` (an all-dark grid) |
 | `cellar_tracker.set_rack_lighting` | optional `location` (every rack without it), and any of `preset` (`night`, `ambient`, `normal`, `presentation`, `full`), `brightness` and `locator_brightness` (1-100 %): see [Brightness and presets](#brightness-and-presets) | none: the grid sensor's `levels` and `overview` change |
 
 `locate_bottle` refuses a location that is not one of the LED racks, rather than firing an event
@@ -566,7 +566,9 @@ differences: they stay dark through a reload of the integration (also when you h
 the idle option; a bin located since is put out with them), and they stay dark without the idle
 option until something asks for them.
 `show_overview` with `only_if_dark: true` never ends a bottle being located, even on racks that
-were turned off.
+were turned off. It goes by each rack's own state, so racks turned off one by one count as dark,
+and like every door or motion request it leaves a rack under Manual control alone, also with a
+`location`.
 
 #### What a rack is showing
 
@@ -982,7 +984,10 @@ brings that picture back by itself when the hold ends. Changes that would bright
 another dims go in two steps, first only down, then the rest two seconds later, worked out again
 from what is asked for then. New levels can reach a board before its new picture, so every picture
 sent until the racks settle stays reserved: after *Lights off* the levels rise only once the dark
-picture has had its two seconds, and a request in between starts the two seconds again. Two seconds
+picture has had its two seconds, and a request in between starts the two seconds again. The same
+holds for levels: until the racks settle, every level each rack was sent stays reserved row by row,
+so a rack only brightens once the other's dimming has had its two seconds, whatever order the boards
+take the calls in. The estimated current shows that reservation while it lasts. Two seconds
 is a schedule, not an acknowledgement: a board that was offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
 `estimate_complete: false` and the `manual_racks` while a rack is under Manual control, whose
 hand-set rows are unknown. It is an estimate: the fuses, the boards' current limits and measuring

@@ -81,6 +81,8 @@ class BoardModel:
 
     cells: str | None = None
     locator: str | None = None
+    # The locator's colour as light_bin was sent it; (0, 0, 0) is the board's own.
+    locator_rgb: tuple[int, int, int] | None = None
     manual: bool = False
     # What set_levels and the *_levels picture actions left; None before any.
     levels: tuple[int, ...] | None = None
@@ -102,6 +104,7 @@ class BoardModel:
             self.cells, self.locator, self.manual = data["grid"], None, False
         elif action == "light_bin":
             self.locator, self.manual = data["bin_id"], False
+            self.locator_rgb = (int(data["r"]), int(data["g"]), int(data["b"]))
         elif action == "clear_all":
             self.cells, self.locator, self.manual = "." * CELLS, None, False
         elif action == "set_manual_control":
@@ -243,6 +246,24 @@ def test_a_locate_during_the_reconnect_wait_leaves_the_board_with_a_picture_unde
     board = c.boards["winerack1bled"]
     assert board.locator == "H2"
     assert board.cells == c.overview, "nothing to come back to when the hold runs out"
+
+
+def test_a_board_that_comes_back_gets_the_locator_in_its_colour():
+    """Gustav's re-review of 78140eb: H2 located in blue, 1B reboots."""
+
+    async def steps(c: Cellar):
+        await c.act(
+            "locate_bottle",
+            {"location": LOCATION, "bin": "H2", "seconds": 120, "colour": [0, 0, 255]},
+        )
+        await c.automation.settle()
+        assert c.boards["winerack1bled"].locator_rgb == (0, 0, 255)
+        await c.reboot("winerack1bled", back_after=10)
+
+    c = scenario(steps)
+    board = c.boards["winerack1bled"]
+    assert board.locator == "H2"
+    assert board.locator_rgb == (0, 0, 255)
 
 
 def test_a_highlight_during_the_reconnect_wait_is_what_the_board_shows():

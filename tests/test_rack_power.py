@@ -256,3 +256,91 @@ def test_an_ordinary_reload_keeps_the_reservation():
     _reload(hass, coordinator, undo, "Rack 1: 14x13\nRack 2: 7x7")
     # The lit picture may still be on the boards: reserved through the reload.
     assert levels(hass, "Rack 1") == before
+
+
+# --- Gustav's re-review of 78140eb -------------------------------------------
+
+
+def _worst_mix(hass, coordinator, seen):
+    """The most the racks could draw with any level each was sent since the
+    racks last settled on any board, row by row, on today's pictures."""
+    from cellar_tracker.power import RackLoad, load_rows, reserve
+
+    ambient = coordinator.lighting_options.ambient_rgb
+    total = 0.0
+    for rack in coordinator.racks:
+        load = RackLoad(rack, "U" * rack.cells, 100, None, 100)
+        rows = [load_rows(load, level, ambient) for level in seen[rack.location]]
+        total += sum(reserve(*rows))
+    return total
+
+
+def _follow(hass, coordinator, steps):
+    """Run requests one after the other without letting the racks settle,
+    and check after each that no mix of sent levels passes the budget."""
+    seen = {rack.location: {levels(hass, rack.location)} for rack in coordinator.racks}
+    for data in steps:
+        call(hass, data)
+        for rack in coordinator.racks:
+            seen[rack.location].add(levels(hass, rack.location))
+        assert _worst_mix(hass, coordinator, seen) <= 14000, (data, seen)
+    return seen
+
+
+def test_a_brightness_change_during_the_settling_keeps_the_old_levels_reserved():
+    """P1: Night on rack 1 and Full on rack 2, settled; Full on rack 1, then
+    at once a locator brightness on rack 2: rack 2's 100 % may still be on
+    its boards, so rack 1 must not reach 59 % yet."""
+    hass, coordinator = make()
+    call(hass, {"location": "Rack 1", "preset": "night"})
+    call(hass, {"location": "Rack 2", "preset": "full"})
+    run_later(hass)
+    run_later(hass)
+    assert (levels(hass, "Rack 1"), levels(hass, "Rack 2")) == (10, 100)
+    _follow(
+        hass,
+        coordinator,
+        [
+            {"location": "Rack 1", "preset": "full"},
+            {"location": "Rack 2", "locator_brightness": 80},
+        ],
+    )
+    assert levels(hass, "Rack 1") == 10
+    run_later(hass)
+    run_later(hass)
+    assert levels(hass, "Rack 1") == levels(hass, "Rack 2") == 59
+
+
+def test_rapid_slider_changes_stay_within_the_budget():
+    hass, coordinator = make()
+    call(hass, {"preset": "night"})
+    run_later(hass)
+    steps = [{"location": "Rack 1", "brightness": b} for b in (20, 45, 70, 95, 100)]
+    steps += [{"location": "Rack 2", "brightness": b} for b in (30, 60, 100)]
+    _follow(hass, coordinator, steps)
+    for _ in range(4):
+        run_later(hass)
+    assert levels(hass, "Rack 1") == levels(hass, "Rack 2") == 59
+
+
+def test_consecutive_presets_stay_within_the_budget():
+    hass, coordinator = make()
+    steps = [
+        {"preset": "night"},
+        {"location": "Rack 2", "preset": "full"},
+        {"location": "Rack 1", "preset": "presentation"},
+        {"location": "Rack 2", "preset": "night"},
+        {"location": "Rack 1", "preset": "full"},
+        {"preset": "full"},
+    ]
+    _follow(hass, coordinator, steps)
+
+
+def test_the_racks_settle_to_the_target_after_the_last_change():
+    hass, _ = make()
+    call(hass, {"preset": "night"})
+    call(hass, {"preset": "full"})
+    for _ in range(4):
+        run_later(hass)
+    assert levels(hass, "Rack 1") == levels(hass, "Rack 2") == 59
+    assert not [t for t in hass.later if not t[2]]
