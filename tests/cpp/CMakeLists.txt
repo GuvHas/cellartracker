@@ -56,7 +56,8 @@ foreach(RACK 1a 1b 2)
     ${OUT_DIR}/start_locate.inc
     ${OUT_DIR}/report_crc32.inc
     ${OUT_DIR}/picture_text.inc
-    ${OUT_DIR}/report_text.inc)
+    ${OUT_DIR}/report_text.inc
+    ${OUT_DIR}/take_v2.inc)
   add_custom_command(
     OUTPUT ${OUTS}
     COMMAND ${Python3_EXECUTABLE}
@@ -86,14 +87,16 @@ FetchContent_MakeAvailable(doctest)
 # The .inc files are listed as sources only so that CMake tracks them as
 # dependencies; HEADER_FILE_ONLY stops it trying to compile them alone.
 set_source_files_properties(${GENERATED_INCS} PROPERTIES HEADER_FILE_ONLY TRUE)
-add_executable(rack_yaml_tests test_yaml_lambdas.cpp test_render.cpp test_board_report.cpp ${GENERATED_INCS})
+add_executable(rack_yaml_tests test_yaml_lambdas.cpp test_render.cpp test_board_report.cpp
+  test_board_protocol.cpp ${GENERATED_INCS})
 add_dependencies(rack_yaml_tests yaml_lambdas)
 
 target_include_directories(rack_yaml_tests PRIVATE ${GENERATED})
 target_link_libraries(rack_yaml_tests PRIVATE doctest::doctest)
 # The fingerprint vectors the Python suite reads too.
 target_compile_definitions(rack_yaml_tests PRIVATE
-  BOARD_REPORT_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../board_report_vectors.txt")
+  BOARD_REPORT_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../board_report_vectors.txt"
+  BOARD_PROTOCOL_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../board_protocol_vectors.txt")
 
 target_compile_options(rack_yaml_tests PRIVATE
   -Wall -Wextra -Wpedantic -Werror

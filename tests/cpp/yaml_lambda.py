@@ -52,6 +52,7 @@ CPP_BLOCKS = (
     "report_crc32",
     "picture_text",
     "report_text",
+    "take_v2",
 )
 
 

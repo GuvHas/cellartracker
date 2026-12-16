@@ -109,7 +109,8 @@ Picture parts:
   keeps counting) and Manual control stays. Lights off is `paint_v2` with an
   all-dark grid and `replace` true.
 * `locate_v2` stores the grid, lights the bin in one step (no intermediate
-  report), starts the hold (`seconds`; 0 = no end), restarts the breathing
+  report), starts the hold (`seconds`, at most 3600 as `hold_locator` clamps it;
+  0 = no end), restarts the breathing
   phase and ends Manual control.
 * `manual_v2` turns Manual control on or off. Turning it off draws what the
   board holds, at the levels it holds.
@@ -331,5 +332,6 @@ covers the acceptance table, a late brightness change, levels under a
 locator, same-number retries, a retry of a lost locate, boot targeting and
 reboot, bad commands, Manual control, legacy actions and a rack 1 lower half.
 `run_scenarios` in the reference model reproduces it in
-`tests/test_board_protocol.py`; the firmware's C++ must reproduce it in
-`tests/cpp` from phase 2.
+`tests/test_board_protocol.py`, and every board's `take_v2` (the C++ each
+sequenced action decides with, lifted from the node YAML) reproduces it in
+`tests/cpp/test_board_protocol.cpp`.

@@ -1303,7 +1303,11 @@ def test_light_row_refuses_rather_than_guesses():
         body = _node_action_lambda(node, "light_row")
         assert "${parse_row}" in body and "parse_row(row.c_str())" in body, name
         assert "states.length() > (size_t) ${rack_cols}" in body, name
-        assert body.index("return;") < body.index("id(cell_state)["), name
+        assert body.index("return false;") < body.index("id(cell_state)["), name
+        # The check gates the whole action (0.0.48: a refused row is not
+        # counted or reported), as light_bin's does.
+        (action,) = [a for a in node["api"]["actions"] if a["action"] == "light_row"]
+        assert "if" in action["then"][0], name
 
 
 # --------------------------------------------------------------------------
@@ -1334,6 +1338,11 @@ def test_every_board_takes_the_same_actions_with_the_same_variables():
         "set_levels",
         "light_rack_levels",
         "replace_rack_levels",
+        # 0.0.48, sequenced: tests/test_board_firmware_protocol.py
+        "paint_v2",
+        "locate_v2",
+        "levels_v2",
+        "manual_v2",
     }
     for name, surface in surfaces.items():
         assert surface == first, name

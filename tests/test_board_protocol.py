@@ -210,6 +210,12 @@ def test_a_locator_that_runs_out_changes_the_fingerprint_once():
     assert len(board.reports) == count + 1
 
 
+def test_a_hold_longer_than_an_hour_is_clamped_like_the_boards():
+    board = rack2()
+    board.accept(locate(1, 1, seconds=7200))
+    assert board.hold_left == 3600
+
+
 def test_a_locator_with_no_hold_stays():
     board = rack2()
     board.accept(locate(1, 1, seconds=0))

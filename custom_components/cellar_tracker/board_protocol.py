@@ -38,6 +38,8 @@ from .board_report import (
 
 #: Highest report counter (and legacy/refused counts), uint32 on the boards.
 MAX_COUNT = 2**32 - 1
+#: Longest locator hold in seconds: the boards' hold_locator clamps to it.
+MAX_HOLD = 3600
 #: The states a grid may hold, as the boards' state_ok.
 GRID_STATES = frozenset(".NARUPWnarupw")
 
@@ -353,7 +355,7 @@ class BoardModel:
         canonical = self._bin(bin_id)
         assert canonical is not None
         self.locator = Locator(canonical, locate_colour(colour, self.locate_default), pseq)
-        self.hold_left = float(seconds) if seconds > 0 else None
+        self.hold_left = float(min(seconds, MAX_HOLD)) if seconds > 0 else None
         self.locate_started = self.now
         self.manual = False
 
