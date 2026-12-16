@@ -595,7 +595,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.42"
+    version: "0.0.47"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
