@@ -1,0 +1,753 @@
+"""The sequenced board protocol (0.0.48): reference model and integration rules.
+
+docs/board-protocol.md is the specification; this module is its executable
+form, pure Python with no Home Assistant imports:
+
+* ``BoardModel`` is what a board running 0.0.48 firmware does with each
+  command - the boards' C++ must agree with it on every scenario in
+  tests/board_protocol_vectors.txt (``run_scenarios``).
+* ``SequenceAllocator``, ``ReportTracker``, ``confirm``,
+  ``reachable_pictures`` and ``reachable_levels`` are the integration's half:
+  numbering commands safely across restarts, ignoring stale reports, deciding
+  when a report confirms what was sent, and what a board might be showing
+  while commands are outstanding.
+
+Two channels: pseq for anything that changes what a board holds or whether it
+is under Manual control, lseq for its levels. A board applies a channel's part
+of a command only if its number is above the last that channel accepted, so
+a command can never undo a newer one, in whatever order they arrive.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections import deque
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from .board_report import (
+    BOOT_PICTURE,
+    MAX_SEQ,
+    PROTOCOL,
+    Report,
+    fingerprint,
+    format_report,
+    locate_colour,
+)
+
+#: Highest report counter (and legacy/refused counts), uint32 on the boards.
+MAX_COUNT = 2**32 - 1
+#: The states a grid may hold, as the boards' state_ok.
+GRID_STATES = frozenset(".NARUPWnarupw")
+
+
+class Verdict(Enum):
+    """What a board did with a command."""
+
+    APPLIED = "applied"  # at least one channel's part was newer and taken
+    IDEMPOTENT = "idempotent"  # every channel's number equal: nothing changes
+    IGNORED = "ignored"  # nothing newer (some part older): nothing changes
+    REFUSED = "refused"  # wrong boot, bad number or bad content: nothing changes
+
+
+class BoardMustReboot(RuntimeError):
+    """The report counter would wrap; the board restarts into a new boot."""
+
+
+class SequenceExhausted(RuntimeError):
+    """A board boot has used every sequence number; it must restart."""
+
+
+@dataclass(frozen=True)
+class Levels:
+    level: int
+    locate: int
+    ambient: tuple[int, int, int]
+
+    def valid(self) -> bool:
+        return (
+            1 <= self.level <= 100
+            and 1 <= self.locate <= 100
+            and all(0 <= c <= 255 for c in self.ambient)
+            and any(self.ambient)
+        )
+
+    def text(self) -> str:
+        r, g, b = self.ambient
+        return f"{self.level}.{self.locate}.{r}.{g}.{b}"
+
+
+@dataclass(frozen=True)
+class Locator:
+    bin: str
+    colour: tuple[int, int, int]
+    pseq: int  # 0 for a locator lit by the legacy light_bin
+
+    def key(self) -> tuple[str, tuple[int, int, int], int]:
+        return (self.bin, self.colour, self.pseq)
+
+
+# --- Commands -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Paint:
+    """paint_v2: a picture with its levels. replace ends a locator and Manual."""
+
+    boot: int
+    pseq: int
+    lseq: int
+    grid: str
+    replace: bool
+    levels: Levels
+
+
+@dataclass(frozen=True)
+class Locate:
+    """locate_v2: the picture under the locator, the bin, its hold, the levels.
+
+    ``seconds`` is the hold still to run (0: no end). It is not content: a
+    retry carries what is left, and a board that already took this pseq
+    ignores the whole command, so the hold is never restarted.
+    """
+
+    boot: int
+    pseq: int
+    lseq: int
+    grid: str
+    bin: str
+    colour: tuple[int, int, int]
+    seconds: int
+    levels: Levels
+
+
+@dataclass(frozen=True)
+class SetLevels:
+    """levels_v2."""
+
+    boot: int
+    lseq: int
+    levels: Levels
+
+
+@dataclass(frozen=True)
+class Manual:
+    """manual_v2."""
+
+    boot: int
+    pseq: int
+    manual: bool
+
+
+@dataclass(frozen=True)
+class Legacy:
+    """One of the unsequenced actions every board keeps for older blueprints
+    and your own automations: light_rack, replace_rack, light_rack_levels,
+    replace_rack_levels, light_row, light_bin, clear_all, set_manual_control,
+    set_levels."""
+
+    action: str
+    grid: str = ""
+    levels: Levels | None = None
+    bin: str = ""
+    colour: tuple[int, int, int] = (0, 0, 0)
+    seconds: int = 0
+    manual: bool = False
+    row: str = ""
+    states: str = ""
+
+
+Command = Paint | Locate | SetLevels | Manual | Legacy
+
+LEGACY_ACTIONS = frozenset(
+    {
+        "light_rack",
+        "replace_rack",
+        "light_rack_levels",
+        "replace_rack_levels",
+        "light_row",
+        "light_bin",
+        "clear_all",
+        "set_manual_control",
+        "set_levels",
+    }
+)
+
+
+def _seq_ok(seq: int) -> bool:
+    return 1 <= seq <= MAX_SEQ
+
+
+# --- The board --------------------------------------------------------------
+
+
+@dataclass
+class BoardModel:
+    """What one board running 0.0.48 firmware holds and reports.
+
+    The rack's whole grid (every board on a rack holds the same picture and
+    draws its own rows), a locator, levels, Manual control, the last accepted
+    number per channel, and the counters its report carries. ``reports`` is
+    every Display state line it has published this boot, oldest first.
+    """
+
+    location: str
+    first_row: int
+    row_count: int
+    rack_rows: int
+    cols: int
+    boot: int
+    ambient: tuple[int, int, int]
+    locate_default: tuple[int, int, int]
+    grid: str = BOOT_PICTURE
+    locator: Locator | None = None
+    hold_left: float | None = None
+    locate_started: float = 0.0
+    levels: Levels = field(init=False)
+    manual: bool = False
+    pseq: int = 0
+    lseq: int = 0
+    counter: int = 0
+    legacy: int = 0
+    refused: int = 0
+    now: float = 0.0
+    reports: list[str] = field(default_factory=list)
+    _booted: bool = field(default=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.levels = Levels(100, 100, self.ambient)
+        self._publish(first=True)
+
+    # -- what the board holds
+
+    @property
+    def cells(self) -> int:
+        return self.rack_rows * self.cols
+
+    @property
+    def drawing(self) -> bool:
+        """Whether the strands show the picture (not under Manual control)."""
+        return not self.manual
+
+    def locator_key(self) -> tuple[str, tuple[int, int, int], int] | None:
+        return self.locator.key() if self.locator else None
+
+    def held_picture(self) -> tuple[str, Any]:
+        return (self.grid, self.locator_key())
+
+    def state_key(self) -> tuple[tuple[str, Any], Levels, bool]:
+        return (self.held_picture(), self.levels, self.manual)
+
+    def copy(self) -> BoardModel:
+        return copy.deepcopy(self)
+
+    def report(self) -> Report:
+        return Report(
+            location=self.location,
+            first_row=self.first_row,
+            row_count=self.row_count,
+            rack_rows=self.rack_rows,
+            cols=self.cols,
+            boot=self.boot,
+            counter=self.counter,
+            pseq=self.pseq,
+            lseq=self.lseq,
+            picture=fingerprint(self.grid, self.locator_key()),
+            level=self.levels.level,
+            locate=self.levels.locate,
+            ambient=self.levels.ambient,
+            manual=self.manual,
+            legacy=self.legacy,
+            refused=self.refused,
+        )
+
+    def _publish(self, first: bool = False) -> None:
+        if not first:
+            if self.counter >= MAX_COUNT:
+                raise BoardMustReboot(self.location)
+            self.counter += 1
+        self.reports.append(format_report(self.report()))
+
+    # -- validation
+
+    def _grid_ok(self, grid: str) -> bool:
+        return len(grid) == self.cells and all(ch in GRID_STATES for ch in grid)
+
+    def _bin(self, bin_id: str) -> str | None:
+        """The canonical id of a bin on this rack (C5, N13), or None."""
+        text = bin_id.strip().upper()
+        if len(text) < 2 or not "A" <= text[0] <= "Z" or not text[1:].isdigit():
+            return None
+        row, col = ord(text[0]) - ord("A"), int(text[1:])
+        if row >= self.rack_rows or not 1 <= col <= self.cols:
+            return None
+        return f"{text[0]}{col}"
+
+    def _content_ok(self, command: Command) -> bool:
+        if isinstance(command, Paint):
+            return (
+                _seq_ok(command.pseq)
+                and _seq_ok(command.lseq)
+                and self._grid_ok(command.grid)
+                and command.levels.valid()
+            )
+        if isinstance(command, Locate):
+            return (
+                _seq_ok(command.pseq)
+                and _seq_ok(command.lseq)
+                and self._grid_ok(command.grid)
+                and self._bin(command.bin) is not None
+                and command.seconds >= 0
+                and command.levels.valid()
+            )
+        if isinstance(command, SetLevels):
+            return _seq_ok(command.lseq) and command.levels.valid()
+        if isinstance(command, Manual):
+            return _seq_ok(command.pseq)
+        return False
+
+    # -- commands
+
+    def accept(self, command: Command) -> Verdict:
+        if isinstance(command, Legacy):
+            return self._legacy(command)
+        if command.boot != self.boot or not self._content_ok(command):
+            self.refused = min(self.refused + 1, MAX_COUNT)
+            self._publish()
+            return Verdict.REFUSED
+        picture = getattr(command, "pseq", None)
+        levels = getattr(command, "lseq", None)
+        newer_p = picture is not None and picture > self.pseq
+        newer_l = levels is not None and levels > self.lseq
+        if newer_l:
+            self.levels = command.levels  # type: ignore[union-attr]
+            self.lseq = levels  # type: ignore[assignment]
+        if newer_p:
+            self._picture(command)
+            self.pseq = picture  # type: ignore[assignment]
+        if newer_p or newer_l:
+            verdict = Verdict.APPLIED
+        elif (picture is None or picture == self.pseq) and (levels is None or levels == self.lseq):
+            verdict = Verdict.IDEMPOTENT
+        else:
+            verdict = Verdict.IGNORED
+        self._publish()
+        return verdict
+
+    def _picture(self, command: Command) -> None:
+        if isinstance(command, Paint):
+            self.grid = command.grid.upper()
+            if command.replace:
+                self._end_locator()
+                self.manual = False
+        elif isinstance(command, Locate):
+            self.grid = command.grid.upper()
+            self._start_locator(command.bin, command.colour, command.seconds, command.pseq)
+        elif isinstance(command, Manual):
+            self.manual = command.manual
+
+    def _start_locator(
+        self, bin_id: str, colour: tuple[int, int, int], seconds: int, pseq: int
+    ) -> None:
+        canonical = self._bin(bin_id)
+        assert canonical is not None
+        self.locator = Locator(canonical, locate_colour(colour, self.locate_default), pseq)
+        self.hold_left = float(seconds) if seconds > 0 else None
+        self.locate_started = self.now
+        self.manual = False
+
+    def _end_locator(self) -> None:
+        self.locator = None
+        self.hold_left = None
+
+    def _legacy(self, command: Legacy) -> Verdict:
+        if not self._legacy_apply(command):
+            return Verdict.REFUSED
+        self.legacy = min(self.legacy + 1, MAX_COUNT)
+        self._publish()
+        return Verdict.APPLIED
+
+    def _legacy_apply(self, c: Legacy) -> bool:
+        action = c.action
+        if action not in LEGACY_ACTIONS:
+            return False
+        needs_levels = action in ("light_rack_levels", "replace_rack_levels", "set_levels")
+        if needs_levels and (c.levels is None or not c.levels.valid()):
+            return False
+        if action in ("light_rack", "replace_rack", "light_rack_levels", "replace_rack_levels"):
+            if not self._grid_ok(c.grid):
+                return False
+            self.grid = c.grid.upper()
+            if action.startswith("replace"):
+                self._end_locator()
+                self.manual = False
+            if c.levels is not None:
+                self.levels = c.levels
+            return True
+        if action == "set_levels":
+            assert c.levels is not None
+            self.levels = c.levels
+            return True
+        if action == "light_row":
+            return self._light_row(c.row, c.states)
+        if action == "light_bin":
+            if self._bin(c.bin) is None:
+                return False
+            self._start_locator(c.bin, c.colour, max(0, c.seconds), 0)
+            return True
+        if action == "clear_all":
+            self.grid = "." * self.cells
+            self._end_locator()
+            self.manual = False
+            return True
+        self.manual = c.manual  # set_manual_control
+        return True
+
+    def _light_row(self, row: str, states: str) -> bool:
+        text = row.strip().upper()
+        if len(text) != 1 or not "A" <= text <= "Z":
+            return False
+        r = ord(text) - ord("A")
+        if r >= self.rack_rows or len(states) > self.cols:
+            return False
+        if not all(ch in GRID_STATES for ch in states):
+            return False
+        grid = list("." * self.cells if self.grid == BOOT_PICTURE else self.grid)
+        line = states.upper().ljust(self.cols, ".")
+        grid[r * self.cols : (r + 1) * self.cols] = list(line)
+        self.grid = "".join(grid)
+        return True
+
+    # -- time and reboots
+
+    def tick(self, seconds: float) -> None:
+        """Let time pass; a locator whose hold runs out clears its bin."""
+        self.now += seconds
+        if self.hold_left is None:
+            return
+        self.hold_left -= seconds
+        if self.hold_left <= 0:
+            self._end_locator()
+            self._publish()
+
+    def reboot(self, boot: int) -> None:
+        """A new boot session: dark, automatic, defaults, every number at 0."""
+        fresh = BoardModel(
+            location=self.location,
+            first_row=self.first_row,
+            row_count=self.row_count,
+            rack_rows=self.rack_rows,
+            cols=self.cols,
+            boot=boot,
+            ambient=self.ambient,
+            locate_default=self.locate_default,
+        )
+        self.__dict__.update(fresh.__dict__)
+
+
+# --- What a board might be showing ---------------------------------------
+
+PictureKey = tuple[str, Any]
+
+
+def reachable_pictures(
+    held: PictureKey,
+    outstanding: list[Command],
+    locate_default: tuple[int, int, int],
+) -> set[PictureKey]:
+    """Every picture a board holding ``held`` can show while any of the
+    outstanding commands arrive, in any order: each grid under each locator
+    (or none). A superset of what is reachable, which is what reserving
+    power needs."""
+    grids = {held[0]}
+    locators: set[Any] = {held[1], None}
+    for command in outstanding:
+        if isinstance(command, (Paint, Locate)):
+            grids.add(command.grid.upper())
+        if isinstance(command, Locate):
+            text = command.bin.strip().upper()
+            canonical = f"{text[0]}{int(text[1:])}"
+            locators.add((canonical, locate_colour(command.colour, locate_default), command.pseq))
+    return {(grid, locator) for grid in grids for locator in locators}
+
+
+def reachable_levels(held: Levels, outstanding: list[Command]) -> set[Levels]:
+    """The observed levels and every outstanding command's."""
+    out = {held}
+    for command in outstanding:
+        if isinstance(command, (Paint, Locate, SetLevels)):
+            out.add(command.levels)
+    return out
+
+
+# --- Numbering commands --------------------------------------------------
+
+
+class SequenceAllocator:
+    """Sequence numbers per board boot, safe across Home Assistant restarts.
+
+    ``saved`` is what ``snapshot`` returned last (kept in the integration's
+    Store): per board the boot and, per channel, the top of the block of
+    numbers that may have been handed out. A number is only handed out once
+    the block holding it is saved (``needs_save``; the caller writes
+    ``snapshot()`` and calls ``saved()`` before sending). After a restart
+    numbering resumes above the saved block or above what the board reports,
+    whichever is higher, so it is above anything that might still be in
+    flight.
+    """
+
+    def __init__(self, saved: dict[str, dict[str, int]], block: int = 64) -> None:
+        self._saved = copy.deepcopy(saved)
+        self._block = block
+        self._boards: dict[str, dict[str, int]] = {}
+        self._doubt: dict[str, dict[str, tuple[int, int]]] = {}
+        self.needs_save = False
+
+    def start(self, board: str, boot: int, reported_pseq: int, reported_lseq: int) -> None:
+        """Begin numbering for a board's current boot, from its report."""
+        previous = self._saved.get(board)
+        same_boot = previous is not None and previous.get("boot") == boot
+        doubt: dict[str, tuple[int, int]] = {}
+        state = {"boot": boot}
+        for channel, reported in (("p", reported_pseq), ("l", reported_lseq)):
+            top = previous[channel] if same_boot and previous else 0
+            if top > reported:
+                doubt[channel] = (reported + 1, top)
+            state[f"next_{channel}"] = max(top, reported) + 1
+            state[channel] = max(top, reported)
+        self._boards[board] = state
+        self._doubt[board] = doubt
+        self._reserve(board, "p")
+        self._reserve(board, "l")
+
+    def possibly_outstanding(self, board: str, channel: str) -> tuple[int, int] | None:
+        """Numbers low..high (inclusive) that may be in flight from before a
+        restart, content unknown: the board's reservation stays at its maximum
+        until a report shows a number above ``high`` (one handed out since)."""
+        return self._doubt.get(board, {}).get(channel)
+
+    def _reserve(self, board: str, channel: str) -> None:
+        state = self._boards[board]
+        nxt = state[f"next_{channel}"]
+        if nxt > MAX_SEQ:
+            return
+        if nxt > state[channel] or self._saved.get(board, {}).get("boot") != state["boot"]:
+            state[channel] = min(max(state[channel], nxt - 1) + self._block, MAX_SEQ)
+            self.needs_save = True
+
+    def take(self, board: str, channel: str) -> int:
+        state = self._boards[board]
+        nxt = state[f"next_{channel}"]
+        if nxt > MAX_SEQ:
+            raise SequenceExhausted(board)
+        if nxt > state[channel]:
+            self._reserve(board, channel)
+        state[f"next_{channel}"] = nxt + 1
+        return nxt
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        out = copy.deepcopy(self._saved)
+        for board, state in self._boards.items():
+            out[board] = {"boot": state["boot"], "p": state["p"], "l": state["l"]}
+        return out
+
+    def saved(self) -> None:
+        self._saved = self.snapshot()
+        self.needs_save = False
+
+
+# --- Reports ---------------------------------------------------------------
+
+
+class ReportTracker:
+    """Which reports to believe: per board the current boot and the highest
+    report counter seen in it, and the boots it has left behind."""
+
+    def __init__(self, retired: int = 8) -> None:
+        self._current: dict[str, Report] = {}
+        self._retired: dict[str, deque[int]] = {}
+        self._keep = retired
+
+    def current(self, board: str) -> Report | None:
+        return self._current.get(board)
+
+    def observe(self, board: str, report: Report) -> str:
+        """accepted, stale (same boot, counter not higher), retired (a boot
+        this board has left) or new_boot (adopted; the old boot retired)."""
+        retired = self._retired.setdefault(board, deque(maxlen=self._keep))
+        current = self._current.get(board)
+        if report.boot in retired:
+            return "retired"
+        if current is None:
+            self._current[board] = report
+            return "accepted"
+        if report.boot == current.boot:
+            if report.counter <= current.counter:
+                return "stale"
+            self._current[board] = report
+            return "accepted"
+        retired.append(current.boot)
+        self._current[board] = report
+        return "new_boot"
+
+
+# --- Confirmation ----------------------------------------------------------
+
+
+class Confirmation(Enum):
+    CONFIRMED = "confirmed"  # both numbers reached, content exactly as expected
+    PENDING = "pending"  # a channel's number not reached yet
+    DIVERGED = "diverged"  # numbers reached, content differs: send a NEW number
+    AMBIGUOUS = "ambiguous"  # the board is past anything numbered: unknown
+    STALE = "stale"  # another boot's report: says nothing about this one
+
+
+@dataclass(frozen=True)
+class Expected:
+    """What the integration last sent a board boot: its numbers, the
+    fingerprints acceptable for that picture (with and without a locator whose
+    hold may have run out), its levels and Manual, and the board's legacy
+    count when it was sent."""
+
+    boot: int
+    pseq: int
+    lseq: int
+    pictures: frozenset[int]
+    levels: Levels
+    manual: bool
+    legacy: int
+
+
+def confirm(expected: Expected, report: Report) -> Confirmation:
+    if report.boot != expected.boot:
+        return Confirmation.STALE
+    if report.pseq > expected.pseq or report.lseq > expected.lseq:
+        return Confirmation.AMBIGUOUS
+    if report.pseq < expected.pseq or report.lseq < expected.lseq:
+        return Confirmation.PENDING
+    content = (
+        report.picture in expected.pictures
+        and (report.level, report.locate, report.ambient)
+        == (expected.levels.level, expected.levels.locate, expected.levels.ambient)
+        and report.manual == expected.manual
+        and report.legacy == expected.legacy
+    )
+    return Confirmation.CONFIRMED if content else Confirmation.DIVERGED
+
+
+# --- The shared scenarios file ---------------------------------------------
+
+
+def _levels(parts: list[str]) -> Levels:
+    a, b, r, g, bl = (int(x) for x in parts)
+    return Levels(a, b, (r, g, bl))
+
+
+def _command(word: str, args: list[str]) -> Command | None:
+    if word == "paint":
+        boot, p, l_, grid, rep = args[:5]
+        return Paint(int(boot, 16), int(p), int(l_), grid, rep == "1", _levels(args[5:10]))
+    if word == "locate":
+        boot, p, l_, grid, bin_id, r, g, b, sec = args[:9]
+        return Locate(
+            int(boot, 16), int(p), int(l_), grid, bin_id,
+            (int(r), int(g), int(b)), int(sec), _levels(args[9:14]),
+        )  # fmt: skip
+    if word == "levels":
+        return SetLevels(int(args[0], 16), int(args[1]), _levels(args[2:7]))
+    if word == "manual":
+        return Manual(int(args[0], 16), int(args[1]), args[2] == "1")
+    if word == "legacy":
+        action, rest = args[0], args[1:]
+        if action in ("light_rack", "replace_rack"):
+            return Legacy(action, grid=rest[0])
+        if action in ("light_rack_levels", "replace_rack_levels"):
+            return Legacy(action, grid=rest[0], levels=_levels(rest[1:6]))
+        if action == "set_levels":
+            return Legacy(action, levels=_levels(rest[0:5]))
+        if action == "light_bin":
+            red, green, blue = (int(x) for x in rest[1:4])
+            return Legacy(action, bin=rest[0], colour=(red, green, blue), seconds=int(rest[4]))
+        if action == "set_manual_control":
+            return Legacy(action, manual=rest[0] == "1")
+        if action == "light_row":
+            return Legacy(action, row=rest[0], states=rest[1] if len(rest) > 1 else "")
+        return Legacy(action)
+    return None
+
+
+def run_scenarios(text: str) -> list[tuple[str, int, str, str]]:
+    """Run tests/board_protocol_vectors.txt: (scenario, step, wanted, got)
+    for every ``expect`` and ``verdict`` line.
+
+    Tab-separated lines; ``#`` comments. ``scenario <name>`` starts one,
+    ``board <location> <first.rows.rack_rows.cols> <boot hex> <ambient r.g.b>
+    <locate r.g.b>`` makes the board, then commands (``paint``, ``locate``,
+    ``levels``, ``manual``, ``legacy``, ``tick <s>``, ``reboot <boot hex>``),
+    ``verdict <v>`` checks the last command's verdict, ``expect <report>``
+    the newest report and ``reports <n>`` how many the board has published.
+    """
+    results: list[tuple[str, int, str, str]] = []
+    name, step = "", 0
+    board: BoardModel | None = None
+    verdict = ""
+    for raw in text.splitlines():
+        if not raw.strip() or raw.startswith("#"):
+            continue
+        word, *args = raw.split("\t")
+        step += 1
+        if word == "scenario":
+            name, step, board = args[0], 0, None
+        elif word == "board":
+            location, shape, boot, amb, loc = args
+            first, rows, rack_rows, cols = (int(x) for x in shape.split("."))
+            ar, ag, ab = (int(x) for x in amb.split("."))
+            lr, lg, lb = (int(x) for x in loc.split("."))
+            board = BoardModel(
+                location, first, rows, rack_rows, cols, int(boot, 16), (ar, ag, ab), (lr, lg, lb)
+            )
+        elif board is None:
+            raise ValueError(f"{name}: {word} before board")
+        elif word == "tick":
+            board.tick(float(args[0]))
+        elif word == "reboot":
+            board.reboot(int(args[0], 16))
+        elif word == "verdict":
+            results.append((name, step, args[0], verdict))
+        elif word == "expect":
+            results.append((name, step, args[0], board.reports[-1]))
+        elif word == "reports":
+            results.append((name, step, args[0], str(len(board.reports))))
+        else:
+            command = _command(word, args)
+            if command is None:
+                raise ValueError(f"{name}: unknown line {word}")
+            verdict = board.accept(command).value
+    return results
+
+
+__all__ = [
+    "MAX_COUNT",
+    "MAX_SEQ",
+    "PROTOCOL",
+    "BoardModel",
+    "BoardMustReboot",
+    "Confirmation",
+    "Expected",
+    "Legacy",
+    "Levels",
+    "Locate",
+    "Locator",
+    "Manual",
+    "Paint",
+    "ReportTracker",
+    "SequenceAllocator",
+    "SequenceExhausted",
+    "SetLevels",
+    "Verdict",
+    "confirm",
+    "reachable_levels",
+    "reachable_pictures",
+    "run_scenarios",
+]

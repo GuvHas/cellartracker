@@ -3,11 +3,14 @@
 A board on 0.0.48 firmware has one diagnostic text sensor, *Display state*,
 that it publishes whenever what it holds changes::
 
-    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0
+    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0
 
 protocol version | rack Location | first row.row count.rack rows.columns |
 boot session id | report counter | last accepted picture.levels sequence |
-picture fingerprint | overview %.locator %.Ambient r.g.b | Manual control.
+picture fingerprint | overview %.locator %.Ambient r.g.b | Manual control |
+unsequenced (legacy) actions taken.sequenced commands refused, this boot.
+
+docs/board-protocol.md is the full specification.
 
 The picture fingerprint is CRC-32/ISO-HDLC (zlib's ``crc32``) over
 ``<grid>|<bin or ->|<r>.<g>.<b>|<locate pseq or 0>``: the grid upper case
@@ -32,6 +35,8 @@ PROTOCOL = 1
 BOOT_PICTURE = "-"
 #: Longest rack Location a report may carry.
 MAX_LOCATION = 32
+#: Highest sequence number: ESPHome action ints are signed 32-bit.
+MAX_SEQ = 2**31 - 1
 
 #: A located bin as fingerprinted: bin id, the colour drawn, the pseq of the
 #: locate command that lit it.
@@ -65,6 +70,8 @@ class Report:
     locate: int
     ambient: tuple[int, int, int]
     manual: bool
+    legacy: int = 0
+    refused: int = 0
 
 
 def crc32(text: str) -> int:
@@ -136,9 +143,9 @@ def parse_report(text: str | None) -> Report:
     if not isinstance(text, str):
         raise ReportError("fields")
     fields = text.split("|")
-    if len(fields) != 9:
+    if len(fields) != 10:
         raise ReportError("fields", str(len(fields)))
-    version, location, shape, boot, counter, seq, picture, levels, manual = fields
+    version, location, shape, boot, counter, seq, picture, levels, manual, extra = fields
     if version != f"v{PROTOCOL}":
         raise ReportError("version", version)
     if not _location_ok(location):
@@ -147,12 +154,11 @@ def parse_report(text: str | None) -> Report:
     if rows < 1 or rack_rows < 1 or cols < 1 or first + rows > rack_rows:
         raise ReportError("rows", shape)
     boot_hex = _prefixed(boot, "b", "boot")
-    if not _HEX8.fullmatch(boot_hex):
+    if not _HEX8.fullmatch(boot_hex) or int(boot_hex, 16) == 0:
         raise ReportError("boot", boot)
     count = _uint(_prefixed(counter, "s", "counter"), "counter")
-    pseq, lseq = (
-        _uint(part, "sequence") for part in _ints(_prefixed(seq, "c", "sequence"), 2, "sequence")
-    )
+    sequences = _ints(_prefixed(seq, "c", "sequence"), 2, "sequence")
+    pseq, lseq = (_uint(part, "sequence", 0, MAX_SEQ) for part in sequences)
     crc_hex = _prefixed(picture, "p", "picture")
     if not _HEX8.fullmatch(crc_hex):
         raise ReportError("picture", picture)
@@ -164,6 +170,10 @@ def parse_report(text: str | None) -> Report:
         raise ReportError("levels", levels)
     if manual not in ("m0", "m1"):
         raise ReportError("manual", manual)
+    legacy, refused = (
+        _uint(part, "unsequenced")
+        for part in _ints(_prefixed(extra, "x", "unsequenced"), 2, "unsequenced")
+    )
     return Report(
         location=location,
         first_row=first,
@@ -179,6 +189,8 @@ def parse_report(text: str | None) -> Report:
         locate=locate,
         ambient=(ambient[0], ambient[1], ambient[2]),
         manual=manual == "m1",
+        legacy=legacy,
+        refused=refused,
     )
 
 
@@ -192,5 +204,5 @@ def format_report(report: Report) -> str:
         f"|{report.first_row}.{report.row_count}.{report.rack_rows}.{report.cols}"
         f"|b{report.boot:08x}|s{report.counter}|c{report.pseq}.{report.lseq}"
         f"|p{report.picture:08x}|l{report.level}.{report.locate}.{r}.{g}.{b}"
-        f"|m{1 if report.manual else 0}"
+        f"|m{1 if report.manual else 0}|x{report.legacy}.{report.refused}"
     )

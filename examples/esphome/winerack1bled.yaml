@@ -298,16 +298,17 @@ substitutions:
     };
 
   # "<grid>|<bin or ->|<r>.<g>.<b>|<locate pseq or 0>": the grid as stored
-  # (accept_grid keeps it upper case), "-" before anything was sent, and the
+  # (accept_grid keeps it upper case), "-" until a picture was first taken
+  # this boot (`sent` false; a light_row on a fresh board ends it too), and the
   # located bin as a row letter and column number with the colour it is drawn
   # in and the number of the locate command that lit it. tests/cpp compiles
   # this text.
   picture_text: |-
-    auto picture_text = [](const uint8_t *cells, int located, int lit_r, int lit_g,
-                           int lit_b, uint32_t locate_seq) -> std::string {
+    auto picture_text = [](const uint8_t *cells, bool sent, int located, int lit_r,
+                           int lit_g, int lit_b, uint32_t locate_seq) -> std::string {
       std::string text;
       text.reserve(${rack_cells} + 32);
-      if (cells[0] == 0) {
+      if (!sent) {
         text += '-';
       } else {
         for (int i = 0; i < ${rack_cells}; i++) text += (char) cells[i];
@@ -322,18 +323,21 @@ substitutions:
     };
 
   # The Display state line: protocol, Location, rows, boot id, report counter,
-  # last accepted picture.levels commands, picture fingerprint, levels, Manual.
-  # tests/cpp compiles this text.
+  # last accepted picture.levels commands, picture fingerprint, levels, Manual,
+  # unsequenced actions taken.sequenced commands refused. docs/board-protocol.md
+  # is the specification. tests/cpp compiles this text.
   report_text: |-
     auto report_text = [](uint32_t boot, uint32_t counter, uint32_t pseq, uint32_t lseq,
                           uint32_t picture, int level, int locate, int amb_r, int amb_g,
-                          int amb_b, bool manual) -> std::string {
-      char line[160];
-      snprintf(line, sizeof line, "v1|%s|%d.%d.%d.%d|b%08lx|s%lu|c%lu.%lu|p%08lx|l%d.%d.%d.%d.%d|m%d",
+                          int amb_b, bool manual, uint32_t legacy,
+                          uint32_t refused) -> std::string {
+      char line[192];
+      snprintf(line, sizeof line,
+               "v1|%s|%d.%d.%d.%d|b%08lx|s%lu|c%lu.%lu|p%08lx|l%d.%d.%d.%d.%d|m%d|x%lu.%lu",
                "${rack_location}", ${node_first_row}, ${node_rows}, ${rack_rows}, ${rack_cols},
                (unsigned long) boot, (unsigned long) counter, (unsigned long) pseq,
                (unsigned long) lseq, (unsigned long) picture, level, locate, amb_r, amb_g,
-               amb_b, manual ? 1 : 0);
+               amb_b, manual ? 1 : 0, (unsigned long) legacy, (unsigned long) refused);
       return std::string(line);
     };
 

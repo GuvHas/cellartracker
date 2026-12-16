@@ -34,14 +34,17 @@ uint32_t crc(const std::string &w_text) {
 #include "rack1a/report_crc32.inc"
   return report_crc32(w_text);
 }
-std::string picture(const uint8_t *w_cells, int w_located, int r, int g, int b, uint32_t seq) {
+std::string picture(const uint8_t *w_cells, bool w_sent, int w_located, int r, int g, int b,
+                    uint32_t seq) {
 #include "rack1a/picture_text.inc"
-  return picture_text(w_cells, w_located, r, g, b, seq);
+  return picture_text(w_cells, w_sent, w_located, r, g, b, seq);
 }
 std::string report(uint32_t w_boot, uint32_t w_counter, uint32_t w_pseq, uint32_t w_lseq,
-                   uint32_t pic, int w_level, int w_locate, int ar, int ag, int ab, bool w_manual) {
+                   uint32_t pic, int w_level, int w_locate, int ar, int ag, int ab, bool w_manual,
+                   uint32_t w_legacy, uint32_t w_refused) {
 #include "rack1a/report_text.inc"
-  return report_text(w_boot, w_counter, w_pseq, w_lseq, pic, w_level, w_locate, ar, ag, ab, w_manual);
+  return report_text(w_boot, w_counter, w_pseq, w_lseq, pic, w_level, w_locate, ar, ag, ab, w_manual,
+                     w_legacy, w_refused);
 }
 }  // namespace r1a
 
@@ -51,9 +54,11 @@ uint32_t crc(const std::string &w_text) {
   return report_crc32(w_text);
 }
 std::string report(uint32_t w_boot, uint32_t w_counter, uint32_t w_pseq, uint32_t w_lseq,
-                   uint32_t pic, int w_level, int w_locate, int ar, int ag, int ab, bool w_manual) {
+                   uint32_t pic, int w_level, int w_locate, int ar, int ag, int ab, bool w_manual,
+                   uint32_t w_legacy, uint32_t w_refused) {
 #include "rack1b/report_text.inc"
-  return report_text(w_boot, w_counter, w_pseq, w_lseq, pic, w_level, w_locate, ar, ag, ab, w_manual);
+  return report_text(w_boot, w_counter, w_pseq, w_lseq, pic, w_level, w_locate, ar, ag, ab, w_manual,
+                     w_legacy, w_refused);
 }
 }  // namespace r1b
 
@@ -62,14 +67,17 @@ uint32_t crc(const std::string &w_text) {
 #include "rack2/report_crc32.inc"
   return report_crc32(w_text);
 }
-std::string picture(const uint8_t *w_cells, int w_located, int r, int g, int b, uint32_t seq) {
+std::string picture(const uint8_t *w_cells, bool w_sent, int w_located, int r, int g, int b,
+                    uint32_t seq) {
 #include "rack2/picture_text.inc"
-  return picture_text(w_cells, w_located, r, g, b, seq);
+  return picture_text(w_cells, w_sent, w_located, r, g, b, seq);
 }
 std::string report(uint32_t w_boot, uint32_t w_counter, uint32_t w_pseq, uint32_t w_lseq,
-                   uint32_t pic, int w_level, int w_locate, int ar, int ag, int ab, bool w_manual) {
+                   uint32_t pic, int w_level, int w_locate, int ar, int ag, int ab, bool w_manual,
+                   uint32_t w_legacy, uint32_t w_refused) {
 #include "rack2/report_text.inc"
-  return report_text(w_boot, w_counter, w_pseq, w_lseq, pic, w_level, w_locate, ar, ag, ab, w_manual);
+  return report_text(w_boot, w_counter, w_pseq, w_lseq, pic, w_level, w_locate, ar, ag, ab, w_manual,
+                     w_legacy, w_refused);
 }
 }  // namespace r2
 
@@ -101,34 +109,41 @@ TEST_SUITE("board report") {
 
   TEST_CASE("a board that has been sent nothing holds the boot picture") {
     const auto empty = cells("", 49);
-    CHECK(r2::picture(empty.data(), -1, 0, 0, 0, 0) == "-|-|0.0.0|0");
+    CHECK(r2::picture(empty.data(), false, -1, 0, 0, 0, 0) == "-|-|0.0.0|0");
+    // Not the cells: a board whose first row was set by hand holds a picture.
+    const auto by_hand = cells(std::string(7, '.') + "R" + std::string(41, '.'), 49);
+    CHECK(r2::picture(by_hand.data(), false, -1, 0, 0, 0, 0) == "-|-|0.0.0|0");
+    CHECK(r2::picture(by_hand.data(), true, -1, 0, 0, 0, 0) ==
+          std::string(7, '.') + "R" + std::string(41, '.') + "|-|0.0.0|0");
   }
 
   TEST_CASE("the picture text names the grid, the located bin and its command") {
     const std::string grid = repeat("RUUPANW", 7);
     const auto held = cells(grid, 49);
-    CHECK(r2::picture(held.data(), -1, 0, 0, 0, 0) == grid + "|-|0.0.0|0");
+    CHECK(r2::picture(held.data(), true, -1, 0, 0, 0, 0) == grid + "|-|0.0.0|0");
     // C5 on a 7-column rack: row 2, column 4.
-    CHECK(r2::picture(held.data(), 2 * 7 + 4, 150, 120, 0, 41) == grid + "|C5|150.120.0|41");
+    CHECK(r2::picture(held.data(), true, 2 * 7 + 4, 150, 120, 0, 41) == grid + "|C5|150.120.0|41");
     // The texts the vectors file fingerprints.
     for (const auto &[text, want] : vectors()) {
-      if (text == grid + "|C5|150.120.0|41") CHECK(r2::crc(r2::picture(held.data(), 18, 150, 120, 0, 41)) == want);
+      if (text == grid + "|C5|150.120.0|41") CHECK(r2::crc(r2::picture(held.data(), true, 18, 150, 120, 0, 41)) == want);
     }
   }
 
   TEST_CASE("rack 1's 13 columns put N13 last") {
     const std::string grid = repeat(".", 182);
     const auto held = cells(grid, 182);
-    CHECK(r1a::picture(held.data(), 181, 1, 2, 3, 7) == grid + "|N13|1.2.3|7");
-    CHECK(r1a::picture(held.data(), 182, 1, 2, 3, 7) == grid + "|-|0.0.0|0");
+    CHECK(r1a::picture(held.data(), true, 181, 1, 2, 3, 7) == grid + "|N13|1.2.3|7");
+    CHECK(r1a::picture(held.data(), true, 182, 1, 2, 3, 7) == grid + "|-|0.0.0|0");
   }
 
   TEST_CASE("each board reports its own Location and rows") {
-    CHECK(r1a::report(0x8fa21c04u, 184, 41, 9, 0x3f9a21c0u, 50, 70, 255, 140, 40, false) ==
-          "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0");
-    CHECK(r1b::report(1, 0, 0, 0, 0, 100, 100, 255, 140, 40, true) ==
-          "v1|Rack 1|7.7.14.13|b00000001|s0|c0.0|p00000000|l100.100.255.140.40|m1");
-    CHECK(r2::report(0xffffffffu, 4294967295u, 4294967295u, 0, 0xffffffffu, 1, 1, 1, 0, 0, false) ==
-          "v1|Rack 2|0.7.7.7|bffffffff|s4294967295|c4294967295.0|pffffffff|l1.1.1.0.0|m0");
+    CHECK(r1a::report(0x8fa21c04u, 184, 41, 9, 0x3f9a21c0u, 50, 70, 255, 140, 40, false, 0, 0) ==
+          "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0");
+    CHECK(r1b::report(1, 0, 0, 0, 0, 100, 100, 255, 140, 40, true, 3, 12) ==
+          "v1|Rack 1|7.7.14.13|b00000001|s0|c0.0|p00000000|l100.100.255.140.40|m1|x3.12");
+    CHECK(r2::report(0xffffffffu, 4294967295u, 2147483647u, 0, 0xffffffffu, 1, 1, 1, 0, 0, false,
+                     4294967295u, 4294967295u) ==
+          "v1|Rack 2|0.7.7.7|bffffffff|s4294967295|c2147483647.0|pffffffff|l1.1.1.0.0|m0"
+          "|x4294967295.4294967295");
   }
 }

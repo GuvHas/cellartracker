@@ -77,7 +77,7 @@ def test_locate_colour_matches_the_boards():
     assert locate_colour((0, 0, 1), DEFAULT_LOCATE) == (0, 0, 1)
 
 
-REPORT = "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0"
+REPORT = "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0"
 
 
 def test_a_report_decodes():
@@ -97,6 +97,8 @@ def test_a_report_decodes():
         locate=70,
         ambient=(255, 140, 40),
         manual=False,
+        legacy=0,
+        refused=0,
     )
 
 
@@ -107,24 +109,34 @@ def test_a_report_round_trips():
 @pytest.mark.parametrize(
     ("text", "why"),
     [
-        ("v2|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0", "version"),
+        ("v2|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "version"),
         ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40", "fields"),
-        ("v1||0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0", "location"),
-        ("v1|" + "x" * 33 + "|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0", "location"),
-        ("v1|Rack 1|0.0.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0", "rows"),
-        ("v1|Rack 1|10.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0", "rows"),
-        ("v1|Rack 1|0.7.14.0|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0", "rows"),
-        ("v1|Rack 1|0.7.14.13|bzzzz|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0", "boot"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s-1|c41.9|p3f9a21c0|l50.70.255.140.40|m0", "counter"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41|p3f9a21c0|l50.70.255.140.40|m0", "sequence"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c|l50.70.255.140.40|m0", "picture"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l0.70.255.140.40|m0", "levels"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.101.255.140.40|m0", "levels"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.256.140.40|m0", "levels"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.0.0.0|m0", "levels"),
-        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m2", "manual"),
+        ("v1||0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "location"),
+        (
+            "v1|" + "x" * 33 + "|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0.0",
+            "location",
+        ),
+        ("v1|Rack 1|0.0.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "rows"),
+        ("v1|Rack 1|10.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "rows"),
+        ("v1|Rack 1|0.7.14.0|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "rows"),
+        ("v1|Rack 1|0.7.14.13|bzzzz|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "boot"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s-1|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "counter"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41|p3f9a21c0|l50.70.255.140.40|m0|x0.0", "sequence"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c|l50.70.255.140.40|m0|x0.0", "picture"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l0.70.255.140.40|m0|x0.0", "levels"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.101.255.140.40|m0|x0.0", "levels"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.256.140.40|m0|x0.0", "levels"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.0.0.0|m0|x0.0", "levels"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m2|x0.0", "manual"),
         ("", "fields"),
         (None, "fields"),
+        ("v1|Rack 1|0.7.14.13|b00000000|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0.0", "boot"),
+        (
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s1|c2147483648.0|p00000000|l50.70.1.1.1|m0|x0.0",
+            "sequence",
+        ),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0", "unsequenced"),
+        ("v1|Rack 1|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|y0.0", "unsequenced"),
     ],
 )
 def test_a_bad_report_is_refused_with_its_reason(text, why):
@@ -139,3 +151,20 @@ def test_a_location_with_a_delimiter_cannot_be_formatted():
 
     with pytest.raises(ReportError):
         format_report(replace(r, location="Rack|1"))
+
+
+def test_a_report_counts_unsequenced_and_refused_commands():
+    """x<legacy>.<refused>: unsequenced actions the board took this boot, and
+    sequenced ones it refused (wrong boot, bad content) - so a board an old
+    blueprint is still painting can never look confirmed."""
+    r = parse_report(REPORT.replace("|x0.0", "|x3.12"))
+    assert (r.legacy, r.refused) == (3, 12)
+    assert format_report(r).endswith("|m0|x3.12")
+
+
+def test_the_longest_report_fits_a_text_sensor():
+    longest = (
+        "v1|" + "L" * 32 + "|255.255.255.255|bffffffff|s4294967295"
+        "|c2147483647.2147483647|pffffffff|l100.100.255.255.255|m1|x4294967295.4294967295"
+    )
+    assert len(longest) <= 160
