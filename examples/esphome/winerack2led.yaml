@@ -90,6 +90,10 @@ substitutions:
   rack_rows: "7" # rows A..G, one strand each
   rack_cols: "7" # bin columns 1..7
   rack_cells: "49" # rack_rows * rack_cols
+  # The rack's CellarTracker Location, as in the integration's LED racks
+  # option. The board says it in its Display state, so the integration knows
+  # which rack and rows it drives.
+  rack_location: "Rack 2"
   bin_width_mm: "95" # one bin, wall to wall - the same bins as rack 1
   strip_density: "60" # LEDs per metre, cut line to cut line
   din_column: "7" # fed from the bin-7 end: A7, B7 ... are pixel 0
@@ -252,6 +256,62 @@ substitutions:
       const int lit_b = to_byte(want_b);
       if ((lit_r | lit_g | lit_b) == 0) return Color(${colour_locate});
       return Color(lit_r, lit_g, lit_b);
+    };
+
+  # What this board says it holds, for the integration (0.0.48, the design's
+  # "Report protocol"). The picture fingerprint is CRC-32/ISO-HDLC, zlib's
+  # crc32, over picture_text; tests/board_report_vectors.txt holds the vectors
+  # this C++ and the integration's board_report.py are both tested against.
+  # tests/cpp compiles this text.
+  report_crc32: |-
+    auto report_crc32 = [](const std::string &text) -> uint32_t {
+      uint32_t crc = 0xFFFFFFFFu;
+      for (char ch : text) {
+        crc ^= (uint32_t) (uint8_t) ch;
+        for (int bit = 0; bit < 8; bit++)
+          crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+      }
+      return crc ^ 0xFFFFFFFFu;
+    };
+
+  # "<grid>|<bin or ->|<r>.<g>.<b>|<locate pseq or 0>": the grid as stored
+  # (accept_grid keeps it upper case), "-" before anything was sent, and the
+  # located bin as a row letter and column number with the colour it is drawn
+  # in and the number of the locate command that lit it. tests/cpp compiles
+  # this text.
+  picture_text: |-
+    auto picture_text = [](const uint8_t *cells, int located, int lit_r, int lit_g,
+                           int lit_b, uint32_t locate_seq) -> std::string {
+      std::string text;
+      text.reserve(${rack_cells} + 32);
+      if (cells[0] == 0) {
+        text += '-';
+      } else {
+        for (int i = 0; i < ${rack_cells}; i++) text += (char) cells[i];
+      }
+      if (located < 0 || located >= ${rack_cells}) return text + "|-|0.0.0|0";
+      text += '|';
+      text += (char) ('A' + located / ${rack_cols});
+      text += std::to_string(located % ${rack_cols} + 1);
+      text += '|' + std::to_string(lit_r) + '.' + std::to_string(lit_g) + '.' +
+              std::to_string(lit_b) + '|' + std::to_string((unsigned long) locate_seq);
+      return text;
+    };
+
+  # The Display state line: protocol, Location, rows, boot id, report counter,
+  # last accepted picture.levels commands, picture fingerprint, levels, Manual.
+  # tests/cpp compiles this text.
+  report_text: |-
+    auto report_text = [](uint32_t boot, uint32_t counter, uint32_t pseq, uint32_t lseq,
+                          uint32_t picture, int level, int locate, int amb_r, int amb_g,
+                          int amb_b, bool manual) -> std::string {
+      char line[160];
+      snprintf(line, sizeof line, "v1|%s|%d.%d.%d.%d|b%08lx|s%lu|c%lu.%lu|p%08lx|l%d.%d.%d.%d.%d|m%d",
+               "${rack_location}", ${node_first_row}, ${node_rows}, ${rack_rows}, ${rack_cols},
+               (unsigned long) boot, (unsigned long) counter, (unsigned long) pseq,
+               (unsigned long) lseq, (unsigned long) picture, level, locate, amb_r, amb_g,
+               amb_b, manual ? 1 : 0);
+      return std::string(line);
     };
 
   # The Firmware update sensor's label for each OTA state. Matched by name,

@@ -1,0 +1,196 @@
+"""The Display state report a rack board publishes (0.0.48), and its picture fingerprint.
+
+A board on 0.0.48 firmware has one diagnostic text sensor, *Display state*,
+that it publishes whenever what it holds changes::
+
+    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0
+
+protocol version | rack Location | first row.row count.rack rows.columns |
+boot session id | report counter | last accepted picture.levels sequence |
+picture fingerprint | overview %.locator %.Ambient r.g.b | Manual control.
+
+The picture fingerprint is CRC-32/ISO-HDLC (zlib's ``crc32``) over
+``<grid>|<bin or ->|<r>.<g>.<b>|<locate pseq or 0>``: the grid upper case
+and whole (``-`` for the empty picture a board boots with), and the located
+bin with the colour the board draws and the sequence number of the command
+that lit it. The boards compute the same in C++ (``report_crc32`` in the
+node YAML); tests/board_report_vectors.txt holds the vectors both are tested
+against.
+
+Pure: no Home Assistant imports, so the board model in the tests and the
+integration decode reports the same way.
+"""
+
+from __future__ import annotations
+
+import re
+import zlib
+from dataclasses import dataclass
+
+PROTOCOL = 1
+#: The picture a board holds after it boots, before anything is sent.
+BOOT_PICTURE = "-"
+#: Longest rack Location a report may carry.
+MAX_LOCATION = 32
+
+#: A located bin as fingerprinted: bin id, the colour drawn, the pseq of the
+#: locate command that lit it.
+Located = tuple[str, tuple[int, int, int], int]
+
+_HEX8 = re.compile(r"[0-9a-f]{8}")
+_UINT = re.compile(r"0|[1-9][0-9]{0,9}")
+
+
+class ReportError(ValueError):
+    """A report that cannot be trusted; ``reason`` names the field."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Report:
+    location: str
+    first_row: int
+    row_count: int
+    rack_rows: int
+    cols: int
+    boot: int
+    counter: int
+    pseq: int
+    lseq: int
+    picture: int
+    level: int
+    locate: int
+    ambient: tuple[int, int, int]
+    manual: bool
+
+
+def crc32(text: str) -> int:
+    """CRC-32/ISO-HDLC of ASCII ``text``."""
+    return zlib.crc32(text.encode("ascii")) & 0xFFFFFFFF
+
+
+def locate_colour(
+    requested: tuple[int, int, int], default: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    """The colour a board draws a locator in: the firmware's locate_colour.
+
+    Each channel clamped to 0-255; all three 0 is the board's configured
+    colour (``colour_locate``).
+    """
+    lit = tuple(max(0, min(255, int(v))) for v in requested)
+    if not any(lit):
+        return default
+    return (lit[0], lit[1], lit[2])
+
+
+def fingerprint_text(grid: str, located: Located | None) -> str:
+    """The text a picture's fingerprint is the CRC of."""
+    picture = grid.upper()
+    if located is None:
+        return f"{picture}|-|0.0.0|0"
+    bin_id, (r, g, b), pseq = located
+    return f"{picture}|{bin_id.upper()}|{r}.{g}.{b}|{pseq}"
+
+
+def fingerprint(grid: str, located: Located | None) -> int:
+    """The picture fingerprint a board holding ``grid`` and ``located`` reports."""
+    return crc32(fingerprint_text(grid, located))
+
+
+def _uint(text: str, reason: str, low: int = 0, high: int = 0xFFFFFFFF) -> int:
+    if not _UINT.fullmatch(text):
+        raise ReportError(reason, text)
+    value = int(text)
+    if not low <= value <= high:
+        raise ReportError(reason, text)
+    return value
+
+
+def _ints(text: str, count: int, reason: str) -> list[str]:
+    parts = text.split(".")
+    if len(parts) != count:
+        raise ReportError(reason, text)
+    return parts
+
+
+def _prefixed(field: str, prefix: str, reason: str) -> str:
+    if not field.startswith(prefix):
+        raise ReportError(reason, field)
+    return field[len(prefix) :]
+
+
+def _location_ok(location: str) -> bool:
+    return (
+        0 < len(location) <= MAX_LOCATION
+        and "|" not in location
+        and all(ch.isprintable() for ch in location)
+        and location == location.strip()
+    )
+
+
+def parse_report(text: str | None) -> Report:
+    """Decode a Display state report; ReportError says which field is wrong."""
+    if not isinstance(text, str):
+        raise ReportError("fields")
+    fields = text.split("|")
+    if len(fields) != 9:
+        raise ReportError("fields", str(len(fields)))
+    version, location, shape, boot, counter, seq, picture, levels, manual = fields
+    if version != f"v{PROTOCOL}":
+        raise ReportError("version", version)
+    if not _location_ok(location):
+        raise ReportError("location", location)
+    first, rows, rack_rows, cols = (_uint(part, "rows", 0, 255) for part in _ints(shape, 4, "rows"))
+    if rows < 1 or rack_rows < 1 or cols < 1 or first + rows > rack_rows:
+        raise ReportError("rows", shape)
+    boot_hex = _prefixed(boot, "b", "boot")
+    if not _HEX8.fullmatch(boot_hex):
+        raise ReportError("boot", boot)
+    count = _uint(_prefixed(counter, "s", "counter"), "counter")
+    pseq, lseq = (
+        _uint(part, "sequence") for part in _ints(_prefixed(seq, "c", "sequence"), 2, "sequence")
+    )
+    crc_hex = _prefixed(picture, "p", "picture")
+    if not _HEX8.fullmatch(crc_hex):
+        raise ReportError("picture", picture)
+    parts = _ints(_prefixed(levels, "l", "levels"), 5, "levels")
+    level = _uint(parts[0], "levels", 1, 100)
+    locate = _uint(parts[1], "levels", 1, 100)
+    ambient = tuple(_uint(part, "levels", 0, 255) for part in parts[2:])
+    if not any(ambient):
+        raise ReportError("levels", levels)
+    if manual not in ("m0", "m1"):
+        raise ReportError("manual", manual)
+    return Report(
+        location=location,
+        first_row=first,
+        row_count=rows,
+        rack_rows=rack_rows,
+        cols=cols,
+        boot=int(boot_hex, 16),
+        counter=count,
+        pseq=pseq,
+        lseq=lseq,
+        picture=int(crc_hex, 16),
+        level=level,
+        locate=locate,
+        ambient=(ambient[0], ambient[1], ambient[2]),
+        manual=manual == "m1",
+    )
+
+
+def format_report(report: Report) -> str:
+    """The report as a board publishes it (the inverse of parse_report)."""
+    if not _location_ok(report.location):
+        raise ReportError("location", report.location)
+    r, g, b = report.ambient
+    return (
+        f"v{PROTOCOL}|{report.location}"
+        f"|{report.first_row}.{report.row_count}.{report.rack_rows}.{report.cols}"
+        f"|b{report.boot:08x}|s{report.counter}|c{report.pseq}.{report.lseq}"
+        f"|p{report.picture:08x}|l{report.level}.{report.locate}.{r}.{g}.{b}"
+        f"|m{1 if report.manual else 0}"
+    )

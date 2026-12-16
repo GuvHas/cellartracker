@@ -1,0 +1,16 @@
+# Picture fingerprints shared by tests/test_board_report.py and
+# tests/cpp/test_board_report.cpp: what both the integration (Python, zlib)
+# and the boards (the `report_crc32` C++ in the node YAML) must compute.
+# One vector per line: the fingerprint text, a tab, the CRC-32/ISO-HDLC in
+# lower-case hex (8 digits). Lines starting with # are comments.
+#
+# The text is "<grid>|<bin or ->|<r>.<g>.<b>|<locate pseq or 0>", the grid
+# upper case and whole, "-" for the empty picture a board boots with.
+# The first line is the standard check value of CRC-32/ISO-HDLC.
+123456789	cbf43926
+-|-|0.0.0|0	b78ab558
+.................................................|-|0.0.0|0	b2b545ad
+RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|-|0.0.0|0	54b0ef49
+RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|150.120.0|41	6845237a
+RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|150.120.0|42	f14c72c0
+RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|255.255.255|42	be325063
