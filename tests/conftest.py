@@ -240,6 +240,12 @@ class ServiceCall:
         self.return_response = return_response
 
 
+def _callback(func):
+    """Stub of homeassistant.core.callback: marks the function like upstream."""
+    func._hass_callback = True
+    return func
+
+
 class _Event(typing.Generic[_DataT]):  # noqa: UP046
     """Stub of homeassistant.core.Event, generic over its data like upstream."""
 
@@ -248,7 +254,7 @@ _module(
     "homeassistant.core",
     HomeAssistant=object,
     Event=_Event,
-    callback=lambda func: func,
+    callback=_callback,
     SupportsResponse=SupportsResponse,
     ServiceCall=ServiceCall,
     ServiceResponse=dict,

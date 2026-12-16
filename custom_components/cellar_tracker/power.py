@@ -172,6 +172,23 @@ def _rows_at(
     return {key: load_rows(load, levels[key], ambient) for key, load in loads.items()}
 
 
+def held_rows(
+    loads: Mapping[str, RackLoad],
+    retained: Mapping[str, RackLoad] | None,
+    levels: Mapping[str, int],
+    ambient: Sequence[int],
+) -> dict[str, Rows]:
+    """Each rack's rows at ``levels``, on its new picture or the one it may still hold."""
+    out = {}
+    for key, load in loads.items():
+        rows = load_rows(load, levels[key], ambient)
+        old = None if retained is None else retained.get(key)
+        if old is not None and old != load:
+            rows = reserve(rows, load_rows(old, levels[key], ambient))
+        out[key] = rows
+    return out
+
+
 def _largest_factor(fits: Callable[[float], bool], steps: int = 20) -> float:
     """The largest factor in [0, 1] that ``fits``, which only gets harder as it grows."""
     if fits(1.0):
@@ -209,11 +226,14 @@ def transition_levels(
     shown: Mapping[str, Rows],
     ambient: Sequence[int],
     budget_a: float,
+    retained: Mapping[str, RackLoad] | None = None,
 ) -> dict[str, int]:
     """The levels to send now on the way from ``shown`` to ``target``.
 
     ``sent`` is each rack's level as last sent, ``shown`` what its rows were
-    estimated to draw then.
+    estimated to draw then. ``retained`` is the picture and locator the boards
+    may still hold: new levels can reach a board before its new picture does,
+    so every step is costed on both, row by row (``held_rows``).
 
     ``target`` itself when the way there stays within budget row by row.
     Otherwise a first step: every rack at no more than it shows now or its
@@ -222,7 +242,11 @@ def transition_levels(
     to dim, and works it out again then.
     """
     budget = budget_a * 1000
-    if envelope(shown, _rows_at(loads, target, ambient)) <= budget:
+
+    def rows(levels: Mapping[str, int]) -> dict[str, Rows]:
+        return held_rows(loads, retained, levels, ambient)
+
+    if envelope(shown, rows(target)) <= budget:
         return dict(target)
 
     def step(factor: float) -> dict[str, int]:
@@ -234,7 +258,7 @@ def transition_levels(
         }
 
     factor = _largest_factor(
-        lambda f: envelope(shown, _rows_at(loads, step(f), ambient)) <= budget
+        lambda f: envelope(shown, rows(step(f))) <= budget
     )
     return step(factor)
 

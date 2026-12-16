@@ -12,7 +12,11 @@ locator out of date, and a picture never makes levels out of date.
 
 When the way from what the racks show now to the new levels could pass the
 budget, row by row, the levels go in two steps: first only down, and two
-seconds later the rest, worked out again from whatever is asked for then. A
+seconds later the rest, worked out again from whatever is asked for then.
+New levels can reach a board before its new picture does, so a step is
+costed on both the new picture and the one the board may still hold: turning
+a bright rack off keeps its levels until the dark picture has had its two
+seconds. A
 newer change replaces a second step still waiting. Two seconds is a
 schedule, not an acknowledgement: the integration cannot see whether a
 board took the first step (a board that is offline did not), so this is
@@ -26,14 +30,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .lighting import LightingOptions
-from .power import RackLoad, Rows, effective_levels, load_rows, transition_levels
+from .power import RackLoad, Rows, effective_levels, held_rows, load_rows, transition_levels
 from .rack_lights import (
     SIGNAL_RACK_LIGHTS,
     lighting,
@@ -64,6 +68,9 @@ class _Sent:
 class _Power:
     coordinator: Any = None
     racks: dict[str, _Sent] = field(default_factory=dict)
+    # The pictures and locators as of the last rebalance: what a board may
+    # still hold when new levels reach it first.
+    retained: dict[str, RackLoad] = field(default_factory=dict)
     cancel_step: Callable[[], None] | None = None
     busy: bool = False
 
@@ -165,7 +172,9 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
         shown,
         ambient,
         options.budget_a,
+        retained=state.retained,
     )
+    held = held_rows(loads, state.retained, step, ambient)
     changed = False
     for key, load in loads.items():
         record = sent[key]
@@ -177,12 +186,16 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
             record.level, record.locate, record.ambient = payload
             record.revision += 1
             changed = True
-        record.rows = load_rows(load, record.level, ambient)
+        record.rows = (
+            held[key] if load.fixed is None else load_rows(load, record.level, ambient)
+        )
+    state.retained = dict(loads)
     if state.cancel_step is not None:
         state.cancel_step()
         state.cancel_step = None
     if step != target:
 
+        @callback
         def second_step(_now: object) -> None:
             state.cancel_step = None
             rebalance(hass)

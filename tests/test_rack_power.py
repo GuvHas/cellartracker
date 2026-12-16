@@ -160,3 +160,25 @@ def test_the_estimate_sensor():
     assert sensor.extra_state_attributes["budget"] == 14.0
     assert sensor.extra_state_attributes["estimate_complete"] is True
     assert sensor.extra_state_attributes["manual_racks"] == []
+
+
+def test_lights_off_does_not_raise_the_levels_before_the_dark_picture_lands():
+    """Codex, PR #58: set_levels can reach a board before the dark picture."""
+    hass, _ = make()
+    before = levels(hass, "Rack 1")
+    assert before < 100
+    asyncio.run(hass.services.async_call(DOMAIN, "turn_off_racks", {}))
+    assert levels(hass, "Rack 1") == before
+    run_later(hass)
+    assert levels(hass, "Rack 1") == 100
+
+
+def test_the_second_step_runs_on_the_event_loop():
+    """Codex, PR #58: async_call_later runs a plain function in the executor."""
+    hass, _ = make()
+    call(hass, {"location": "Rack 1", "preset": "night"})
+    run_later(hass)
+    call(hass, {"location": "Rack 1", "preset": "full"})
+    call(hass, {"location": "Rack 2", "preset": "full"})
+    waiting = [action for _delay, action, cancelled in hass.later if not cancelled]
+    assert waiting and all(getattr(a, "_hass_callback", False) for a in waiting)
