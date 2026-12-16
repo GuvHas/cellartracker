@@ -66,7 +66,8 @@ def lighting_status(
     state = lighting_state(hass, rack, idle_off, now)
     settings = lighting(hass, rack.location)
     # Imported here: the budget reads the rack state this module reads.
-    from .rack_power import levels as effective, levels_revision
+    from .rack_power import levels as effective
+    from .rack_power import levels_revision
 
     status: dict[str, Any] = {
         "location": rack.location,

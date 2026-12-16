@@ -82,9 +82,19 @@ class BoardModel:
     cells: str | None = None
     locator: str | None = None
     manual: bool = False
+    # What set_levels and the *_levels picture actions left; None before any.
+    levels: tuple[int, ...] | None = None
     log: list[str] = field(default_factory=list)
 
     def receive(self, action: str, data: dict[str, Any]) -> None:
+        keys = ("level", "locate_level", "ambient_r", "ambient_g", "ambient_b")
+        if action.endswith("_levels"):
+            self.levels = tuple(int(data[k]) for k in keys)
+            # The picture actions with levels are logged as the picture
+            # action: the levels come with it, in the same call.
+            action = action.removesuffix("_levels")
+            if action == "set":
+                action = "set_levels"
         self.log.append(action)
         if action == "light_rack":
             self.cells = data["grid"]
@@ -98,7 +108,7 @@ class BoardModel:
             self.manual = bool(data["manual"])
 
     def reboot(self) -> None:
-        self.cells, self.locator, self.manual = None, None, False
+        self.cells, self.locator, self.manual, self.levels = None, None, False, None
 
 
 class Cellar:

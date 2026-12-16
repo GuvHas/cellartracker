@@ -88,8 +88,8 @@ def test_a_dashboard_highlight_is_one_replace_rack_per_board():
         return w
 
     w = run(scenario())
-    assert w.actions() == per_board("replace_rack")
-    assert all(data == {"grid": HIGHLIGHT} for _, data in w.sent())
+    assert w.actions() == per_board("replace_rack_levels")
+    assert all(data["grid"] == HIGHLIGHT for _, data in w.sent())
 
 
 def test_a_dashboard_overview_sends_no_clear_first():
@@ -104,7 +104,7 @@ def test_a_dashboard_overview_sends_no_clear_first():
 
     w = run(scenario())
     assert not [a for a in w.actions() if a.endswith("_clear_all")]
-    assert w.actions() == per_board("replace_rack")
+    assert w.actions() == per_board("replace_rack_levels")
 
 
 def test_another_racks_request_sends_nothing():
@@ -129,8 +129,8 @@ def test_a_background_sync_keeps_a_locator_with_light_rack():
         return w
 
     w = run(scenario())
-    assert w.actions() == per_board("light_rack")
-    assert all(data == {"grid": OVERVIEW} for _, data in w.sent())
+    assert w.actions() == per_board("light_rack_levels")
+    assert all(data["grid"] == OVERVIEW for _, data in w.sent())
 
 
 def test_the_controls_scripts_overview_is_one_replace_rack_per_board():
@@ -142,8 +142,8 @@ def test_the_controls_scripts_overview_is_one_replace_rack_per_board():
         return w
 
     w = run(scenario())
-    assert w.actions() == per_board("replace_rack")
-    assert all(data == {"grid": OVERVIEW} for _, data in w.sent())
+    assert w.actions() == per_board("replace_rack_levels")
+    assert all(data["grid"] == OVERVIEW for _, data in w.sent())
 
 
 def test_the_controls_scripts_off_is_one_clear_all_per_board():
@@ -179,7 +179,7 @@ def test_a_sync_repaints_only_over_the_overview(showing, sent):
         await automation.settle()
         return w
 
-    assert run(scenario()).actions() == (per_board("light_rack") * 2 if sent else [])
+    assert run(scenario()).actions() == (per_board("light_rack_levels") * 2 if sent else [])
 
 
 def test_a_request_a_newer_one_has_replaced_sends_nothing():
@@ -199,7 +199,7 @@ def test_a_request_a_newer_one_has_replaced_sends_nothing():
         await automation.settle()
         return w
 
-    assert run(scenario()).actions() == per_board("replace_rack")
+    assert run(scenario()).actions() == per_board("replace_rack_levels")
 
 
 @pytest.mark.parametrize("picture", ["R" * (CELLS - 1), "X" * CELLS, 42])
@@ -269,8 +269,8 @@ def test_a_new_style_repaints_the_overview_without_ending_a_locator():
         return w
 
     w = run(scenario())
-    assert w.actions() == per_board("light_rack")
-    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+    assert w.actions() == per_board("light_rack_levels")
+    assert all(data["grid"] == AMBIENT for _, data in w.sent())
 
 
 def test_a_new_style_leaves_a_highlight_alone():
@@ -307,8 +307,8 @@ def test_a_sync_in_ambient_paints_warm_white():
         return w
 
     w = run(scenario())
-    assert w.actions() == per_board("light_rack")
-    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+    assert w.actions() == per_board("light_rack_levels")
+    assert all(data["grid"] == AMBIENT for _, data in w.sent())
 
 
 def test_the_controls_scripts_overview_in_ambient_is_warm_white():
@@ -320,8 +320,8 @@ def test_the_controls_scripts_overview_in_ambient_is_warm_white():
         return w
 
     w = run(scenario())
-    assert w.actions() == per_board("replace_rack")
-    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+    assert w.actions() == per_board("replace_rack_levels")
+    assert all(data["grid"] == AMBIENT for _, data in w.sent())
 
 
 def test_an_ambient_overview_from_the_dashboard_is_sent():
@@ -335,8 +335,8 @@ def test_an_ambient_overview_from_the_dashboard_is_sent():
         return w
 
     w = run(scenario())
-    assert w.actions() == per_board("replace_rack")
-    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+    assert w.actions() == per_board("replace_rack_levels")
+    assert all(data["grid"] == AMBIENT for _, data in w.sent())
 
 
 def test_a_board_coming_back_in_ambient_gets_warm_white():
@@ -353,5 +353,126 @@ def test_a_board_coming_back_in_ambient_gets_warm_white():
         return w
 
     w = run(scenario())
-    replaced = [data for action, data in w.sent() if action.endswith("_replace_rack")]
-    assert replaced and all(data == {"grid": AMBIENT} for data in replaced)
+    replaced = [data for action, data in w.sent() if action.endswith("_replace_rack_levels")]
+    assert replaced and all(data["grid"] == AMBIENT for data in replaced)
+
+
+# =============================================================================
+# Levels: brightness, locator brightness, Ambient's colour (0.0.47)
+# =============================================================================
+
+
+def levels(overview, revision, locate=100, ambient=(255, 140, 40)):
+    return {"overview": overview, "locate": locate, "ambient": list(ambient), "revision": revision}
+
+
+def sent_levels(data):
+    return (
+        int(data["level"]),
+        int(data["locate_level"]),
+        int(data["ambient_r"]),
+        int(data["ambient_g"]),
+        int(data["ambient_b"]),
+    )
+
+
+def test_new_levels_rescale_every_board_and_send_no_picture():
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, levels=levels(100, 1), manual=False)
+        automation = paint(w)
+        await automation.attribute_change(GRID_SENSOR, levels=levels(40, 2, locate=70))
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("set_levels")
+    assert all(sent_levels(data) == (40, 70, 255, 140, 40) for _, data in w.sent())
+
+
+def test_new_levels_under_manual_control_send_nothing():
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, levels=levels(100, 1), manual=True)
+        automation = paint(w)
+        await automation.attribute_change(GRID_SENSOR, levels=levels(40, 2))
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == []
+
+
+def test_newer_levels_during_a_run_win_on_every_board():
+    """A slider moved again while the first boards are being told: the old
+    run stops, and no board is left with the older level."""
+
+    async def scenario():
+        w = world()
+        w.call_latency = 1.0
+        w.set_attr(GRID_SENSOR, levels=levels(100, 1), manual=False)
+        automation = paint(w)
+        await automation.attribute_change(GRID_SENSOR, levels=levels(40, 2))
+        await w.advance(0.5)
+        await automation.attribute_change(GRID_SENSOR, levels=levels(80, 3))
+        await w.advance(10)
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    last = {}
+    for action, data in w.sent():
+        last[action] = sent_levels(data)[0]
+    assert last == {action: 80 for action in per_board("set_levels")}
+
+
+def test_every_picture_goes_with_the_levels_the_sensor_shows_when_it_is_sent():
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, levels=levels(30, 4, ambient=(200, 90, 10)))
+        automation = paint(w)
+        await automation.event(
+            "cellartracker_rack_paint", {"location": LOCATION, "grid": HIGHLIGHT, "highlight": True}
+        )
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("replace_rack_levels")
+    assert all(sent_levels(data) == (30, 100, 200, 90, 10) for _, data in w.sent())
+
+
+def test_a_board_coming_back_gets_the_latest_levels_with_each_picture():
+    """Newer levels landing between the two recovery sends: the second send
+    carries them, so the board ends at the newest."""
+
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, picture=OVERVIEW, revision=3, levels=levels(50, 1), manual=False)
+        automation = paint(w)
+        w.board_available(NODES[0], False)
+        w.board_available(NODES[0], True)
+        await automation.state_change(LIGHTS[0], "unavailable", "off")
+        await w.advance(3)
+        await automation.settle()
+        w.set_attr(GRID_SENSOR, levels=levels(20, 2))
+        await w.advance(10)
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    pictures = [sent_levels(d)[0] for a, d in w.sent() if a.endswith("_replace_rack_levels")]
+    assert pictures[0] == 50 and pictures[-1] == 20
+
+
+def test_without_levels_an_older_integration_paints_at_full():
+    async def scenario():
+        w = world()
+        automation = paint(w)
+        await automation.event(
+            "cellartracker_rack_paint", {"location": LOCATION, "grid": HIGHLIGHT, "highlight": True}
+        )
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert all(sent_levels(data) == (100, 100, 255, 140, 40) for _, data in w.sent())

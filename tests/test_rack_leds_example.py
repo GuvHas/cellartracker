@@ -880,7 +880,14 @@ def _blueprint_calls() -> list[dict]:
 def test_the_blueprints_call_the_nodes():
     """The rest of this section proves nothing if it finds no calls."""
     names = {_action(c) for c in _blueprint_calls()}
-    assert names == {"light_rack", "replace_rack", "light_bin", "clear_all", "set_manual_control"}
+    assert names == {
+        "light_rack_levels",
+        "replace_rack_levels",
+        "set_levels",
+        "light_bin",
+        "clear_all",
+        "set_manual_control",
+    }
 
 
 def test_every_call_goes_to_every_board_on_the_rack():
@@ -1142,7 +1149,7 @@ def test_the_showing_attribute_changing_is_not_a_reason_to_repaint():
     assert len(grid) == 1 and "to" in grid[0] and grid[0]["to"] is None
     assert "to" in synced and synced["to"] is None
     watched = {t["attribute"] for t in state if "attribute" in t}
-    assert watched == {"overview"}
+    assert watched == {"overview", "levels"}
 
 
 def test_the_showing_values_the_blueprint_checks_are_the_integrations():
@@ -1431,6 +1438,20 @@ def test_a_picture_and_its_levels_are_taken_together_or_not_at_all(action, plain
             assert body.index(line) > refused, (name, line)
         then = yaml.safe_dump(_actions(node)[action]["then"][0]["if"]["then"])
         assert then == yaml.safe_dump(_actions(node)[plain]["then"][0]["if"]["then"]), name
+
+
+def test_every_picture_the_blueprints_send_carries_its_levels():
+    """The plain light_rack and replace_rack would show a new picture at
+    whatever level the board had; the blueprints never send them."""
+    for call in _blueprint_calls():
+        action = _action(call)
+        if action in ("light_rack_levels", "replace_rack_levels", "set_levels"):
+            fields = set(call.get("data", {}))
+            assert {"level", "locate_level", "ambient_r", "ambient_g", "ambient_b"} <= fields
+            # Read when the call is made, from the grid sensor: never a value
+            # the run took at its start.
+            assert all("state_attr(grid_sensor, 'levels')" in str(call["data"][k])
+                       for k in ("level", "locate_level", "ambient_r")), call
 
 
 def test_the_pulse_state_starts_over_after_every_boot():
