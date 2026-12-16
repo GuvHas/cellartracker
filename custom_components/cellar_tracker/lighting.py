@@ -13,7 +13,8 @@ this module only decides the levels and the picture they are applied to.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 from .racks import Rack, ambient_grid
 
@@ -36,6 +37,11 @@ MIN_LEVEL = 1
 MAX_LEVEL = 100
 
 
+# Option keys: one level per preset, and Ambient's colour.
+CONF_PRESET_LEVEL = "preset_level_{}"
+CONF_AMBIENT_RGB = "ambient_rgb"
+
+
 def preset_style(preset: str) -> str:
     """The style a preset sets."""
     return STYLE_AMBIENT if preset == "ambient" else STYLE_COLOURS
@@ -48,6 +54,39 @@ class LightingSettings:
     brightness: int = MAX_LEVEL
     locator_brightness: int = MAX_LEVEL
     style: str = STYLE_COLOURS
+
+
+@dataclass(frozen=True)
+class LightingOptions:
+    """The Lighting presets options: each preset's level, and Ambient's colour."""
+
+    levels: Mapping[str, int] = field(default_factory=lambda: dict(DEFAULT_PRESET_LEVELS))
+    ambient_rgb: tuple[int, int, int] = DEFAULT_AMBIENT_RGB
+
+    def level(self, preset: str) -> int:
+        """The preset's level, the default where the options leave it out."""
+        return int(self.levels.get(preset, DEFAULT_PRESET_LEVELS[preset]))
+
+
+def options_from_entry(options: Mapping[str, Any]) -> LightingOptions:
+    """The Lighting presets options as an entry stores them; defaults if unusable.
+
+    The options flow refuses bad values, so anything wrong here was written by
+    hand or by an older release; the defaults keep the racks working.
+    """
+    levels = {
+        preset: options.get(CONF_PRESET_LEVEL.format(preset), DEFAULT_PRESET_LEVELS[preset])
+        for preset in PRESETS
+    }
+    ambient = options.get(CONF_AMBIENT_RGB, DEFAULT_AMBIENT_RGB)
+    try:
+        levels = {preset: int(level) for preset, level in levels.items()}
+        rgb = tuple(int(c) for c in ambient)
+    except (TypeError, ValueError):
+        return LightingOptions()
+    if options_errors(levels, rgb) or len(rgb) != 3:
+        return LightingOptions()
+    return LightingOptions(levels, (rgb[0], rgb[1], rgb[2]))
 
 
 def preset_of(settings: LightingSettings, levels: Mapping[str, int]) -> str:

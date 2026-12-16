@@ -16,7 +16,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .analytics import consume_year
-from .rack_lights import locator, manual, picture, showing
+from .lighting import LightingOptions, preset_of
+from .rack_lights import lighting, locator, manual, picture, showing, styled_overview
 from .racks import EMPTY, STATES, Rack, bottles_in_bin, parse_bin
 
 # What the sensor's state can be, in the order a dashboard lists them.
@@ -42,6 +43,8 @@ def lighting_status(
     bottles: Sequence[Mapping[str, Any]] | None,
     idle_off: int,
     now: datetime | None = None,
+    *,
+    options: LightingOptions | None = None,
 ) -> dict[str, Any]:
     """The rack's state with what explains it.
 
@@ -51,12 +54,23 @@ def lighting_status(
     and ``bottles`` describe a locate; ``until`` is None for a locate held
     until something else changes the rack. ``seconds_left`` is ``until`` as
     seconds from ``now``, rounded up.
+
+    ``preset``, ``style``, ``brightness``, ``locator_brightness`` and
+    ``ambient_rgb`` are the rack's requested lighting, kept under Manual
+    control too and applied when it goes back to Automatic.
     """
     now = dt_util.utcnow() if now is None else now
+    options = LightingOptions() if options is None else options
     state = lighting_state(hass, rack, idle_off, now)
+    settings = lighting(hass, rack.location)
     status: dict[str, Any] = {
         "location": rack.location,
         "state": state,
+        "preset": preset_of(settings, options.levels),
+        "style": settings.style,
+        "brightness": settings.brightness,
+        "locator_brightness": settings.locator_brightness,
+        "ambient_rgb": list(options.ambient_rgb),
         "lit_bins": None,
         "bin": None,
         "until": None,
@@ -82,6 +96,8 @@ def lighting_status(
             status["seconds_left"] = max(0, math.ceil((current.until - now).total_seconds()))
         return status
     if overview is not None:
-        grid = picture(hass, rack.location, overview, rack.cells, idle_off)
+        grid = picture(
+            hass, rack.location, styled_overview(hass, rack, overview), rack.cells, idle_off
+        )
         status["lit_bins"] = sum(1 for cell in grid if cell != STATES[EMPTY])
     return status

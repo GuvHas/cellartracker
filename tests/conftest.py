@@ -209,6 +209,7 @@ _module(
     CONF_PASSWORD="password",
     CONF_USERNAME="username",
     CONF_SCAN_INTERVAL="scan_interval",
+    PERCENTAGE="%",
     EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
 )
 _module(
@@ -429,11 +430,68 @@ class TextSelector:
         return value
 
 
+@dataclasses.dataclass(frozen=True)
+class NumberSelectorConfig:
+    """Stub of homeassistant.helpers.selector.NumberSelectorConfig."""
+
+    min: float | None = None
+    max: float | None = None
+    step: float | None = None
+    unit_of_measurement: str | None = None
+    mode: str | None = None
+
+
+class NumberSelector:
+    """Stub of homeassistant.helpers.selector.NumberSelector: returns a float."""
+
+    def __init__(self, config=None):
+        self.config = config or NumberSelectorConfig()
+
+    def __call__(self, value):
+        number = float(value)
+        if self.config.min is not None and number < self.config.min:
+            raise ValueError("too small")
+        if self.config.max is not None and number > self.config.max:
+            raise ValueError("too big")
+        return number
+
+
+class ColorRGBSelector:
+    """Stub of homeassistant.helpers.selector.ColorRGBSelector: three channels."""
+
+    def __init__(self, config=None):
+        self.config = config
+
+    def __call__(self, value):
+        channels = [int(c) for c in value]
+        if len(channels) != 3:
+            raise ValueError("expected three channels")
+        return channels
+
+
 _module(
     "homeassistant.helpers.selector",
+    ColorRGBSelector=ColorRGBSelector,
+    NumberSelector=NumberSelector,
+    NumberSelectorConfig=NumberSelectorConfig,
+    NumberSelectorMode=types.SimpleNamespace(BOX="box", SLIDER="slider"),
     TextSelector=TextSelector,
     TextSelectorConfig=TextSelectorConfig,
 )
+
+
+class section:  # noqa: N801 - named like Home Assistant's
+    """Stub of homeassistant.data_entry_flow.section: a nested, collapsible schema."""
+
+    def __init__(self, schema, options=None):
+        self.schema = schema
+        self.options = options or {}
+
+    def __call__(self, value):
+        return self.schema(value)
+
+
+_module("homeassistant.data_entry_flow", section=section)
 # The real ConfigType is dict[str, Any]; async_setup takes one.
 _module("homeassistant.helpers.typing", ConfigType=dict)
 
@@ -739,6 +797,56 @@ class SwitchEntity(SensorEntity):
 _module("homeassistant.components.switch", SwitchEntity=SwitchEntity)
 
 
+class NumberEntity(SensorEntity):
+    """Stub of homeassistant.components.number.NumberEntity.
+
+    Its range, step and mode resolve from ``_attr_`` as Home Assistant's do.
+    """
+
+    _attr_native_min_value = None
+    _attr_native_max_value = None
+    _attr_native_step = None
+    _attr_mode = None
+
+    @property
+    def native_min_value(self):
+        return self._attr_native_min_value
+
+    @property
+    def native_max_value(self):
+        return self._attr_native_max_value
+
+    @property
+    def native_step(self):
+        return self._attr_native_step
+
+    @property
+    def mode(self):
+        return self._attr_mode
+
+
+class NumberMode(enum.StrEnum):
+    AUTO = "auto"
+    BOX = "box"
+    SLIDER = "slider"
+
+
+_module("homeassistant.components.number", NumberEntity=NumberEntity, NumberMode=NumberMode)
+
+
+class SelectEntity(SensorEntity):
+    """Stub of homeassistant.components.select.SelectEntity."""
+
+    _attr_current_option = None
+
+    @property
+    def current_option(self):
+        return self._attr_current_option
+
+
+_module("homeassistant.components.select", SelectEntity=SelectEntity)
+
+
 class RestoreEntity:
     """Stub of helpers.restore_state.RestoreEntity.
 
@@ -766,12 +874,14 @@ class FakeCoordinator:
 
     def __init__(self, *, currency="USD", bottles=None, data=True, year=2026, racks="", idle_off=0):
         from cellar_tracker.analytics import index_by_location_bin
+        from cellar_tracker.lighting import LightingOptions
         from cellar_tracker.racks import parse_racks, rack_grid
 
         self.currency = currency
         self.year = year
         self.racks = parse_racks(racks)
         self.racks_idle_off = idle_off
+        self.lighting_options = LightingOptions()
         self.refresh_requests = 0
         if not data:
             self.data = None

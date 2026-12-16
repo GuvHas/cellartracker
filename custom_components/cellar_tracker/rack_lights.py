@@ -46,6 +46,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import DOMAIN
+from .lighting import LightingOptions, LightingSettings, overview_picture
 from .racks import Rack, location_key
 
 Showing = Literal["overview", "highlight", "off"]
@@ -74,6 +75,7 @@ class _RackLights:
     locator: Locator | None = None
     manual: bool = False
     manual_changed_by: str | None = None
+    lighting: LightingSettings = LightingSettings()
 
 
 def _rack(hass: HomeAssistant, location: str) -> _RackLights:
@@ -200,6 +202,40 @@ def set_manual(hass: HomeAssistant, location: str, value: bool, changed_by: str)
     return True
 
 
+def lighting(hass: HomeAssistant, location: str) -> LightingSettings:
+    """The rack's requested brightness, locator brightness and style."""
+    return _rack(hass, location).lighting
+
+
+def set_lighting(hass: HomeAssistant, changes: Mapping[str, LightingSettings]) -> bool:
+    """Record new lighting settings by Location; True when any changed.
+
+    No new revision: the boards scale what they already show, so nothing sent
+    before is out of date, and a locator stays lit. A new style changes the
+    overview, which the grid sensor's ``overview`` attribute says.
+    """
+    changed = False
+    for location, settings in changes.items():
+        rack = _rack(hass, location)
+        if rack.lighting != settings:
+            rack.lighting = settings
+            changed = True
+    if changed:
+        _changed(hass)
+    return changed
+
+
+def all_lighting(hass: HomeAssistant) -> dict[str, LightingSettings]:
+    """Every rack's lighting settings, by location key, for the store."""
+    racks: dict[str, _RackLights] = hass.data.setdefault(_RACKS, {})
+    return {key: rack.lighting for key, rack in racks.items()}
+
+
+def styled_overview(hass: HomeAssistant, rack: Rack, grid: str) -> str:
+    """The rack's overview in its style: the drinking-window grid, or Ambient."""
+    return overview_picture(rack, grid, lighting(hass, rack.location).style)
+
+
 def picture(hass: HomeAssistant, location: str, overview: str, cells: int, idle_off: int) -> str:
     """The grid a board of this rack should hold now, under any locator."""
     now_showing = showing(hass, idle_off)
@@ -213,11 +249,31 @@ def picture(hass: HomeAssistant, location: str, overview: str, cells: int, idle_
 
 
 def rack_attributes(
-    hass: HomeAssistant, rack: Rack, overview: str | None, idle_off: int, now: datetime
+    hass: HomeAssistant,
+    rack: Rack,
+    grid: str | None,
+    idle_off: int,
+    now: datetime,
+    options: LightingOptions | None = None,
 ) -> dict[str, Any]:
-    """What a rack's grid sensor says about its lights, for the paint automation."""
+    """What a rack's grid sensor says about its lights, for the paint automation.
+
+    ``grid`` is the drinking-window grid, the sensor's state; ``overview`` is
+    what the rack shows when nothing else is asked for, in its style.
+    ``levels`` is what the boards scale the picture and the locator by, and
+    the colour of an Ambient bin.
+    """
+    options = LightingOptions() if options is None else options
     current = locator(hass, rack.location, now)
+    overview = None if grid is None else styled_overview(hass, rack, grid)
+    settings = lighting(hass, rack.location)
     return {
+        "overview": overview,
+        "levels": {
+            "overview": settings.brightness,
+            "locate": settings.locator_brightness,
+            "ambient": list(options.ambient_rgb),
+        },
         "showing": showing(hass, idle_off),
         "highlight_grid": highlight_grid(hass, rack.location),
         "picture": None

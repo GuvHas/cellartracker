@@ -13,7 +13,15 @@ from cellartracker.errors import AuthenticationError, CannotConnect
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_SCAN_INTERVAL, CONF_USERNAME
 from homeassistant.core import callback
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig
+from homeassistant.data_entry_flow import section
+from homeassistant.helpers.selector import (
+    ColorRGBSelector,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+)
 
 from .cellar_data import async_fetch_inventory_payload
 from .const import (
@@ -29,7 +37,22 @@ from .const import (
     MIN_SCAN_INTERVAL,
     normalize_currency,
 )
+from .lighting import (
+    CONF_AMBIENT_RGB,
+    CONF_PRESET_LEVEL,
+    DEFAULT_AMBIENT_RGB,
+    DEFAULT_PRESET_LEVELS,
+    MAX_LEVEL,
+    MIN_LEVEL,
+    PRESETS,
+    options_errors,
+)
 from .racks import parse_racks
+
+# The options form's collapsed section for each lighting preset's level and
+# Ambient's colour. Saved flat in the entry's options, beside the racks.
+SECTION_LIGHTING_PRESETS = "lighting_presets"
+_PRESET_KEYS = [CONF_PRESET_LEVEL.format(preset) for preset in PRESETS]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,16 +165,62 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
             )
         )
 
+    def _saved_presets(self) -> dict[str, Any]:
+        """The Lighting presets as saved, with defaults for any left out."""
+        options = self.config_entry.options
+        saved: dict[str, Any] = {
+            key: options.get(key, DEFAULT_PRESET_LEVELS[preset])
+            for key, preset in zip(_PRESET_KEYS, PRESETS, strict=True)
+        }
+        saved[CONF_AMBIENT_RGB] = list(options.get(CONF_AMBIENT_RGB, DEFAULT_AMBIENT_RGB))
+        return saved
+
+    def _presets_schema(self, shown: dict[str, Any]) -> vol.Schema:
+        level = NumberSelector(
+            NumberSelectorConfig(
+                min=MIN_LEVEL,
+                max=MAX_LEVEL,
+                step=1,
+                unit_of_measurement="%",
+                mode=NumberSelectorMode.SLIDER,
+            )
+        )
+        fields: dict[Any, Any] = {
+            vol.Optional(key, default=shown[key]): level for key in _PRESET_KEYS
+        }
+        fields[vol.Optional(CONF_AMBIENT_RGB, default=shown[CONF_AMBIENT_RGB])] = (
+            ColorRGBSelector()
+        )
+        return vol.Schema(fields)
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
         """Manage the options."""
         errors: dict[str, str] = {}
         racks_problem = ""
+        presets = self._saved_presets()
         if user_input is not None:
             try:
                 parse_racks(user_input.get(CONF_RACKS))
             except ValueError as err:
                 errors[CONF_RACKS] = "invalid_racks"
                 racks_problem = str(err)
+            # Flattened into the options: the section is only how the form
+            # groups them.
+            presets.update(user_input.pop(SECTION_LIGHTING_PRESETS, None) or {})
+            presets = {
+                key: [int(c) for c in value] if key == CONF_AMBIENT_RGB else int(value)
+                for key, value in presets.items()
+            }
+            preset_errors = options_errors(
+                {preset: presets[key] for key, preset in zip(_PRESET_KEYS, PRESETS, strict=True)},
+                presets[CONF_AMBIENT_RGB],
+            )
+            if preset_errors:
+                # One message for the section: the form shows it above the
+                # fields, wherever in the section the problem is.
+                errors["base"] = next(iter(preset_errors.values()))
+            else:
+                user_input.update(presets)
 
         if user_input is not None and not errors:
             previous = self._current_currency()
@@ -204,6 +273,9 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
                         CONF_RACKS_IDLE_OFF, DEFAULT_RACKS_IDLE_OFF
                     ),
                 ): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_RACKS_IDLE_OFF)),
+                vol.Optional(SECTION_LIGHTING_PRESETS): section(
+                    self._presets_schema(presets), {"collapsed": True}
+                ),
             }
         )
 

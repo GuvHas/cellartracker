@@ -382,6 +382,7 @@ class RackGridSensor(_RackSensor):
                 self.native_value,
                 self.coordinator.racks_idle_off,
                 dt_util.utcnow(),
+                self.coordinator.lighting_options,
             ),
         }
 
@@ -424,6 +425,10 @@ class RackOffRackSensor(_RackSensor):
         return attributes
 
 
+# The rack's requested lighting, on its lighting sensor.
+_LIGHTING_SETTINGS = ("preset", "style", "brightness", "locator_brightness", "ambient_rgb")
+
+
 class RackLightingSensor(_RackSensor):
     """What a rack's lights are doing, as one state a dashboard can show.
 
@@ -437,6 +442,10 @@ class RackLightingSensor(_RackSensor):
     sync). ``bin``, ``until`` and ``bottles`` describe a locate: ``until`` is
     None when it is held until something else changes the rack. The state is
     written again the moment a locate's hold runs out.
+
+    ``preset`` (or ``custom``), ``style``, ``brightness`` and
+    ``locator_brightness`` are the rack's requested lighting; ``ambient_rgb``
+    is the colour of an Ambient bin at full brightness.
     """
 
     _key = "rack_lighting"
@@ -501,6 +510,7 @@ class RackLightingSensor(_RackSensor):
             None if data is None else data["bottles"],
             self.coordinator.racks_idle_off,
             dt_util.utcnow(),
+            options=self.coordinator.lighting_options,
         )
 
     @property
@@ -514,9 +524,13 @@ class RackLightingSensor(_RackSensor):
         if status is None:
             return {
                 "location": self._rack.location,
+                **dict.fromkeys(_LIGHTING_SETTINGS),
                 "lit_bins": None,
                 "bin": None,
                 "until": None,
                 "bottles": [],
             }
-        return {key: status[key] for key in ("location", "lit_bins", "bin", "until", "bottles")}
+        return {
+            key: status[key]
+            for key in ("location", *_LIGHTING_SETTINGS, "lit_bins", "bin", "until", "bottles")
+        }

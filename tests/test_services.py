@@ -125,6 +125,7 @@ def test_setup_registers_them_exactly_once():
         "highlight_bottles",
         "locate_bottle",
         "refresh",
+        "set_rack_lighting",
         "show_overview",
         "turn_off_racks",
     ]

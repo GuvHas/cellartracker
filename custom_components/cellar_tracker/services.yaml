@@ -60,3 +60,40 @@ show_overview:
         boolean:
 
 turn_off_racks:
+
+set_rack_lighting:
+  fields:
+    location:
+      required: false
+      example: "Rack 1"
+      selector:
+        text:
+    preset:
+      required: false
+      selector:
+        select:
+          translation_key: rack_lighting_preset
+          options:
+            - night
+            - ambient
+            - normal
+            - presentation
+            - full
+    brightness:
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+          mode: slider
+    locator_brightness:
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+          mode: slider

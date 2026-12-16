@@ -144,7 +144,15 @@ def test_the_coordinator_lives_on_the_entry(hass):
     setup(hass, entry)
 
     assert entry.runtime_data is not None
-    assert hass.data == {}, "nothing should accumulate in hass.data any more"
+    # Only the racks' brightness settings, which belong to Home Assistant's
+    # run rather than to an entry: a reload must not put back what was stored
+    # at start-up (rack_settings.py).
+    assert set(hass.data) <= {
+        "cellar_tracker_rack_lighting_loaded",
+        "cellar_tracker_rack_lighting_store",
+        "cellar_tracker_rack_lights_racks",
+    }, "nothing else should accumulate in hass.data any more"
+    assert entry.runtime_data not in hass.data.values()
 
 
 # --------------------------------------------------------------------------
