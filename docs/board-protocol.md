@@ -32,13 +32,13 @@ Three rules come before everything else:
 Each board has one diagnostic text sensor, *Display state*:
 
 ```
-v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0
+v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0
 ```
 
 | Field | Format | Meaning |
 |---|---|---|
 | `v1` | literal | Protocol version. Anything else is invalid. |
-| `Rack 1` | 1-32 printable chars, no `\|`, no surrounding spaces | The `rack_location` substitution |
+| `Rack 1` | 1-32 printable ASCII characters (space to `~`), no `\|`, no surrounding spaces | The `rack_location` substitution |
 | `0.7.14.13` | four integers 0-255 | First row, row count, rack rows, rack columns. `first + count <= rack rows`, all counts at least 1 |
 | `b8fa21c04` | `b` + 8 lower-case hex, not all zero | Boot id |
 | `s184` | `s` + 0-4294967295 | Report counter: 0 for the first report of a boot, +1 per report |
@@ -47,8 +47,10 @@ v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0
 | `l50.70.255.140.40` | five integers | Overview % (1-100), locator % (1-100), Ambient r, g, b (0-255, not all 0) |
 | `m0` / `m1` | literal | Manual control off / on |
 | `x0.0` | `x` + legacy `.` refused, each 0-4294967295 | Unsequenced (legacy) actions accepted this boot; sequenced commands refused this boot |
+| `q0` | `q` + 0-2147483647 | The challenge of the last `probe_v2` this boot answered; 0 for none (section 5.1) |
 
-At most 160 characters. A report failing any check is **invalid**: the board
+At most 192 bytes; the longest possible report is 163 (the boards format it
+into a 192-byte buffer). The report is ASCII throughout. A report failing any check is **invalid**: the board
 counts as unknown (section 8) and a Repairs issue names it.
 
 **When a board publishes**: once at boot (`s0`); after every sequenced
@@ -100,6 +102,7 @@ additive: every existing action stays as it is (section 7).
 | `locate_v2` | boot, pseq, lseq, grid (the picture under the locator), bin, r, g, b, seconds, level, locate_level, ambient_r/g/b | picture + levels |
 | `levels_v2` | boot, lseq, level, locate_level, ambient_r/g/b | levels |
 | `manual_v2` | boot, pseq, manual | picture |
+| `probe_v2` | boot, nonce | neither |
 
 Picture parts:
 
@@ -114,6 +117,11 @@ Picture parts:
   phase and ends Manual control.
 * `manual_v2` turns Manual control on or off. Turning it off draws what the
   board holds, at the levels it holds.
+
+* `probe_v2` changes nothing but the report's `q` field, which becomes
+  `nonce` (1-2147483647): no picture, levels, locator, hold, breath, Manual
+  control or sequence number. The same nonce again is idempotent; a nonce of
+  0 or out of range, or another boot, is refused. Section 5.1 says why.
 
 Levels part: the five values replace the board's levels. A board under Manual
 control stores pictures and levels but does not draw them (the rows keep what
@@ -167,22 +175,45 @@ keeps the 0.0.47 rule (4fe5352): while a board is or may be under Manual,
 everything it may hold stays reserved, because the rows show what was set by
 hand.
 
-A command may be sent only if the new reservation fits the budget, or if it
-does not increase any board's reservation (section 8.2).
+Whether a command may be sent is decided on what boards may actually draw,
+not on reservations alone (section 8.2).
 
 ## 5. Boot sessions, numbering and stale reports (requirement 2)
 
-### 5.1 Commands target a boot
+### 5.1 Commands target a boot; a boot is believed only once it answers
 
 Every sequenced command names the boot id it is for. A board that has
 restarted has a new boot id and refuses commands meant for the one before,
 however they are numbered, so nothing sent before a reboot can apply after
 it. A board starts each boot dark (boot picture), automatic, at its default
-levels (100 %, 100 %, `colour_ambient`), both channels at 0.
+levels (100 %, 100 %, `colour_ambient`), both channels at 0, `q0`.
 
-The integration sends sequenced commands to a board only once it holds a
-valid report from that board's current boot (it does on every connect: the
-report is an ordinary entity state). Until then the board is unknown.
+Boot ids are random, so an id alone says nothing about time: a delayed
+report from an earlier boot, never seen before (after an integration
+restart, or older than the retired history), looks exactly like a new boot.
+So a boot is **established** only by a fresh, correlated answer:
+
+1. A valid report whose boot is not the established one and not retired
+   makes that boot the board's **candidate**. At once the board counts as
+   unknown and is reserved at its maximum. The established boot (if any)
+   stays established, and everything outstanding for it stays reserved.
+2. The integration sends the candidate `probe_v2(boot, nonce)` with a fresh
+   random nonce (1-2147483647, never the previous challenge).
+3. Only a report **from the candidate boot whose `q` is that nonce**
+   establishes it: the previous boot is retired and its outstanding commands
+   dropped (the board refuses them). No delayed report can carry a nonce
+   chosen after it was sent.
+4. A report from the established boot is still processed while a candidate
+   waits. A probe for a candidate that is not running is refused by the
+   board that is (its report shows `refused` + 1); that refusal establishes
+   nothing and retires nothing. Another unfamiliar boot replaces the
+   candidate and gets a new challenge; the old challenge then establishes
+   nothing.
+
+This holds for the very first report after a Home Assistant restart too. The
+integration sends sequenced commands only to an established boot. The
+probe is an ordinary action answered through the Display state sensor: no
+`homeassistant.event`, no board-ready handshake.
 
 ### 5.2 Numbering
 
@@ -190,7 +221,16 @@ Numbers are per board, per boot, per channel, starting at 1 for each new
 boot. They are allocated by the integration and **saved before use**: the
 integration stores, per board, the boot id and for each channel the top of a
 block of numbers that may have been handed out (block of 64). A number above
-the saved block is handed out only after the next block is saved.
+the durable block is never handed out: the allocator refuses it
+(`AllocationPending`) until the block holding it is saved, so no command is
+dispatched under a number a restart could reuse.
+
+Saving is transactional at the allocator: `begin_save()` returns the
+snapshot to write (none while another save runs, so saves never overlap),
+the integration writes it, and `saved(snapshot)` marks durable exactly what
+that snapshot held. A block reserved while the write was running (another
+board starting, say) stays pending and is written next. A failed write
+(`save_failed()`) makes nothing durable and keeps every block pending.
 
 After a Home Assistant restart, when the first valid report of a board
 arrives:
@@ -209,20 +249,22 @@ numbered above it may still be in flight. The saved block covers that.
 
 ### 5.3 Stale reports
 
-Per board the integration keeps the current boot id, the highest counter seen
-in it, and the last 8 boots it has left (retired).
+Per board the integration keeps the established boot and the highest
+counter seen in it, the candidate (boot, challenge), and the last 8 boots it
+has left (retired).
 
 | Report | Treatment |
 |---|---|
 | invalid | board unknown, Repairs issue |
-| current boot, counter higher than seen | accepted |
-| current boot, counter not higher | stale, ignored |
+| established boot, counter higher than seen | accepted |
+| established boot, counter not higher | stale, ignored |
 | a retired boot | ignored |
-| a new boot id | adopted; the old boot retired; every outstanding command for the old boot dropped (the board refuses them); numbering starts at 1 |
+| the candidate boot echoing its challenge | established (5.1); the old boot retired, its outstanding commands dropped; numbering starts at 1 |
+| any other boot | candidate: board at maximum, probe sent, nothing released |
 
-A report from a new boot is believed as observed state (it is the board's own
-account of what it holds), but it confirms nothing that was sent to the old
-boot.
+A report from a newly established boot is believed as observed state (it is
+the board's own account of what it holds, and the echo proves it is
+current), but it confirms nothing that was sent to the old boot.
 
 ### 5.4 Rollover
 
@@ -250,10 +292,22 @@ ended is never resent.
   second is ignored as idempotent; content checking (section 8.1) then shows
   the difference as diverged, never as confirmed.
 
-A retry goes out once, 5 s after the original, only while that request is
-still the newest for the board and the board is online. A newer request
-cancels it. A repair after divergence (legacy action, diverged content) is a
-new request with new numbers, not a retry.
+A retry goes out once, 5 s after the original, only while the board is
+online, and only for the parts not yet superseded. Supersession is per
+channel: a picture part is superseded only by a newer picture number sent to
+that board, a levels part only by a newer levels number.
+
+* Neither part superseded: the command is resent as it was (a locate with its
+  remaining hold).
+* Only the levels part superseded: still resent as it was. The board takes
+  the missing picture and ignores the old levels, so a brightness change
+  never stops a lost locator from recovering.
+* Only the picture part superseded, or a locate whose hold has ended: the
+  levels part alone is resent as `levels_v2` under the same lseq and values.
+* Both superseded: nothing is resent.
+
+A repair after divergence (legacy action, diverged content) is a new request
+with new numbers, not a retry. (`retry_command` in the reference model.)
 
 ## 7. Legacy actions (requirement 4)
 
@@ -269,8 +323,13 @@ stay and behave as in 0.0.47. On a 0.0.48 board each one accepted:
 So a board an older blueprint (or an automation) is still painting can never
 look fully confirmed: the expected state records the `legacy` count it was
 sent at, and any report with a different count is diverged (section 8.1).
-Its reservation goes to the board maximum until a new sequenced picture and
-new levels, numbered after the legacy count changed, are confirmed. The
+This is checked before anything else in a report from the right boot, so a
+legacy action while a command is outstanding diverges the board at once,
+not after the command lands. Its reservation goes to the board maximum
+until a new sequenced picture **and** new levels, both numbered above the
+newest sent before the legacy count changed (the expected state's
+baselines), are confirmed: anything may have changed, so a fresh picture
+alone never restores confirmation. The
 delivery sensor shows `unconfirmed` with attribute `legacy_actions`.
 
 ## 8. The integration's view
@@ -285,6 +344,7 @@ the reported c) and **settled** (observed, when nothing is outstanding).
 | Report vs expected | Result |
 |---|---|
 | another boot | stale: says nothing |
+| legacy count differs, or an expected number not above its baseline | diverged |
 | c above the expected number in either channel | ambiguous: the board took something not numbered by this expected state; board maximum |
 | c below the expected number in either channel | pending |
 | both numbers reached, fingerprint among the expected ones, levels, Manual and legacy count equal | confirmed |
@@ -296,7 +356,8 @@ fingerprint alone releases nothing.
 
 ### 8.2 Unknown boards and recovering from over budget
 
-A board is **unknown** when it has no valid report from its current boot,
+A board is **unknown** when it has no established boot (5.1: including while
+a candidate boot awaits its probe), no valid report from its current boot,
 its report is invalid, its entities are disabled, numbers may be in flight
 from before a restart (5.2), its report is ambiguous, or a legacy action
 diverged it. An unknown board is reserved at its maximum: strand limit times
@@ -304,19 +365,29 @@ strands, 9.10 A for 1A or 1B and 5.25 A for rack 2. An offline board keeps
 everything reserved, indefinitely.
 
 After a Home Assistant restart with every board unknown that is 23.45 A,
-over a 14 A budget. Recovery cannot deadlock, because of this admission rule:
+over a 14 A budget. A smaller reservation is less uncertainty, not less
+current, so recovery is decided on what each board **may actually draw**:
+for each board the lowest and highest cost over every state it may be in
+(observed, outstanding, or anything at all while unknown, which includes
+dark). A command taking a board to new states is admitted when either
 
-* a command that does not increase any board's reservation is always
-  admitted, even while over budget;
-* a command that increases a reservation is admitted only if the total stays
-  within budget.
+* the worst case fits: the other boards' highs plus the larger of this
+  board's old and new highs is within budget (until confirmed, the board may
+  still show its old states), or
+* it is a provable decrease: its new states cost no more than the cheapest
+  state the board may be in now, so whatever it actually shows, nothing
+  rises.
 
-A command to an unknown board never increases its reservation (it is already
-at the maximum), so the integration sends each unknown board its current
-desired state; each confirmation drops that board to its real cost, and the
-total falls below budget board by board. Increases elsewhere wait until it
-does; the estimated-current sensor gives `over_budget_reason:
-unknown_boards` meanwhile.
+Example: 1A and 1B may draw 6 A each, rack 2 is unknown (0-5.25 A). Rack
+2's desired 4 A picture could make 16 A: refused, although its reservation
+would fall from 5.25 A to 4 A. The universal recovery step for an unknown
+board under automatic control is an **all-dark** `paint_v2` (replace true,
+current levels): it costs nothing, so it is always a provable decrease. Once
+the board confirms dark, its range is 0-0 and the desired picture is
+admitted by the worst-case rule as soon as it fits. A board under Manual
+control is not reset (dark would end Manual): it keeps its maximum until its
+own report and the Manual rules settle it. (`admissible` in the reference
+model.)
 
 ### 8.3 Older firmware
 
@@ -330,7 +401,9 @@ schedule as before, clearly marked so.
 format is in its header) with the verdict and exact report after steps. It
 covers the acceptance table, a late brightness change, levels under a
 locator, same-number retries, a retry of a lost locate, boot targeting and
-reboot, bad commands, Manual control, legacy actions and a rack 1 lower half.
+reboot, bad commands, Manual control, legacy actions, probes (and a probe
+after a reboot), a finite locator kept across later commands, and a rack 1
+lower half.
 `run_scenarios` in the reference model reproduces it in
 `tests/test_board_protocol.py`, and every board's `take_v2` (the C++ each
 sequenced action decides with, lifted from the node YAML) reproduces it in

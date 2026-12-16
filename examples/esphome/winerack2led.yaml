@@ -301,20 +301,22 @@ substitutions:
 
   # The Display state line: protocol, Location, rows, boot id, report counter,
   # last accepted picture.levels commands, picture fingerprint, levels, Manual,
-  # unsequenced actions taken.sequenced commands refused. docs/board-protocol.md
+  # unsequenced actions taken.sequenced commands refused, last probe challenge
+  # answered. docs/board-protocol.md
   # is the specification. tests/cpp compiles this text.
   report_text: |-
     auto report_text = [](uint32_t boot, uint32_t counter, uint32_t pseq, uint32_t lseq,
                           uint32_t picture, int level, int locate, int amb_r, int amb_g,
-                          int amb_b, bool manual, uint32_t legacy,
-                          uint32_t refused) -> std::string {
-      char line[192];
+                          int amb_b, bool manual, uint32_t legacy, uint32_t refused,
+                          uint32_t probe) -> std::string {
+      char line[192];  // the longest report is 163 bytes; docs/board-protocol.md
       snprintf(line, sizeof line,
-               "v1|%s|%d.%d.%d.%d|b%08lx|s%lu|c%lu.%lu|p%08lx|l%d.%d.%d.%d.%d|m%d|x%lu.%lu",
+               "v1|%s|%d.%d.%d.%d|b%08lx|s%lu|c%lu.%lu|p%08lx|l%d.%d.%d.%d.%d|m%d|x%lu.%lu|q%lu",
                "${rack_location}", ${node_first_row}, ${node_rows}, ${rack_rows}, ${rack_cols},
                (unsigned long) boot, (unsigned long) counter, (unsigned long) pseq,
                (unsigned long) lseq, (unsigned long) picture, level, locate, amb_r, amb_g,
-               amb_b, manual ? 1 : 0, (unsigned long) legacy, (unsigned long) refused);
+               amb_b, manual ? 1 : 0, (unsigned long) legacy, (unsigned long) refused,
+               (unsigned long) probe);
       return std::string(line);
     };
 
@@ -341,6 +343,7 @@ substitutions:
     constexpr int kV2Locate = 1;
     constexpr int kV2Levels = 2;
     constexpr int kV2Manual = 3;
+    constexpr int kV2Probe = 4;
     constexpr int kV2Render = 1;
     constexpr int kV2StartHold = 2;
     constexpr int kV2StopHold = 4;
@@ -363,6 +366,7 @@ substitutions:
       uint32_t *pseq;
       uint32_t *lseq;
       uint32_t *refused;
+      uint32_t *probe;
     };
     struct V2Command {
       int kind;
@@ -382,6 +386,7 @@ substitutions:
       int amb_g;
       int amb_b;
       bool manual;
+      int nonce;
     };
     auto take_v2 = [&state_ok, &accept_grid, &accept_levels, &parse_bin_id, &locate_colour,
                     &start_locate](const V2Command &cmd, uint32_t now_ms, const V2Board &board,
@@ -399,6 +404,17 @@ substitutions:
         meant_for = (meant_for << 4) | digit;
       }
       v2_ok = v2_ok && meant_for == board.boot;
+      if (cmd.kind == kV2Probe) {
+        // A fresh challenge for this boot: echoed in the report, nothing else
+        // changes - no picture, levels, locator, Manual or number.
+        if (!v2_ok || cmd.nonce < 1) {
+          if (*board.refused < 0xFFFFFFFFu) *board.refused += 1;
+          return kV2Refused;
+        }
+        const bool same = (uint32_t) cmd.nonce == *board.probe;
+        *board.probe = (uint32_t) cmd.nonce;
+        return same ? kV2Idempotent : kV2Applied;
+      }
       const bool has_p = cmd.kind != kV2Levels;
       const bool has_l = cmd.kind != kV2Manual;
       if (has_p && cmd.pseq < 1) v2_ok = false;
@@ -1167,13 +1183,13 @@ api:
             ${start_locate}
             ${take_v2}
             const V2Command command{kV2Paint, boot, pseq, lseq, grid, replace, "", 0, 0, 0, 0,
-                                    level, locate_level, ambient_r, ambient_g, ambient_b, false};
+                                    level, locate_level, ambient_r, ambient_g, ambient_b, false, 0};
             const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
                               &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
                               &id(locate_started), &id(manual_control), &id(overview_level),
                               &id(locator_pct), &id(ambient_red), &id(ambient_green),
                               &id(ambient_blue), &id(picture_seq), &id(levels_seq),
-                              &id(refused_count)};
+                              &id(refused_count), &id(probe_nonce)};
             int todo = 0;
             const int verdict = take_v2(command, millis(), held, &todo);
             id(v2_todo) = todo;
@@ -1181,6 +1197,7 @@ api:
             ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
             (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
             (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe;
         - script.execute: after_v2
         - script.execute: publish_display_state
 
@@ -1211,13 +1228,13 @@ api:
             ${take_v2}
             const V2Command command{kV2Locate, boot, pseq, lseq, grid, false, bin_id, r, g, b,
                                     seconds, level, locate_level, ambient_r, ambient_g,
-                                    ambient_b, false};
+                                    ambient_b, false, 0};
             const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
                               &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
                               &id(locate_started), &id(manual_control), &id(overview_level),
                               &id(locator_pct), &id(ambient_red), &id(ambient_green),
                               &id(ambient_blue), &id(picture_seq), &id(levels_seq),
-                              &id(refused_count)};
+                              &id(refused_count), &id(probe_nonce)};
             int todo = 0;
             const int verdict = take_v2(command, millis(), held, &todo);
             id(v2_todo) = todo;
@@ -1225,6 +1242,7 @@ api:
             ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
             (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
             (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe;
             id(v2_hold) = seconds;
         - script.execute: after_v2
         - script.execute: publish_display_state
@@ -1248,13 +1266,13 @@ api:
             ${start_locate}
             ${take_v2}
             const V2Command command{kV2Levels, boot, 0, lseq, "", false, "", 0, 0, 0, 0, level,
-                                    locate_level, ambient_r, ambient_g, ambient_b, false};
+                                    locate_level, ambient_r, ambient_g, ambient_b, false, 0};
             const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
                               &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
                               &id(locate_started), &id(manual_control), &id(overview_level),
                               &id(locator_pct), &id(ambient_red), &id(ambient_green),
                               &id(ambient_blue), &id(picture_seq), &id(levels_seq),
-                              &id(refused_count)};
+                              &id(refused_count), &id(probe_nonce)};
             int todo = 0;
             const int verdict = take_v2(command, millis(), held, &todo);
             id(v2_todo) = todo;
@@ -1262,6 +1280,7 @@ api:
             ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
             (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
             (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe;
         - script.execute: after_v2
         - script.execute: publish_display_state
 
@@ -1280,13 +1299,13 @@ api:
             ${start_locate}
             ${take_v2}
             const V2Command command{kV2Manual, boot, pseq, 0, "", false, "", 0, 0, 0, 0, 100,
-                                    100, 1, 1, 1, manual};
+                                    100, 1, 1, 1, manual, 0};
             const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
                               &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
                               &id(locate_started), &id(manual_control), &id(overview_level),
                               &id(locator_pct), &id(ambient_red), &id(ambient_green),
                               &id(ambient_blue), &id(picture_seq), &id(levels_seq),
-                              &id(refused_count)};
+                              &id(refused_count), &id(probe_nonce)};
             int todo = 0;
             const int verdict = take_v2(command, millis(), held, &todo);
             id(v2_todo) = todo;
@@ -1294,7 +1313,43 @@ api:
             ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
             (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
             (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe;
         - script.execute: after_v2
+        - script.execute: publish_display_state
+
+    # A fresh challenge for one boot, answered in Display state (q). The
+    # integration believes a boot only once its challenge comes back, so a
+    # delayed report from an earlier boot is never taken for this one.
+    # Changes nothing else. docs/board-protocol.md section 5.
+    - action: probe_v2
+      variables:
+        boot: string
+        nonce: int
+      then:
+        - lambda: |-
+            ${state_ok}
+            ${accept_grid}
+            ${accept_levels}
+            ${parse_bin_id}
+            ${locate_colour}
+            ${start_locate}
+            ${take_v2}
+            const V2Command command{kV2Probe, boot, 0, 0, "", false, "", 0, 0, 0, 0, 100, 100,
+                                    1, 1, 1, false, nonce};
+            const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
+                              &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
+                              &id(locate_started), &id(manual_control), &id(overview_level),
+                              &id(locator_pct), &id(ambient_red), &id(ambient_green),
+                              &id(ambient_blue), &id(picture_seq), &id(levels_seq),
+                              &id(refused_count), &id(probe_nonce)};
+            int todo = 0;
+            const int verdict = take_v2(command, millis(), held, &todo);
+            id(v2_todo) = todo;
+            static const char *const kVerdicts[] = {"applied", "idempotent", "ignored", "refused"};
+            ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
+            (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
+            (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe;
         - script.execute: publish_display_state
 
 ota:
@@ -1600,6 +1655,11 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: '0'
+  # The challenge of the last probe_v2 this boot answered (0: none).
+  - id: probe_nonce
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
   # Handed from a sequenced action to the after_v2 script.
   - id: v2_todo
     type: int
@@ -1757,7 +1817,7 @@ script:
               id(boot_id), id(report_counter), id(picture_seq), id(levels_seq),
               report_crc32(text), id(overview_level), id(locator_pct), id(ambient_red),
               id(ambient_green), id(ambient_blue), id(manual_control), id(legacy_count),
-              id(refused_count)));
+              id(refused_count), id(probe_nonce)));
 
 # --- STRANDS -----------------------------------------------------------------
 # Seven identical rows, bins 1 to 7, mounted horizontally along the back of the

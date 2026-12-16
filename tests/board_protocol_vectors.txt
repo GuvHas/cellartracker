@@ -9,6 +9,7 @@
 #   locate <boot> <pseq> <lseq> <grid> <bin> <r> <g> <b> <seconds> <level> <locate> <r> <g> <b>
 #   levels <boot> <lseq> <level> <locate> <r> <g> <b>
 #   manual <boot> <pseq> <0|1>
+#   probe  <boot> <nonce>
 #   legacy <action> <arguments as the action takes them>
 #   tick <seconds>          time passes (a locator's hold may run out)
 #   reboot <boot hex>       a new boot session
@@ -19,32 +20,32 @@
 
 scenario	boot report
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0
 reports	1
 
 scenario	independent channels
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
 paint	8fa21c04	5	5	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s1|c5.5|p54b0ef49|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s1|c5.5|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0
 paint	8fa21c04	6	4	.................................................	1	100	100	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c6.5|pb2b545ad|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c6.5|pb2b545ad|l50.70.255.140.40|m0|x0.0|q0
 paint	8fa21c04	4	6	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	100	100	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0
 paint	8fa21c04	5	5	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
 verdict	ignored
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0
 paint	8fa21c04	6	5	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
 verdict	ignored
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0
 paint	8fa21c04	6	6	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
 verdict	idempotent
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0
 paint	8fa21c04	7	7	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c7.7|p54b0ef49|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c7.7|p54b0ef49|l25.100.255.140.40|m0|x0.0|q0
 reports	8
 
 scenario	late brightness
@@ -55,24 +56,24 @@ levels	8fa21c04	9	100	100	255	140	40
 verdict	ignored
 levels	8fa21c04	8	25	100	255	140	40
 verdict	ignored
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c7.10|pb2b545ad|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c7.10|pb2b545ad|l25.100.255.140.40|m0|x0.0|q0
 
 scenario	levels keep the locator
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
 locate	8fa21c04	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	120	50	70	255	140	40
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s1|c1.1|pe790064a|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s1|c1.1|pe790064a|l50.70.255.140.40|m0|x0.0|q0
 tick	30
 levels	8fa21c04	2	25	100	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.2|pe790064a|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.2|pe790064a|l25.100.255.140.40|m0|x0.0|q0
 levels	8fa21c04	2	100	100	255	140	40
 verdict	idempotent
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c1.2|pe790064a|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c1.2|pe790064a|l25.100.255.140.40|m0|x0.0|q0
 tick	89
 reports	4
 tick	1
 reports	5
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.2|p54b0ef49|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.2|p54b0ef49|l25.100.255.140.40|m0|x0.0|q0
 
 scenario	retry after the board took it
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
@@ -80,12 +81,12 @@ locate	8fa21c04	4	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	c5	255	255
 tick	5
 locate	8fa21c04	4	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	c5	255	255	255	115	50	70	255	140	40
 verdict	idempotent
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c4.1|p362a0366|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c4.1|p362a0366|l50.70.255.140.40|m0|x0.0|q0
 tick	114
 reports	3
 tick	1
 reports	4
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c4.1|p54b0ef49|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c4.1|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0
 
 scenario	retry of a lost locate
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
@@ -101,22 +102,22 @@ board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
 paint	8fa21c04	4	4	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
 paint	8fa21c04	4	4	.................................................	1	100	100	255	140	40
 verdict	idempotent
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c4.4|p54b0ef49|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c4.4|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0
 
 scenario	boot sessions
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
 paint	8fa21c04	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
 paint	0badf00d	2	2	.................................................	1	50	70	255	140	40
 verdict	refused
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|p54b0ef49|l50.70.255.140.40|m0|x0.1
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|p54b0ef49|l50.70.255.140.40|m0|x0.1|q0
 reboot	0badf00d
-expect	v1|Rack 2|0.7.7.7|b0badf00d|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0
 paint	8fa21c04	3	3	.................................................	1	50	70	255	140	40
 verdict	refused
-expect	v1|Rack 2|0.7.7.7|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0
 paint	0badf00d	1	1	.................................................	1	50	70	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b0badf00d|s2|c1.1|pb2b545ad|l50.70.255.140.40|m0|x0.1
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s2|c1.1|pb2b545ad|l50.70.255.140.40|m0|x0.1|q0
 
 scenario	bad commands
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
@@ -141,68 +142,119 @@ locate	8fa21c04	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	-
 verdict	refused
 manual	8fa21c04	0	1
 verdict	refused
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s11|c1.1|p54b0ef49|l50.70.255.140.40|m0|x0.10
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s11|c1.1|p54b0ef49|l50.70.255.140.40|m0|x0.10|q0
 paint	8fa21c04	2	2	.................................................	1	50	70	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s12|c2.2|pb2b545ad|l50.70.255.140.40|m0|x0.10
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s12|c2.2|pb2b545ad|l50.70.255.140.40|m0|x0.10|q0
 
 scenario	manual control
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
 locate	8fa21c04	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A1	0	0	0	0	50	70	255	140	40
 manual	8fa21c04	2	1
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c2.1|pc647a871|l50.70.255.140.40|m1|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c2.1|pc647a871|l50.70.255.140.40|m1|x0.0|q0
 paint	8fa21c04	3	2	.................................................	0	25	100	255	140	40
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c3.2|p372aa68e|l25.100.255.140.40|m1|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c3.2|p372aa68e|l25.100.255.140.40|m1|x0.0|q0
 manual	8fa21c04	2	0
 verdict	ignored
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c3.2|p372aa68e|l25.100.255.140.40|m1|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c3.2|p372aa68e|l25.100.255.140.40|m1|x0.0|q0
 manual	8fa21c04	4	0
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c4.2|p372aa68e|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c4.2|p372aa68e|l25.100.255.140.40|m0|x0.0|q0
 manual	8fa21c04	5	1
 paint	8fa21c04	6	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c6.2|p54b0ef49|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c6.2|p54b0ef49|l25.100.255.140.40|m0|x0.0|q0
 manual	8fa21c04	7	1
 locate	8fa21c04	8	2	.................................................	G7	0	0	9	0	25	100	255	140	40
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s9|c8.2|pfd5321d7|l25.100.255.140.40|m0|x0.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s9|c8.2|pfd5321d7|l25.100.255.140.40|m0|x0.0|q0
 
 scenario	legacy actions
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
 paint	8fa21c04	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
 legacy	replace_rack	.................................................
 verdict	applied
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|pb2b545ad|l50.70.255.140.40|m0|x1.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|pb2b545ad|l50.70.255.140.40|m0|x1.0|q0
 legacy	light_bin	A1	0	0	0	5
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c1.1|p402d9618|l50.70.255.140.40|m0|x2.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c1.1|p402d9618|l50.70.255.140.40|m0|x2.0|q0
 legacy	set_levels	100	100	255	140	40
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.1|p402d9618|l100.100.255.140.40|m0|x3.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.1|p402d9618|l100.100.255.140.40|m0|x3.0|q0
 legacy	set_manual_control	1
 legacy	light_rack	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c1.1|pb14098e7|l100.100.255.140.40|m1|x5.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c1.1|pb14098e7|l100.100.255.140.40|m1|x5.0|q0
 legacy	clear_all
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c1.1|pb2b545ad|l100.100.255.140.40|m0|x6.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c1.1|pb2b545ad|l100.100.255.140.40|m0|x6.0|q0
 legacy	replace_rack	short
 verdict	refused
 reports	8
 paint	8fa21c04	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c2.2|p54b0ef49|l50.70.255.140.40|m0|x6.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c2.2|p54b0ef49|l50.70.255.140.40|m0|x6.0|q0
 
 scenario	legacy row on a board sent nothing
 board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
 legacy	light_row	B	R
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s1|c0.0|pe11641d9|l100.100.255.140.40|m0|x1.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s1|c0.0|pe11641d9|l100.100.255.140.40|m0|x1.0|q0
 legacy	light_rack_levels	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	25	100	255	140	40
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c0.0|p54b0ef49|l25.100.255.140.40|m0|x2.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c0.0|p54b0ef49|l25.100.255.140.40|m0|x2.0|q0
 legacy	replace_rack_levels	.................................................	50	70	255	140	40
-expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|pb2b545ad|l50.70.255.140.40|m0|x3.0
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|pb2b545ad|l50.70.255.140.40|m0|x3.0|q0
+
+scenario	probe
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
+locate	8fa21c04	3	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	60	50	70	255	140	40
+tick	10
+probe	8fa21c04	123456
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c3.2|p099e6766|l50.70.255.140.40|m0|x0.0|q123456
+probe	8fa21c04	123456
+verdict	idempotent
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c3.2|p099e6766|l50.70.255.140.40|m0|x0.0|q123456
+probe	0badf00d	777
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c3.2|p099e6766|l50.70.255.140.40|m0|x0.1|q123456
+probe	8fa21c04	0
+verdict	refused
+probe	8fa21c04	2147483648
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c3.2|p099e6766|l50.70.255.140.40|m0|x0.3|q123456
+tick	49
+reports	7
+tick	1
+reports	8
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c3.2|p54b0ef49|l50.70.255.140.40|m0|x0.3|q123456
+
+scenario	probe after a reboot
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
+probe	8fa21c04	5
+reboot	0badf00d
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0
+probe	8fa21c04	6
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0
+probe	0badf00d	7
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q7
+
+scenario	locator across later commands
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0
+locate	8fa21c04	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	B2	0	0	0	60	50	70	255	140	40
+tick	10
+paint	8fa21c04	2	1	.................................................	0	50	70	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c2.1|pf681ef9b|l50.70.255.140.40|m0|x0.0|q0
+levels	8fa21c04	2	100	100	255	140	40
+tick	10
+manual	8fa21c04	3	1
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c3.2|pf681ef9b|l100.100.255.140.40|m1|x0.0|q0
+tick	39
+reports	5
+tick	1
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c3.2|pb2b545ad|l100.100.255.140.40|m1|x0.0|q0
 
 scenario	rack 1 lower half
 board	Rack 1	7.7.14.13	deadbeef	255.140.40	150.120.0
-expect	v1|Rack 1|7.7.14.13|bdeadbeef|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0
 paint	deadbeef	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
-expect	v1|Rack 1|7.7.14.13|bdeadbeef|s1|c1.1|pdbe72400|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s1|c1.1|pdbe72400|l50.70.255.140.40|m0|x0.0|q0
 locate	deadbeef	2	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	N13	0	0	0	30	50	70	255	140	40
-expect	v1|Rack 1|7.7.14.13|bdeadbeef|s2|c2.1|pef81954d|l50.70.255.140.40|m0|x0.0
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s2|c2.1|pef81954d|l50.70.255.140.40|m0|x0.0|q0
 locate	deadbeef	3	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1	300	-1	40	0	100	100	255	140	40
-expect	v1|Rack 1|7.7.14.13|bdeadbeef|s3|c3.2|p59eed17d|l100.100.255.140.40|m0|x0.0
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s3|c3.2|p59eed17d|l100.100.255.140.40|m0|x0.0|q0

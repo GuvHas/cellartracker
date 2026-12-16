@@ -1343,6 +1343,7 @@ def test_every_board_takes_the_same_actions_with_the_same_variables():
         "locate_v2",
         "levels_v2",
         "manual_v2",
+        "probe_v2",
     }
     for name, surface in surfaces.items():
         assert surface == first, name

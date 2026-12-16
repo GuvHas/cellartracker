@@ -29,6 +29,7 @@ import pytest
 from cellar_tracker.board_protocol import (
     MAX_COUNT,
     MAX_SEQ,
+    AllocationPending,
     BoardModel,
     BoardMustReboot,
     Confirmation,
@@ -38,14 +39,18 @@ from cellar_tracker.board_protocol import (
     Locate,
     Manual,
     Paint,
+    Probe,
+    Range,
     ReportTracker,
     SequenceAllocator,
     SequenceExhausted,
     SetLevels,
     Verdict,
+    admissible,
     confirm,
     reachable_levels,
     reachable_pictures,
+    retry_command,
     run_scenarios,
 )
 from cellar_tracker.board_report import fingerprint, parse_report
@@ -100,7 +105,7 @@ def test_a_board_reports_the_boot_picture_once_at_boot():
     board = rack2()
     assert board.reports == [
         "v1|Rack 2|0.7.7.7|b8fa21c04|s0|c0.0|p"
-        f"{fingerprint('-', None):08x}|l100.100.255.140.40|m0|x0.0"
+        f"{fingerprint('-', None):08x}|l100.100.255.140.40|m0|x0.0|q0"
     ]
 
 
@@ -249,29 +254,26 @@ def test_a_bad_command_is_refused_whole_and_uses_no_sequence_number(command):
     assert parse_report(board.reports[-1]).refused == 1
 
 
-def _apply(board: BoardModel, commands) -> set:
-    seen = set()
-    for command in commands:
-        board.accept(command)
-        seen.add(board.state_key())
-        if board.hold_left:
-            board.tick(board.hold_left)
-            seen.add(board.state_key())
-    return seen
+def _explore(board: BoardModel, remaining: list, seen: set) -> None:
+    """Every state from here: stop at any point, let a running hold run out
+    before any next command (or never), and take any remaining command next."""
+    seen.add(board.state_key())
+    if board.hold_left:
+        expired = board.copy()
+        expired.tick(board.hold_left)
+        _explore(expired, remaining, seen)
+    for i, command in enumerate(remaining):
+        nxt = board.copy()
+        nxt.accept(command)
+        _explore(nxt, remaining[:i] + remaining[i + 1 :], seen)
 
 
 def _reachable_by_brute_force(start: BoardModel, outstanding) -> set:
     """Every state a board can show while any subset of the outstanding
-    commands arrives in any order, a locator running out at any point."""
-    seen = {start.state_key()}
-    for size in range(1, len(outstanding) + 1):
-        for subset in itertools.permutations(outstanding, size):
-            board = start.copy()
-            seen |= _apply(board, subset)
-    if start.hold_left:
-        board = start.copy()
-        board.tick(start.hold_left)
-        seen.add(board.state_key())
+    commands arrives in any order, a running hold expiring at any boundary
+    between them, or not at all."""
+    seen: set = set()
+    _explore(start.copy(), list(outstanding), seen)
     return seen
 
 
@@ -285,7 +287,24 @@ OUTSTANDING_SETS = [
         SetLevels(boot=BOOT, lseq=2, levels=L100),
         paint(3, 3, GRID, L25),
     ],
+    # a finite locator that stays across several later commands, Manual between
+    [
+        locate(2, 2, "B2", 60, GRID, L50),
+        paint(3, 2, DARK, replace_=False),
+        Manual(boot=BOOT, pseq=4, manual=True),
+        SetLevels(boot=BOOT, lseq=3, levels=L100),
+    ],
+    [Manual(boot=BOOT, pseq=2, manual=True), paint(3, 1, DARK, replace_=False), locate(4, 2)],
 ]
+
+
+def test_the_brute_force_keeps_a_locator_across_later_commands():
+    start = rack2()
+    start.accept(paint(1, 1))
+    seen = _reachable_by_brute_force(start, OUTSTANDING_SETS[5])
+    held = ("C5", LOCATE_DEFAULT, 2)
+    assert any(pic == (DARK, ("B2", LOCATE_DEFAULT, 2)) and lv == L100 for pic, lv, _ in seen)
+    assert held not in seen  # (sanity: the tuple shape is (picture, levels, manual))
 
 
 @pytest.mark.parametrize("outstanding", OUTSTANDING_SETS)
@@ -330,28 +349,74 @@ def test_the_report_counter_never_wraps_the_board_reboots():
         board.accept(paint(1, 1))
 
 
+def durable(alloc: SequenceAllocator) -> dict:
+    """What the integration does before sending: save the pending blocks."""
+    snapshot = alloc.begin_save()
+    assert snapshot is not None
+    alloc.saved(snapshot)
+    return snapshot
+
+
+def take(alloc: SequenceAllocator, board: str, channel: str) -> int:
+    try:
+        return alloc.take(board, channel)
+    except AllocationPending:
+        durable(alloc)
+        return alloc.take(board, channel)
+
+
 def test_sequence_numbers_start_at_one_for_each_boot():
     alloc = SequenceAllocator({})
     alloc.start("rack2", BOOT, reported_pseq=0, reported_lseq=0)
-    assert alloc.take("rack2", "p") == 1
-    assert alloc.take("rack2", "l") == 1
-    assert alloc.take("rack2", "p") == 2
+    assert take(alloc, "rack2", "p") == 1
+    assert take(alloc, "rack2", "l") == 1
+    assert take(alloc, "rack2", "p") == 2
     alloc.start("rack2", OTHER_BOOT, reported_pseq=0, reported_lseq=0)
-    assert alloc.take("rack2", "p") == 1
+    assert take(alloc, "rack2", "p") == 1
 
 
-def test_allocation_is_saved_before_a_number_is_used():
+def test_no_number_is_handed_out_before_its_block_is_saved():
     alloc = SequenceAllocator({}, block=4)
     alloc.start("rack2", BOOT, 0, 0)
     assert alloc.needs_save
-    saved = alloc.snapshot()
-    alloc.saved()
-    for _ in range(4):
+    with pytest.raises(AllocationPending):
         alloc.take("rack2", "p")
-    assert not alloc.needs_save
-    alloc.take("rack2", "p")
-    assert alloc.needs_save, "number 5 lies above the saved block"
+    saved = durable(alloc)
     assert saved["rack2"]["p"] == 4
+    assert not alloc.needs_save
+    assert [alloc.take("rack2", "p") for _ in range(4)] == [1, 2, 3, 4]
+    with pytest.raises(AllocationPending):
+        alloc.take("rack2", "p")  # number 5 lies above the saved block
+    assert alloc.needs_save
+    assert take(alloc, "rack2", "p") == 5
+
+
+def test_a_save_acknowledges_exactly_the_snapshot_written():
+    """1A's block is being written when 1B starts: the write completing must
+    not mark 1B's block saved."""
+    alloc = SequenceAllocator({})
+    alloc.start("1a", BOOT, 0, 0)
+    snapshot = alloc.begin_save()
+    alloc.start("1b", OTHER_BOOT, 0, 0)
+    assert alloc.begin_save() is None, "one save at a time"
+    alloc.saved(snapshot)
+    assert alloc.needs_save
+    assert alloc.take("1a", "p") == 1
+    with pytest.raises(AllocationPending):
+        alloc.take("1b", "p")
+    durable(alloc)
+    assert alloc.take("1b", "p") == 1
+
+
+def test_a_failed_save_keeps_the_block_pending():
+    alloc = SequenceAllocator({})
+    alloc.start("rack2", BOOT, 0, 0)
+    alloc.begin_save()
+    alloc.save_failed()
+    assert alloc.needs_save
+    with pytest.raises(AllocationPending):
+        alloc.take("rack2", "p")
+    assert take(alloc, "rack2", "p") == 1
 
 
 def test_after_a_restart_numbers_start_above_anything_possibly_outstanding():
@@ -360,25 +425,26 @@ def test_after_a_restart_numbers_start_above_anything_possibly_outstanding():
     alloc = SequenceAllocator({}, block=8)
     alloc.start("rack2", BOOT, 0, 0)
     for _ in range(7):
-        alloc.take("rack2", "p")
+        take(alloc, "rack2", "p")
+    assert not alloc.needs_save
     saved = alloc.snapshot()
     restarted = SequenceAllocator(saved, block=8)
     restarted.start("rack2", BOOT, reported_pseq=3, reported_lseq=0)
-    assert restarted.take("rack2", "p") > 7
+    assert take(restarted, "rack2", "p") > 8
     assert restarted.possibly_outstanding("rack2", "p") == (4, 8)
 
 
 def test_after_a_restart_a_board_ahead_of_the_saved_numbers_wins():
     restarted = SequenceAllocator({"rack2": {"boot": BOOT, "p": 4, "l": 4}})
     restarted.start("rack2", BOOT, reported_pseq=40, reported_lseq=2)
-    assert restarted.take("rack2", "p") == 41
-    assert restarted.take("rack2", "l") == 5
+    assert take(restarted, "rack2", "p") == 41
+    assert take(restarted, "rack2", "l") == 5
 
 
 def test_a_saved_block_for_an_older_boot_is_dropped():
     restarted = SequenceAllocator({"rack2": {"boot": OTHER_BOOT, "p": 90, "l": 90}})
     restarted.start("rack2", BOOT, reported_pseq=0, reported_lseq=0)
-    assert restarted.take("rack2", "p") == 1
+    assert take(restarted, "rack2", "p") == 1
     assert restarted.possibly_outstanding("rack2", "p") is None
 
 
@@ -393,29 +459,114 @@ def _report(board: BoardModel):
     return parse_report(board.reports[-1])
 
 
+class Nonces:
+    def __init__(self) -> None:
+        self.n = 1000
+
+    def __call__(self) -> int:
+        self.n += 1
+        return self.n
+
+
+def _adopt(tracker: ReportTracker, board: BoardModel, name: str = "rack2") -> None:
+    """Probe the board's boot as the integration would, until adopted."""
+    assert tracker.observe(name, _report(board)) == "candidate"
+    boot, nonce = tracker.candidate(name)
+    assert boot == board.boot
+    board.accept(Probe(boot=boot, nonce=nonce))
+    assert tracker.observe(name, _report(board)) == "adopted"
+
+
 def test_reports_from_the_same_boot_must_move_forward():
     board = rack2()
-    tracker = ReportTracker()
+    tracker = ReportTracker(nonce=Nonces())
+    _adopt(tracker, board)
     first = _report(board)
     board.accept(paint(1, 1))
     second = _report(board)
-    assert tracker.observe("rack2", first) == "accepted"
     assert tracker.observe("rack2", second) == "accepted"
     assert tracker.observe("rack2", first) == "stale"
     assert tracker.observe("rack2", second) == "stale"
 
 
-def test_a_new_boot_is_adopted_and_the_old_one_retired():
+def test_a_board_is_believed_only_once_it_echoes_a_fresh_challenge():
+    """Even the first report after a Home Assistant restart: a delayed report
+    from an earlier boot must not be taken for the running one."""
     board = rack2()
-    tracker = ReportTracker()
-    old = _report(board)
+    tracker = ReportTracker(nonce=Nonces())
+    assert tracker.observe("rack2", _report(board)) == "candidate"
+    assert tracker.current("rack2") is None
+    assert tracker.observe("rack2", _report(board)) == "candidate"
+    boot, nonce = tracker.candidate("rack2")
+    board.accept(Probe(boot=boot, nonce=nonce + 1))  # a stale or foreign echo
+    assert tracker.observe("rack2", _report(board)) == "candidate"
+    board.accept(Probe(boot=boot, nonce=nonce))
+    assert tracker.observe("rack2", _report(board)) == "adopted"
+    assert tracker.current("rack2").boot == BOOT
+
+
+def test_an_unseen_old_boot_cannot_replace_the_running_one():
+    """Current boot 3 accepted; a delayed report from a boot 2 never seen
+    arrives; then boot 3 again. Boot 3 stays current throughout."""
+    old = rack2(boot=OTHER_BOOT)
+    old.accept(paint(1, 1, boot=OTHER_BOOT))
+    delayed = _report(old)
+    board = rack2()
+    tracker = ReportTracker(nonce=Nonces())
+    _adopt(tracker, board)
+    assert tracker.observe("rack2", delayed) == "candidate"
+    assert tracker.current("rack2").boot == BOOT, "the running boot stays current"
+    board.accept(paint(1, 1))
+    assert tracker.observe("rack2", _report(board)) == "accepted"
+    # the probe goes to the candidate boot; the running board refuses it
+    boot, nonce = tracker.candidate("rack2")
+    assert board.accept(Probe(boot=boot, nonce=nonce)) == Verdict.REFUSED
+    assert tracker.observe("rack2", _report(board)) == "accepted"
+    assert tracker.current("rack2").boot == BOOT
+
+
+def test_a_real_reboot_is_adopted_after_its_probe():
+    board = rack2()
+    tracker = ReportTracker(nonce=Nonces())
+    _adopt(tracker, board)
     board.accept(paint(1, 1))
     old_later = _report(board)
-    tracker.observe("rack2", old)
     board.reboot(OTHER_BOOT)
-    assert tracker.observe("rack2", _report(board)) == "new_boot"
-    assert tracker.observe("rack2", old_later) == "retired"
+    _adopt(tracker, board)
     assert tracker.current("rack2").boot == OTHER_BOOT
+    assert tracker.observe("rack2", old_later) == "retired"
+
+
+def test_each_candidate_gets_its_own_challenge():
+    tracker = ReportTracker(nonce=Nonces())
+    tracker.observe("rack2", _report(rack2(boot=BOOT)))
+    first = tracker.candidate("rack2")
+    tracker.observe("rack2", _report(rack2(boot=OTHER_BOOT)))
+    second = tracker.candidate("rack2")
+    assert first[0] != second[0] and first[1] != second[1]
+
+
+def test_a_probe_echo_from_another_boot_adopts_nothing():
+    board = rack2()
+    tracker = ReportTracker(nonce=Nonces())
+    tracker.observe("rack2", _report(board))
+    _boot, nonce = tracker.candidate("rack2")
+    other = rack2(boot=OTHER_BOOT)
+    other.accept(Probe(boot=OTHER_BOOT, nonce=nonce))
+    assert tracker.observe("rack2", _report(other)) == "candidate"
+    assert tracker.current("rack2") is None
+
+
+def test_a_probe_changes_nothing_but_the_echo():
+    board = rack2()
+    board.accept(locate(1, 1, seconds=60))
+    board.tick(10)
+    held = board.state_key()
+    assert board.accept(Probe(boot=BOOT, nonce=77)) == Verdict.APPLIED
+    assert board.state_key() == held and board.hold_left == 50
+    assert _report(board).probe == 77
+    assert board.accept(Probe(boot=BOOT, nonce=77)) == Verdict.IDEMPOTENT
+    assert board.accept(Probe(boot=BOOT, nonce=0)) == Verdict.REFUSED
 
 
 # --- Confirmation ---------------------------------------------------------
@@ -493,7 +644,7 @@ def test_a_retry_with_different_content_under_the_same_number_is_ignored():
 def test_the_allocator_hands_out_each_number_once():
     alloc = SequenceAllocator({})
     alloc.start("rack2", BOOT, 0, 0)
-    numbers = [alloc.take("rack2", "p") for _ in range(100)]
+    numbers = [take(alloc, "rack2", "p") for _ in range(200)]
     assert numbers == sorted(set(numbers))
 
 
@@ -533,13 +684,26 @@ def test_a_legacy_action_that_changed_nothing_still_counts():
     assert confirm(want, _report(board)) == Confirmation.DIVERGED
 
 
-def test_a_newer_sequenced_picture_after_legacy_confirms_again():
+def test_after_legacy_both_channels_must_be_fresh_to_confirm():
     board = rack2()
     board.accept(paint(1, 1))
     board.accept(Legacy("replace_rack", grid=DARK))
+    legacy = _report(board).legacy
+    # the integration saw the legacy count change with p1/l1 the newest sent
     board.accept(paint(2, 1, GRID))
-    report = _report(board)
-    assert confirm(expect_for(board, 2, 1, legacy=report.legacy), report) == Confirmation.CONFIRMED
+    only_picture = replace(expect_for(board, 2, 1, legacy), baseline_pseq=1, baseline_lseq=1)
+    assert confirm(only_picture, _report(board)) == Confirmation.DIVERGED
+    board.accept(paint(3, 2, GRID))
+    both = replace(expect_for(board, 3, 2, legacy), baseline_pseq=1, baseline_lseq=1)
+    assert confirm(both, _report(board)) == Confirmation.CONFIRMED
+
+
+def test_a_legacy_action_during_an_outstanding_command_diverges_at_once():
+    board = rack2()
+    board.accept(paint(1, 1))
+    want = expect_for(board, 2, 1)  # p2 still outstanding
+    board.accept(Legacy("replace_rack", grid=DARK))
+    assert confirm(want, _report(board)) == Confirmation.DIVERGED
 
 
 def test_a_legacy_row_on_a_board_that_was_sent_nothing_ends_the_boot_picture():
@@ -554,6 +718,70 @@ def test_a_bad_legacy_action_changes_nothing_and_counts_nothing():
     count = len(board.reports)
     assert board.accept(Legacy("replace_rack", grid="short")) == Verdict.REFUSED
     assert len(board.reports) == count
+
+
+# --- Recovery from over budget ----------------------------------------------
+
+
+def test_an_unknown_board_may_not_be_lit_while_others_could_use_the_budget():
+    """1A and 1B may draw 6 A each; rack 2 is unknown (0-5.25 A). Its
+    desired 4 A picture could take the cellar to 16 A: refused, although its
+    reservation would fall. An all-dark replacement cannot increase anything
+    and is admitted; once confirmed dark, the picture fits."""
+    prior = {"1a": Range(6.0, 6.0), "1b": Range(6.0, 6.0), "rack2": Range(0.0, 5.25)}
+    assert not admissible(14.0, prior, "rack2", Range(4.0, 4.0))
+    assert admissible(14.0, prior, "rack2", Range(0.0, 0.0))
+    confirmed = {**prior, "rack2": Range(0.0, 0.0)}
+    assert not admissible(14.0, confirmed, "rack2", Range(4.0, 4.0)), "12 + 4 > 14 still"
+    assert admissible(14.0, {**confirmed, "1a": Range(4.0, 4.0)}, "rack2", Range(4.0, 4.0))
+
+
+def test_within_budget_a_command_is_admitted_on_its_worst_case():
+    prior = {"1a": Range(1.0, 2.0), "rack2": Range(0.0, 5.25)}
+    assert admissible(14.0, prior, "rack2", Range(3.0, 3.0))  # 2 + 5.25 worst case
+
+
+def test_over_budget_only_a_provable_decrease_is_admitted():
+    prior = {"1a": Range(9.1, 9.1), "1b": Range(9.1, 9.1), "rack2": Range(2.0, 5.25)}
+    assert admissible(14.0, prior, "1a", Range(0.0, 0.0))
+    assert admissible(14.0, prior, "rack2", Range(1.0, 2.0))
+    assert not admissible(14.0, prior, "rack2", Range(1.0, 2.5))
+
+
+# --- Retries per channel ----------------------------------------------------
+
+
+def test_a_lost_locator_still_recovers_after_a_brightness_change():
+    lost = locate(41, 9, seconds=120)
+    again = retry_command(lost, newest_pseq=41, newest_lseq=10, remaining=115)
+    assert again == replace(lost, seconds=115)
+    board = rack2()
+    board.accept(paint(40, 9))
+    board.accept(SetLevels(boot=BOOT, lseq=10, levels=L25))
+    board.accept(again)
+    assert board.locator is not None and board.locator.pseq == 41
+    assert board.levels == L25 and board.lseq == 10
+
+
+def test_a_superseded_picture_retries_only_its_levels():
+    lost = locate(41, 9, seconds=120)
+    assert retry_command(lost, newest_pseq=42, newest_lseq=9, remaining=115) == SetLevels(
+        boot=BOOT, lseq=9, levels=L50
+    )
+
+
+def test_nothing_is_retried_once_both_channels_moved_on():
+    assert retry_command(paint(5, 5), newest_pseq=6, newest_lseq=6, remaining=0) is None
+    assert retry_command(SetLevels(boot=BOOT, lseq=5, levels=L50), 9, 6, 0) is None
+    assert retry_command(Manual(boot=BOOT, pseq=5, manual=True), 6, 1, 0) is None
+
+
+def test_a_locator_whose_hold_ended_is_never_resent():
+    lost = locate(41, 9, seconds=120)
+    assert retry_command(lost, 41, 9, remaining=0) == SetLevels(boot=BOOT, lseq=9, levels=L50)
+    assert retry_command(lost, 41, 10, remaining=0) is None
+    endless = locate(41, 9, seconds=0)
+    assert retry_command(endless, 41, 9, remaining=0) == endless
 
 
 # --- The shared scenarios ---------------------------------------------------

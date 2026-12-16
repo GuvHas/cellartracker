@@ -72,6 +72,7 @@ V2_ACTIONS = {
         "ambient_b": "int",
     },
     "manual_v2": {"boot": "string", "pseq": "int", "manual": "bool"},
+    "probe_v2": {"boot": "string", "nonce": "int"},
 }
 
 LEGACY_ACTIONS = (
@@ -122,6 +123,8 @@ def test_each_sequenced_action_decides_through_take_v2_and_always_answers(name, 
     assert "${take_v2}" in body
     assert "take_v2(" in body
     assert steps[-1] == PUBLISH
+    # a probe changes nothing, so it has nothing to render or time
+    assert ({"script.execute": "after_v2"} in steps) == (action != "probe_v2")
     for variable in V2_ACTIONS[action]:
         assert variable in body
 
@@ -158,6 +161,7 @@ def test_the_display_state_sensor_is_diagnostic(name):
         ("refused_count", "uint32_t", "0"),
         ("picture_sent", "bool", "false"),
         ("locate_seq", "uint32_t", "0"),
+        ("probe_nonce", "uint32_t", "0"),
     ],
 )
 def test_the_protocol_state_starts_over_with_each_boot(name, gid, kind, initial):
@@ -192,6 +196,7 @@ def test_the_report_is_built_by_the_tested_lambdas(name):
         "id(locate_seq)",
         "id(legacy_count)",
         "id(refused_count)",
+        "id(probe_nonce)",
         "id(display_state).publish_state",
         "safe_reboot",
     ):

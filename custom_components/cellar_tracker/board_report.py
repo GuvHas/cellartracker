@@ -3,12 +3,13 @@
 A board on 0.0.48 firmware has one diagnostic text sensor, *Display state*,
 that it publishes whenever what it holds changes::
 
-    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0
+    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0
 
 protocol version | rack Location | first row.row count.rack rows.columns |
 boot session id | report counter | last accepted picture.levels sequence |
 picture fingerprint | overview %.locator %.Ambient r.g.b | Manual control |
-unsequenced (legacy) actions taken.sequenced commands refused, this boot.
+unsequenced (legacy) actions taken.sequenced commands refused, this boot |
+the challenge of the last probe this boot answered (0 for none).
 
 docs/board-protocol.md is the full specification.
 
@@ -72,6 +73,7 @@ class Report:
     manual: bool
     legacy: int = 0
     refused: int = 0
+    probe: int = 0
 
 
 def crc32(text: str) -> int:
@@ -133,7 +135,7 @@ def _location_ok(location: str) -> bool:
     return (
         0 < len(location) <= MAX_LOCATION
         and "|" not in location
-        and all(ch.isprintable() for ch in location)
+        and all(" " <= ch <= "~" for ch in location)
         and location == location.strip()
     )
 
@@ -143,9 +145,9 @@ def parse_report(text: str | None) -> Report:
     if not isinstance(text, str):
         raise ReportError("fields")
     fields = text.split("|")
-    if len(fields) != 10:
+    if len(fields) != 11:
         raise ReportError("fields", str(len(fields)))
-    version, location, shape, boot, counter, seq, picture, levels, manual, extra = fields
+    version, location, shape, boot, counter, seq, picture, levels, manual, extra, probe = fields
     if version != f"v{PROTOCOL}":
         raise ReportError("version", version)
     if not _location_ok(location):
@@ -174,6 +176,7 @@ def parse_report(text: str | None) -> Report:
         _uint(part, "unsequenced")
         for part in _ints(_prefixed(extra, "x", "unsequenced"), 2, "unsequenced")
     )
+    challenge = _uint(_prefixed(probe, "q", "probe"), "probe", 0, MAX_SEQ)
     return Report(
         location=location,
         first_row=first,
@@ -191,6 +194,7 @@ def parse_report(text: str | None) -> Report:
         manual=manual == "m1",
         legacy=legacy,
         refused=refused,
+        probe=challenge,
     )
 
 
@@ -205,4 +209,5 @@ def format_report(report: Report) -> str:
         f"|b{report.boot:08x}|s{report.counter}|c{report.pseq}.{report.lseq}"
         f"|p{report.picture:08x}|l{report.level}.{report.locate}.{r}.{g}.{b}"
         f"|m{1 if report.manual else 0}|x{report.legacy}.{report.refused}"
+        f"|q{report.probe}"
     )

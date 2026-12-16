@@ -32,7 +32,7 @@ struct Sim {
   bool manual{false};
   int level{100}, locate_level{100};
   int amb_r{0}, amb_g{0}, amb_b{0};
-  uint32_t pseq{0}, lseq{0}, refused{0}, legacy{0}, counter{0};
+  uint32_t pseq{0}, lseq{0}, refused{0}, legacy{0}, counter{0}, probe{0};
   bool published{false};
   long hold_left{-1};  // seconds; -1 while no hold timer runs
   std::vector<std::string> reports;
@@ -48,6 +48,7 @@ struct V2Args {
   int red{0}, green{0}, blue{0}, seconds{0}, level{0}, locate_level{0};
   int amb_r{0}, amb_g{0}, amb_b{0};
   bool manual{false};
+  int nonce{0};
 };
 
 struct LegacyArgs {
@@ -207,6 +208,12 @@ std::vector<Result> run_scenarios() {
       w.boot = a[1];
       w.pseq = std::stoll(a[2]);
       w.manual = a[3] == "1";
+      verdict = verdict_name(ops->v2(sim, w));
+    } else if (word == "probe") {
+      V2Args w;
+      w.kind = 4;
+      w.boot = a[1];
+      w.nonce = static_cast<int>(std::stoll(a[2]));
       verdict = verdict_name(ops->v2(sim, w));
     } else if (word == "legacy") {
       LegacyArgs w;

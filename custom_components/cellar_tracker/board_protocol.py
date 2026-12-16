@@ -21,7 +21,9 @@ a command can never undo a newer one, in whatever order they arrive.
 from __future__ import annotations
 
 import copy
+import secrets
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -59,6 +61,10 @@ class BoardMustReboot(RuntimeError):
 
 class SequenceExhausted(RuntimeError):
     """A board boot has used every sequence number; it must restart."""
+
+
+class AllocationPending(RuntimeError):
+    """The next number lies above the saved block: save, then take again."""
 
 
 @dataclass(frozen=True)
@@ -143,6 +149,16 @@ class Manual:
 
 
 @dataclass(frozen=True)
+class Probe:
+    """probe_v2: a fresh challenge for one boot. The board echoes ``nonce`` in
+    its report's q field and changes nothing else - no picture, levels,
+    locator, Manual control or sequence number."""
+
+    boot: int
+    nonce: int
+
+
+@dataclass(frozen=True)
 class Legacy:
     """One of the unsequenced actions every board keeps for older blueprints
     and your own automations: light_rack, replace_rack, light_rack_levels,
@@ -160,7 +176,7 @@ class Legacy:
     states: str = ""
 
 
-Command = Paint | Locate | SetLevels | Manual | Legacy
+Command = Paint | Locate | SetLevels | Manual | Probe | Legacy
 
 LEGACY_ACTIONS = frozenset(
     {
@@ -213,6 +229,7 @@ class BoardModel:
     counter: int = 0
     legacy: int = 0
     refused: int = 0
+    probe: int = 0
     now: float = 0.0
     reports: list[str] = field(default_factory=list)
     _booted: bool = field(default=False, repr=False)
@@ -262,6 +279,7 @@ class BoardModel:
             manual=self.manual,
             legacy=self.legacy,
             refused=self.refused,
+            probe=self.probe,
         )
 
     def _publish(self, first: bool = False) -> None:
@@ -307,6 +325,8 @@ class BoardModel:
             return _seq_ok(command.lseq) and command.levels.valid()
         if isinstance(command, Manual):
             return _seq_ok(command.pseq)
+        if isinstance(command, Probe):
+            return _seq_ok(command.nonce)
         return False
 
     # -- commands
@@ -318,6 +338,11 @@ class BoardModel:
             self.refused = min(self.refused + 1, MAX_COUNT)
             self._publish()
             return Verdict.REFUSED
+        if isinstance(command, Probe):
+            verdict = Verdict.IDEMPOTENT if command.nonce == self.probe else Verdict.APPLIED
+            self.probe = command.nonce
+            self._publish()
+            return verdict
         picture = getattr(command, "pseq", None)
         levels = getattr(command, "lseq", None)
         newer_p = picture is not None and picture > self.pseq
@@ -489,26 +514,44 @@ def reachable_levels(held: Levels, outstanding: list[Command]) -> set[Levels]:
 class SequenceAllocator:
     """Sequence numbers per board boot, safe across Home Assistant restarts.
 
-    ``saved`` is what ``snapshot`` returned last (kept in the integration's
-    Store): per board the boot and, per channel, the top of the block of
-    numbers that may have been handed out. A number is only handed out once
-    the block holding it is saved (``needs_save``; the caller writes
-    ``snapshot()`` and calls ``saved()`` before sending). After a restart
-    numbering resumes above the saved block or above what the board reports,
-    whichever is higher, so it is above anything that might still be in
-    flight.
+    ``saved`` is what was last written to the integration's Store: per board
+    the boot and, per channel, the top of the block of numbers that may have
+    been handed out. A number is handed out only once a saved block holds it;
+    otherwise ``take`` raises AllocationPending and the caller saves:
+
+        snapshot = allocator.begin_save()      # None while a save is running
+        await store.async_save(snapshot)        # on failure: save_failed()
+        allocator.saved(snapshot)               # acknowledges exactly that
+
+    One save runs at a time; ``saved`` only marks durable what the snapshot
+    written held, so a block reserved while it was being written stays
+    pending. After a restart numbering resumes above the saved block or
+    above what the board reports, whichever is higher, so it is above
+    anything that might still be in flight.
     """
 
     def __init__(self, saved: dict[str, dict[str, int]], block: int = 64) -> None:
-        self._saved = copy.deepcopy(saved)
+        self._durable = copy.deepcopy(saved)
         self._block = block
         self._boards: dict[str, dict[str, int]] = {}
         self._doubt: dict[str, dict[str, tuple[int, int]]] = {}
-        self.needs_save = False
+        self._saving = False
+
+    @property
+    def needs_save(self) -> bool:
+        return self._pending() != {}
+
+    def _pending(self) -> dict[str, dict[str, int]]:
+        out = {}
+        for board, state in self._boards.items():
+            entry = {"boot": state["boot"], "p": state["p"], "l": state["l"]}
+            if self._durable.get(board) != entry:
+                out[board] = entry
+        return out
 
     def start(self, board: str, boot: int, reported_pseq: int, reported_lseq: int) -> None:
         """Begin numbering for a board's current boot, from its report."""
-        previous = self._saved.get(board)
+        previous = self._durable.get(board)
         same_boot = previous is not None and previous.get("boot") == boot
         doubt: dict[str, tuple[int, int]] = {}
         state = {"boot": boot}
@@ -516,12 +559,11 @@ class SequenceAllocator:
             top = previous[channel] if same_boot and previous else 0
             if top > reported:
                 doubt[channel] = (reported + 1, top)
-            state[f"next_{channel}"] = max(top, reported) + 1
-            state[channel] = max(top, reported)
+            base = max(top, reported)
+            state[f"next_{channel}"] = base + 1
+            state[channel] = min(base + self._block, MAX_SEQ)
         self._boards[board] = state
         self._doubt[board] = doubt
-        self._reserve(board, "p")
-        self._reserve(board, "l")
 
     def possibly_outstanding(self, board: str, channel: str) -> tuple[int, int] | None:
         """Numbers low..high (inclusive) that may be in flight from before a
@@ -529,14 +571,11 @@ class SequenceAllocator:
         until a report shows a number above ``high`` (one handed out since)."""
         return self._doubt.get(board, {}).get(channel)
 
-    def _reserve(self, board: str, channel: str) -> None:
-        state = self._boards[board]
-        nxt = state[f"next_{channel}"]
-        if nxt > MAX_SEQ:
-            return
-        if nxt > state[channel] or self._saved.get(board, {}).get("boot") != state["boot"]:
-            state[channel] = min(max(state[channel], nxt - 1) + self._block, MAX_SEQ)
-            self.needs_save = True
+    def _durable_top(self, board: str, channel: str) -> int:
+        saved = self._durable.get(board)
+        if saved is None or saved.get("boot") != self._boards[board]["boot"]:
+            return 0
+        return saved[channel]
 
     def take(self, board: str, channel: str) -> int:
         state = self._boards[board]
@@ -544,54 +583,95 @@ class SequenceAllocator:
         if nxt > MAX_SEQ:
             raise SequenceExhausted(board)
         if nxt > state[channel]:
-            self._reserve(board, channel)
+            state[channel] = min(nxt - 1 + self._block, MAX_SEQ)
+        if nxt > self._durable_top(board, channel):
+            raise AllocationPending(board)
         state[f"next_{channel}"] = nxt + 1
         return nxt
 
     def snapshot(self) -> dict[str, dict[str, int]]:
-        out = copy.deepcopy(self._saved)
-        for board, state in self._boards.items():
-            out[board] = {"boot": state["boot"], "p": state["p"], "l": state["l"]}
+        """Everything to save: what is durable plus every pending block."""
+        out = copy.deepcopy(self._durable)
+        out.update(self._pending())
         return out
 
-    def saved(self) -> None:
-        self._saved = self.snapshot()
-        self.needs_save = False
+    def begin_save(self) -> dict[str, dict[str, int]] | None:
+        """The snapshot to write, or None while a save is running or nothing
+        is pending."""
+        if self._saving or not self.needs_save:
+            return None
+        self._saving = True
+        return self.snapshot()
+
+    def saved(self, snapshot: dict[str, dict[str, int]]) -> None:
+        """The write of ``snapshot`` completed: exactly that is durable."""
+        self._saving = False
+        self._durable = copy.deepcopy(snapshot)
+
+    def save_failed(self) -> None:
+        """The write failed: nothing more is durable; blocks stay pending."""
+        self._saving = False
 
 
 # --- Reports ---------------------------------------------------------------
 
 
 class ReportTracker:
-    """Which reports to believe: per board the current boot and the highest
-    report counter seen in it, and the boots it has left behind."""
+    """Which reports to believe.
 
-    def __init__(self, retired: int = 8) -> None:
+    Per board: the established boot session (its newest report), one
+    candidate boot with the challenge sent to it, and the boots left behind.
+    A boot id alone proves nothing about time - ids are random - so a boot not
+    yet established, even the first after a Home Assistant restart, is only a
+    candidate: the board counts as unknown (reserved at its maximum) and the
+    established session's outstanding commands stay reserved. The candidate
+    is established only by a report from that boot echoing the challenge sent
+    to it (``probe_v2``), which no delayed report can hold.
+    """
+
+    def __init__(self, retired: int = 8, nonce: Callable[[], int] | None = None) -> None:
         self._current: dict[str, Report] = {}
+        self._candidate: dict[str, tuple[int, int]] = {}
         self._retired: dict[str, deque[int]] = {}
         self._keep = retired
+        self._nonce = nonce or (lambda: secrets.randbelow(MAX_SEQ) + 1)
 
     def current(self, board: str) -> Report | None:
         return self._current.get(board)
 
+    def candidate(self, board: str) -> tuple[int, int] | None:
+        """(boot, challenge) to probe, while a candidate awaits its echo."""
+        return self._candidate.get(board)
+
     def observe(self, board: str, report: Report) -> str:
-        """accepted, stale (same boot, counter not higher), retired (a boot
-        this board has left) or new_boot (adopted; the old boot retired)."""
+        """accepted (established boot, newer counter), stale (established
+        boot, counter not newer), retired (a boot this board has left),
+        candidate (an unestablished boot: probe it, reserve the maximum) or
+        adopted (the candidate echoed its challenge: now established, the
+        previous boot retired)."""
         retired = self._retired.setdefault(board, deque(maxlen=self._keep))
         current = self._current.get(board)
-        if report.boot in retired:
-            return "retired"
-        if current is None:
-            self._current[board] = report
-            return "accepted"
-        if report.boot == current.boot:
+        if current is not None and report.boot == current.boot:
             if report.counter <= current.counter:
                 return "stale"
             self._current[board] = report
             return "accepted"
-        retired.append(current.boot)
-        self._current[board] = report
-        return "new_boot"
+        if report.boot in retired:
+            return "retired"
+        pending = self._candidate.get(board)
+        if pending is not None and pending[0] == report.boot:
+            if report.probe == pending[1]:
+                if current is not None:
+                    retired.append(current.boot)
+                self._current[board] = report
+                del self._candidate[board]
+                return "adopted"
+            return "candidate"
+        challenge = self._nonce()
+        while pending is not None and challenge == pending[1]:
+            challenge = self._nonce()
+        self._candidate[board] = (report.boot, challenge)
+        return "candidate"
 
 
 # --- Confirmation ----------------------------------------------------------
@@ -619,11 +699,20 @@ class Expected:
     levels: Levels
     manual: bool
     legacy: int
+    #: After a legacy action was seen: the newest numbers sent before it.
+    #: Both channels must confirm numbers above them (anything may have
+    #: changed), so a fresh picture alone confirms nothing.
+    baseline_pseq: int = 0
+    baseline_lseq: int = 0
 
 
 def confirm(expected: Expected, report: Report) -> Confirmation:
     if report.boot != expected.boot:
         return Confirmation.STALE
+    if report.legacy != expected.legacy:
+        return Confirmation.DIVERGED
+    if expected.pseq <= expected.baseline_pseq or expected.lseq <= expected.baseline_lseq:
+        return Confirmation.DIVERGED
     if report.pseq > expected.pseq or report.lseq > expected.lseq:
         return Confirmation.AMBIGUOUS
     if report.pseq < expected.pseq or report.lseq < expected.lseq:
@@ -633,9 +722,74 @@ def confirm(expected: Expected, report: Report) -> Confirmation:
         and (report.level, report.locate, report.ambient)
         == (expected.levels.level, expected.levels.locate, expected.levels.ambient)
         and report.manual == expected.manual
-        and report.legacy == expected.legacy
     )
     return Confirmation.CONFIRMED if content else Confirmation.DIVERGED
+
+
+# --- Admission while uncertain ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class Range:
+    """What a board may be drawing, amps: lowest and highest over every state
+    it may be in (observed, outstanding, unknown)."""
+
+    low: float
+    high: float
+
+
+def admissible(budget: float, prior: dict[str, Range], board: str, new: Range) -> bool:
+    """Whether a command taking ``board`` to states costing ``new`` may go.
+
+    Within budget on the worst case: until it is confirmed the board may show
+    its old states or the new, so the total of highs with ``board`` at
+    max(old high, new high) must fit. Otherwise only a provable decrease: the
+    new states cost no more than the cheapest state the board may be in now,
+    so whatever it actually shows, nothing rises. A smaller reservation
+    alone (less uncertainty) is not a decrease in draw.
+    """
+    others = sum(r.high for name, r in prior.items() if name != board)
+    old = prior.get(board, Range(0.0, 0.0))
+    if others + max(old.high, new.high) <= budget + 1e-9:
+        return True
+    return new.high <= old.low + 1e-9
+
+
+# --- Retries ------------------------------------------------------------------
+
+
+def retry_command(
+    command: Command, newest_pseq: int, newest_lseq: int, remaining: float
+) -> Command | None:
+    """What to resend for a command not confirmed in time, per channel.
+
+    A channel's part is superseded only by a newer number sent in that
+    channel. Unsuperseded parts are resent under their original numbers; a
+    locator only with hold left (``remaining`` seconds; a hold of 0 never
+    ends). A picture part that is superseded or whose hold ended leaves its
+    levels part, resent as levels_v2 under the same lseq and values.
+    """
+    if isinstance(command, (Probe, Legacy)):
+        return None
+    picture = getattr(command, "pseq", None)
+    levels = getattr(command, "lseq", None)
+    keep_p = picture is not None and picture >= newest_pseq
+    keep_l = levels is not None and levels >= newest_lseq
+    if isinstance(command, Locate) and command.seconds > 0:
+        if remaining <= 0:
+            keep_p = False
+        elif keep_p:
+            command = Locate(
+                command.boot, command.pseq, command.lseq, command.grid, command.bin,
+                command.colour, max(1, int(remaining + 0.999)), command.levels,
+            )  # fmt: skip
+    if keep_p:
+        return command
+    if keep_l and isinstance(command, (Paint, Locate)):
+        return SetLevels(command.boot, command.lseq, command.levels)
+    if keep_l and isinstance(command, SetLevels):
+        return command
+    return None
 
 
 # --- The shared scenarios file ---------------------------------------------
@@ -660,6 +814,8 @@ def _command(word: str, args: list[str]) -> Command | None:
         return SetLevels(int(args[0], 16), int(args[1]), _levels(args[2:7]))
     if word == "manual":
         return Manual(int(args[0], 16), int(args[1]), args[2] == "1")
+    if word == "probe":
+        return Probe(int(args[0], 16), int(args[1]))
     if word == "legacy":
         action, rest = args[0], args[1:]
         if action in ("light_rack", "replace_rack"):
@@ -731,6 +887,12 @@ def run_scenarios(text: str) -> list[tuple[str, int, str, str]]:
 
 __all__ = [
     "MAX_COUNT",
+    "MAX_HOLD",
+    "AllocationPending",
+    "Probe",
+    "Range",
+    "admissible",
+    "retry_command",
     "MAX_SEQ",
     "PROTOCOL",
     "BoardModel",

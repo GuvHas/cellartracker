@@ -20,7 +20,7 @@ inline std::string report(Sim &sim) {
       picture_text(sim.cells, sim.sent, sim.located, sim.lit_r, sim.lit_g, sim.lit_b, sim.locate_seq);
   return report_text(sim.boot, sim.counter, sim.pseq, sim.lseq, report_crc32(text), sim.level,
                      sim.locate_level, sim.amb_r, sim.amb_g, sim.amb_b, sim.manual, sim.legacy,
-                     sim.refused);
+                     sim.refused, sim.probe);
 }
 
 /// The publish_display_state script. Returns false where the board restarts.
@@ -55,11 +55,11 @@ inline int v2(Sim &sim, const V2Args &w) {
 #include BP_INC(take_v2)
   const V2Command command{w.kind, w.boot, static_cast<int>(w.pseq), static_cast<int>(w.lseq),
                           w.grid, w.replace, w.bin, w.red, w.green, w.blue, w.seconds, w.level,
-                          w.locate_level, w.amb_r, w.amb_g, w.amb_b, w.manual};
+                          w.locate_level, w.amb_r, w.amb_g, w.amb_b, w.manual, w.nonce};
   const V2Board held{sim.boot,  sim.cells,     &sim.sent,         &sim.located,  &sim.lit_r,
                      &sim.lit_g, &sim.lit_b,   &sim.locate_seq,   &sim.started,  &sim.manual,
                      &sim.level, &sim.locate_level, &sim.amb_r,   &sim.amb_g,    &sim.amb_b,
-                     &sim.pseq,  &sim.lseq,    &sim.refused};
+                     &sim.pseq,  &sim.lseq,    &sim.refused,      &sim.probe};
   int todo = 0;
   const int verdict = take_v2(command, millis(), held, &todo);
   if (todo & kV2StopHold) sim.hold_left = -1;
@@ -73,6 +73,7 @@ inline int v2(Sim &sim, const V2Args &w) {
   (void) kV2Locate;
   (void) kV2Levels;
   (void) kV2Manual;
+  (void) kV2Probe;
   publish(sim);
   return verdict;
 }
