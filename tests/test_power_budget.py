@@ -181,7 +181,7 @@ def test_a_transition_within_budget_goes_straight_to_the_target():
     loads = full_and_ambient()
     target = {"rack 1": lv(66), "rack 2": lv(16)}
     displays = {key: Display(load, target[key]) for key, load in loads.items()}
-    assert step_levels(displays, loads, target, {}, 14.0) == (target, False)
+    assert step_levels(displays, loads, target, {}, 14.0) == (target, set())
 
 
 def test_a_rack_brightening_while_the_other_dims_goes_in_two_steps():
@@ -214,7 +214,8 @@ def test_a_new_picture_that_cannot_fit_yet_is_dimmed_or_waits():
     located = RackLoad(RACK_2, "." * RACK_2.cells, 100, (0, 0), 100)
     loads["rack 2"] = located
     target = {"rack 1": lv(75), "rack 2": lv(100)}
-    first, with_picture = step_levels(displays, loads, target, {"rack 2": located}, 14.0)
+    first, allowed = step_levels(displays, loads, target, {"rack 2": located}, 14.0)
+    with_picture = "rack 2" in allowed
     assert first != target
     for key in displays:
         displays[key].send_levels(first[key])
@@ -224,12 +225,25 @@ def test_a_new_picture_that_cannot_fit_yet_is_dimmed_or_waits():
     for display in displays.values():
         display.settled()
     pictures = {} if with_picture else {"rack 2": located}
-    second, with_picture = step_levels(displays, loads, target, pictures, 14.0)
-    assert with_picture or not pictures
+    second, allowed = step_levels(displays, loads, target, pictures, 14.0)
+    assert set(pictures) <= allowed
 
 
-def test_racks_already_over_get_no_step_that_fits():
+def test_racks_already_over_get_the_lowest_levels():
     loads = {"rack 1": amber(RACK_1), "rack 2": amber(RACK_2)}
     displays = {key: Display(load, lv(100)) for key, load in loads.items()}
     target = {key: lv(59) for key in loads}
-    assert step_levels(displays, loads, target, {}, 14.0) is None
+    levels, allowed = step_levels(displays, loads, target, {}, 14.0)
+    assert levels == {key: lv(1, 1) for key in loads}
+    assert allowed == set()
+
+
+def test_an_all_dark_picture_always_goes():
+    """Gustav: a 1.5 A budget is below amber at 1 % (1.63 A); Lights off
+    must still land, as it only lowers what the racks draw."""
+    loads = {"rack 1": amber(RACK_1), "rack 2": amber(RACK_2)}
+    displays = {key: Display(load, lv(1, 1)) for key, load in loads.items()}
+    target = {key: lv(1) for key in loads}
+    pictures = {"rack 1": dark(RACK_1), "rack 2": dark(RACK_2)}
+    _, allowed = step_levels(displays, loads, target, pictures, 1.5)
+    assert allowed == {"rack 1", "rack 2"}

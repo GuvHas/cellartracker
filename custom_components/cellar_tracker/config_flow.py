@@ -51,6 +51,7 @@ from .lighting import (
     PRESETS,
     options_errors,
 )
+from .power import least_budget_a
 from .racks import parse_racks
 
 # The options form's collapsed section for each lighting preset's level and
@@ -213,10 +214,12 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
         """Manage the options."""
         errors: dict[str, str] = {}
         racks_problem = ""
+        least_budget = ""
+        racks = []
         presets = self._saved_presets()
         if user_input is not None:
             try:
-                parse_racks(user_input.get(CONF_RACKS))
+                racks = parse_racks(user_input.get(CONF_RACKS))
             except ValueError as err:
                 errors[CONF_RACKS] = "invalid_racks"
                 racks_problem = str(err)
@@ -235,6 +238,12 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
                 {preset: presets[key] for key, preset in zip(_PRESET_KEYS, PRESETS, strict=True)},
                 presets[CONF_AMBIENT_RGB],
             )
+            least = least_budget_a(racks, presets[CONF_AMBIENT_RGB]) if racks else 0.0
+            if not preset_errors and presets[CONF_POWER_BUDGET] < least:
+                # Below it the racks can draw more at 1 % than the budget
+                # allows, with nothing left to dim.
+                preset_errors = {CONF_POWER_BUDGET: "power_budget_too_low"}
+                least_budget = f"{least:.1f}"
             if preset_errors:
                 # One message for the section: the form shows it above the
                 # fields, wherever in the section the problem is.
@@ -303,5 +312,8 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
             step_id="init",
             data_schema=options_schema,
             errors=errors,
-            description_placeholders={"racks_problem": racks_problem},
+            description_placeholders={
+                "racks_problem": racks_problem,
+                "least_budget": least_budget,
+            },
         )

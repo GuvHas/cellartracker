@@ -228,6 +228,11 @@ def set_locator(
     return rack.revision
 
 
+def last_locator(hass: HomeAssistant, location: str) -> Locator | None:
+    """The rack's last locator, also one whose hold has run out."""
+    return _rack(hass, location).locator
+
+
 def locator_ran_out(hass: HomeAssistant, location: str, now: datetime) -> bool:
     """Whether the rack's last locator ended by its hold running out.
 
@@ -334,21 +339,32 @@ def rack_attributes(
     what the rack shows when nothing else is asked for, in its style.
     ``levels`` is what the boards scale the picture and the locator by, the
     colour of an Ambient bin, and their own revision: the effective levels,
-    within the power budget (rack_power.py).
+    within the power budget (rack_power.py). ``picture`` and ``locator`` are
+    what the boards were last allowed to be sent, which may still be waiting
+    for room in the budget behind what was asked: a sync repaints that
+    picture and a board that reconnects gets both back, so nothing reaches a
+    board around the budget.
     """
     # Imported here: the budget reads this module's state.
-    from .rack_power import levels_attribute
+    from .rack_power import admitted, levels_attribute
 
     current = locator(hass, rack.location, now)
     overview = None if grid is None else styled_overview(hass, rack, grid)
+    requested = (
+        None if overview is None else picture(hass, rack.location, overview, rack.cells, idle_off)
+    )
+    given = admitted(hass, rack.location)
+    if given is not None:
+        requested = given.grid
+        current = given.locator
+        if current is not None and current.until is not None and current.until <= now:
+            current = None
     return {
         "overview": overview,
         "levels": levels_attribute(hass, rack.location),
         "showing": rack_showing(hass, rack.location, idle_off),
         "highlight_grid": highlight_grid(hass, rack.location),
-        "picture": None
-        if overview is None
-        else picture(hass, rack.location, overview, rack.cells, idle_off),
+        "picture": requested,
         "locator": None
         if current is None
         else {

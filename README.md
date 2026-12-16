@@ -989,9 +989,17 @@ both racks, row by row: levels go first only down and the rest two seconds later
 locator that would not fit yet goes with a lower locator brightness, or waits for the other rack to
 dim (a newer request replaces one still waiting). A request in between starts the two seconds
 again rather than releasing what the boards may still show, and the estimated current shows that
-reservation while it lasts. A new style (Ambient picked or left) is sent the same way, as a paint
-that keeps a running locator. A sync's new grid is painted by the automation itself, so for it the
-levels can only follow. Two seconds
+reservation while it lasts. Every automatic paint goes through this: explicit paints, a new style
+(Ambient picked or left, which keeps a running or waiting locator with its bin, colour and the
+rest of its hold), and a sync's new grid. The grid sensor's `picture` and `locator` attributes are
+what the budget has let the boards have, and the automation's sync repaint and a reconnecting
+board's recovery paint those, never a picture still waiting. Turning the LEDs off is never held
+back: a dark picture only lowers the draw, so it always goes at once.
+
+The budget cannot go below what the racks draw at 1 % in their brightest state (1.9 A for a 14 x 13 rack
+and a 7 x 7 rack; the options form says the figure for yours). The options refuse a lower budget, and an
+older, lower setting is treated as that minimum (the estimate sensor shows both `budget` and
+`budget_configured`), so a request never waits for a budget it can never get. Two seconds
 is a schedule, not an acknowledgement: a board that was offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
 `estimate_complete: false` and the `manual_racks` while a rack is under Manual control, whose
 hand-set rows are unknown. It is an estimate: the fuses, the boards' current limits and measuring

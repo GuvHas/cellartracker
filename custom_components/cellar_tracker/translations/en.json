@@ -71,7 +71,8 @@
       "duplicate_preset_level": "Two lighting presets have the same level. Give Night, Normal, Presentation and Full different levels.",
       "preset_level_range": "A lighting preset's level must be between 1 and 100 %.",
       "ambient_range": "Each channel of the Ambient colour must be between 0 and 255.",
-      "ambient_black": "The Ambient colour cannot be black: the racks would look off. Use Lights off for that."
+      "ambient_black": "The Ambient colour cannot be black: the racks would look off. Use Lights off for that.",
+      "power_budget_too_low": "The power budget must be at least {least_budget} A for these racks: below that they can draw more than the budget even at 1 %."
     }
   },
   "entity": {

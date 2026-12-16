@@ -490,9 +490,11 @@ actions:
                 - action: "esphome.{{ repeat.item }}_light_rack_levels"
                   continue_on_error: true
                   data:
-                    # The overview in the rack's style: its drinking-window
-                    # grid, or Ambient. The grid itself before 0.0.47.
-                    grid: "{{ state_attr(grid_sensor, 'overview') or states(grid_sensor) }}"
+                    # The picture the boards were last allowed within the
+                    # power budget (a newer one may still be waiting for
+                    # room): the overview in the rack's style. The grid
+                    # itself before 0.0.47.
+                    grid: "{{ state_attr(grid_sensor, 'picture') or states(grid_sensor) }}"
                     level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
                     locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
                     ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"

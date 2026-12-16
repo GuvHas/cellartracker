@@ -500,6 +500,23 @@ def test_the_presets_are_a_collapsed_section_of_the_options():
     }
 
 
+def test_a_budget_below_what_the_racks_draw_at_1_percent_is_refused():
+    """Gustav's review of d31b460: below it, nothing is left to dim."""
+    user_input = {
+        "scan_interval": 21600,
+        "currency": "USD",
+        "racks": "Rack 1: 14x13\nRack 2: 7x7",
+        "lighting_presets": {"power_budget": 1.5},
+    }
+    result = asyncio.run(presets_flow().async_step_init(user_input))
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "power_budget_too_low"}
+    assert result["description_placeholders"]["least_budget"] == "1.9"
+    user_input["lighting_presets"] = {"power_budget": 1.9}
+    result = asyncio.run(presets_flow().async_step_init(user_input))
+    assert result["type"] == "create_entry"
+
+
 def test_the_budget_is_saved_and_read_back():
     from cellar_tracker.lighting import options_from_entry
 

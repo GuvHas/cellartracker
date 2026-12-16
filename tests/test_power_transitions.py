@@ -7,23 +7,32 @@ operation every rack's possible pictures are combined with every level it
 was sent, row by row, and the worst mix of both racks must stay within the
 budget. Only when the racks settle (the integration's timers run, two
 seconds having passed) does each rack show what it was sent last.
+
+The paint automation is modelled too: a sync repaints the picture the grid
+sensor says the boards were allowed (``picture``), and a board that
+reconnects gets that picture and locator back. And once everything has
+settled, each rack must show what it was asked for, unless the budget cannot
+hold that even at 1 %: an accepted request is never silently dropped.
 """
 
 from __future__ import annotations
 
 import asyncio
 import random
+import types
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
+import cellar_tracker.rack_power as rack_power
+import cellar_tracker.services as services
 from cellar_tracker import async_setup
 from cellar_tracker.const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_PAINT
 from cellar_tracker.lighting import LightingOptions
-from cellar_tracker.power import locator_rows, picture_rows, reserve
-from cellar_tracker.rack_lights import rack_attributes, revision
-from cellar_tracker.rack_power import async_setup_rack_power, levels_attribute
+from cellar_tracker.power import locator_rows, picture_rows, reserve, shown_rows
+from cellar_tracker.rack_lights import manual, rack_attributes, revision
+from cellar_tracker.rack_power import async_setup_rack_power, levels_attribute, rebalance
 from cellar_tracker.rack_settings import async_load_lighting
 from cellar_tracker.racks import parse_bin
 from conftest import FakeCoordinator, ViewHass
@@ -46,6 +55,8 @@ class Board:
     shown: set[tuple[str, tuple[int, int] | None, int, int]] = field(default_factory=set)
     in_flight: set[tuple[int, int]] = field(default_factory=set)
     last: tuple[str, tuple[int, int] | None, int, int] | None = None
+    # When the locator the board holds runs out by itself.
+    until: datetime | None = None
 
     def levels(self, pair: tuple[int, int]) -> None:
         self.shown |= {(grid, cell, *pair) for grid, cell, _l, _k in self.shown}
@@ -74,9 +85,16 @@ class Board:
 
 
 class Cellar:
-    def __init__(self, idle_off: int = 0):
+    def __init__(self, idle_off: int = 0, budget_a: float = BUDGET_MA / 1000, monkeypatch=None):
+        self.now = NOW
+        if monkeypatch is not None:
+            clock = types.SimpleNamespace(utcnow=lambda: self.now)
+            monkeypatch.setattr(services, "dt_util", clock)
+            monkeypatch.setattr(rack_power, "dt_util", clock)
+        self.budget = budget_a * 1000
+        self.idle_off = idle_off
         self.coordinator = FakeCoordinator(racks="Rack 1: 14x13\nRack 2: 7x7", idle_off=idle_off)
-        self.coordinator.lighting_options = LightingOptions(budget_a=BUDGET_MA / 1000)
+        self.coordinator.lighting_options = LightingOptions(budget_a=budget_a)
         for rack in self.coordinator.racks:
             self.coordinator.data["racks"][rack.location]["grid"] = "U" * rack.cells
         self.hass = ViewHass({DOMAIN: {"a": self.coordinator}})
@@ -92,6 +110,8 @@ class Cellar:
             board.picture(start, None, (100, 100))
             board.settle()
         async_setup_rack_power(self.hass, self.coordinator)
+        # What the racks are kept in: never below what they draw at 1 %.
+        self.budget = rack_power.estimate(self.hass)["budget"] * 1000
         self.take()
         self.settle()
 
@@ -130,20 +150,87 @@ class Cellar:
                 if not isinstance(under, str):
                     under = board.last[0]
                 board.picture(under, parse_bin(data["bin"]), pair)
+                board.until = (
+                    None if not data["seconds"] else self.now + timedelta(seconds=data["seconds"])
+                )
         self.hass.bus.events.clear()
+
+    def attrs(self, rack) -> dict:
+        grid = self.coordinator.data["racks"][rack.location]["grid"]
+        return rack_attributes(self.hass, rack, grid, self.idle_off, self.now)
+
+    def sync(self, rng: random.Random, changed: bool) -> None:
+        """A sync: maybe a new grid, then the paint automation repaints the
+        picture the boards were allowed on racks showing the overview."""
+        if changed:
+            rack = rng.choice(self.racks)
+            grid = list(self.coordinator.data["racks"][rack.location]["grid"])
+            for _ in range(rng.randint(1, 20)):
+                grid[rng.randrange(len(grid))] = rng.choice("RUPAN.")
+            self.coordinator.data["racks"][rack.location]["grid"] = "".join(grid)
+        rebalance(self.hass)  # the coordinator's listener
+        self.take()
+        for rack in self.racks:
+            attrs = self.attrs(rack)
+            if attrs["showing"] in (None, "overview") and not attrs["manual"]:
+                board = self.boards[rack.location]
+                # light_rack keeps a running locator.
+                board.picture(attrs["picture"], board.last[1], self.pair(rack.location))
+        self.check(("sync", changed))
+
+    def reconnect(self, rack) -> None:
+        """A board reboots and the automation sends it what it was allowed."""
+        attrs = self.attrs(rack)
+        if attrs["manual"]:
+            return
+        board = self.boards[rack.location]
+        found = attrs["locator"]
+        cell = None if found is None else parse_bin(found["bin"])
+        board.picture(attrs["picture"], cell, self.pair(rack.location))
+        self.check(("reconnect", rack.location))
+
+    def wait(self, seconds: int) -> None:
+        """Time passes without a timer: holds run out on the boards."""
+        self.now += timedelta(seconds=seconds)
+        for board in self.boards.values():
+            if board.last[1] is not None and board.until is not None and board.until <= self.now:
+                board.picture(board.last[0], None, board.last[2:])
+                board.until = None
+        self.check(("wait", seconds))
+
+    def reached(self) -> None:
+        """Each rack shows what it is asked for, if the budget can hold it."""
+        loads, requests = rack_power._loads(self.hass, self.coordinator)
+        ambient = self.coordinator.lighting_options.ambient_rgb
+        least = sum(sum(shown_rows(load, (1, 1, ambient))) for load in loads.values())
+        if least > self.budget:
+            # Not even 1 % fits: only a dark request has to have landed.
+            loads = {k: v for k, v in loads.items() if set(v.grid or ".") == {"."}}
+        for load in loads.values():
+            if manual(self.hass, load.rack.location) or load.grid is None:
+                continue
+            board = self.boards[load.rack.location]
+            assert board.last[:2] == (load.grid, load.locator), (
+                load.rack.location,
+                board.last[:2],
+                (load.grid, load.locator),
+            )
 
     def check(self, what) -> None:
         ambient = self.coordinator.lighting_options.ambient_rgb
         total = sum(sum(self.boards[r.location].worst(r, ambient)) for r in self.racks)
-        assert total <= BUDGET_MA + 1e-6, (what, round(total), self.boards)
+        assert total <= self.budget + 1e-6, (what, round(total), self.boards)
 
     def settle(self) -> None:
         """Time passes: the integration's timers run one at a time, soonest
         first, each at least two seconds after the last change, so before
         each every board shows what it got last."""
+        rounds = 0
         while pending := sorted(
             (t for t in self.hass.later if not t[2]), key=lambda timer: timer[0]
         ):
+            rounds += 1
+            assert rounds < 40, "the integration keeps retrying"
             timer = pending[0]
             self.hass.later.remove(timer)
             for board in self.boards.values():
@@ -160,10 +247,10 @@ class Cellar:
         self.check((service, data))
 
 
-def test_a_white_locator_on_a_dark_rack_waits_for_the_other_to_dim():
+def test_a_white_locator_on_a_dark_rack_waits_for_the_other_to_dim(monkeypatch):
     """Gustav: rack 1 amber at 76 %, rack 2 off, then A1 located in white
     on rack 2. The locator must not land before rack 1 has dimmed."""
-    c = Cellar()
+    c = Cellar(monkeypatch=monkeypatch)
     c.do("turn_off_racks", {"location": "Rack 2"})
     c.settle()
     c.do("locate_bottle", {"location": "Rack 2", "bin": "A1", "seconds": 0, "colour": WHITE})
@@ -171,10 +258,68 @@ def test_a_white_locator_on_a_dark_rack_waits_for_the_other_to_dim():
     assert c.boards["Rack 2"].last[1] == (0, 0), "the locator never came"
 
 
+# --- Gustav's review of d31b460 ----------------------------------------------
+
+
+def _locate_rack_1(c):
+    c.do("locate_bottle", {"location": "Rack 1", "bin": "A1", "seconds": 120})
+
+
+def test_a_sync_while_an_overview_waits_sends_nothing_around_the_budget(monkeypatch):
+    """P1: off, settle (levels to 100 %), overview asked while those levels
+    may be on their way, then a sync before the overview is let through."""
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("turn_off_racks")
+    c.settle()
+    c.do("show_overview")
+    c.sync(random.Random(1), changed=False)
+    c.sync(random.Random(2), changed=True)
+    c.settle()
+    c.reached()
+
+
+def test_a_board_reconnecting_while_an_overview_waits_gets_what_was_allowed(monkeypatch):
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("turn_off_racks")
+    c.settle()
+    c.do("show_overview")
+    for rack in c.racks:
+        c.reconnect(rack)
+    c.settle()
+    c.reached()
+
+
+def test_lights_off_lands_however_small_the_budget(monkeypatch):
+    """P2: 1.5 A configured, below amber at 1 % (1.63 A): Lights off must
+    land, and the integration must not keep retrying."""
+    c = Cellar(budget_a=1.5, monkeypatch=monkeypatch)
+    c.do("turn_off_racks")
+    c.settle()
+    for rack in c.racks:
+        assert set(c.boards[rack.location].last[0]) == {"."}, rack.location
+    assert not [t for t in c.hass.later if not t[2]]
+
+
+def test_a_new_style_keeps_a_locator_that_waits(monkeypatch):
+    """P2: off, settle, overview, A1 located while the overview waits, then
+    Ambient on rack 1: the locator still reaches the board, over Ambient."""
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("turn_off_racks")
+    c.settle()
+    c.do("show_overview")
+    _locate_rack_1(c)
+    c.do("set_rack_lighting", {"location": "Rack 1", "preset": "ambient"})
+    c.settle()
+    c.reached()
+    board = c.boards["Rack 1"]
+    assert board.last[1] == (0, 0)
+    assert set(board.last[0]) <= {"W", "."}
+
+
 def _operation(rng: random.Random, c: Cellar) -> tuple[str, dict]:
     rack = rng.choice(["Rack 1", "Rack 2"])
     cells = {"Rack 1": (14, 13), "Rack 2": (7, 7)}[rack]
-    kind = rng.randrange(9)
+    kind = rng.randrange(13)
     if kind == 0:
         return "set_rack_lighting", {
             "location": rack,
@@ -190,25 +335,56 @@ def _operation(rng: random.Random, c: Cellar) -> tuple[str, dict]:
     if kind == 3:
         bin_id = f"{'ABCDEFGHIJKLMN'[rng.randrange(cells[0])]}{rng.randint(1, cells[1])}"
         colour = rng.choice([[0, 0, 0], WHITE, [0, 0, 255]])
-        return "locate_bottle", {"location": rack, "bin": bin_id, "seconds": 0, "colour": colour}
+        seconds = rng.choice([0, 0, 5, 30])
+        return "locate_bottle", {
+            "location": rack,
+            "bin": bin_id,
+            "seconds": seconds,
+            "colour": colour,
+        }
     if kind == 4:
         return "highlight_bottles", {"bottles": [], "seconds": rng.choice([0, 60])}
     if kind == 5:
         return "show_overview", rng.choice([{}, {"location": rack}, {"only_if_dark": True}])
     if kind == 6:
         return "turn_off_racks", rng.choice([{}, {"location": rack}])
+    if kind == 7:
+        return "sync", {"changed": rng.random() < 0.5}
+    if kind == 8:
+        return "reconnect", {"location": rack}
+    if kind == 9:
+        return "wait", {"seconds": rng.choice([3, 10, 40])}
     return "settle", {}
+
+
+def _run(c: Cellar, rng: random.Random, steps: int) -> None:
+    for _ in range(steps):
+        service, data = _operation(rng, c)
+        if service == "settle":
+            c.settle()
+        elif service == "sync":
+            c.sync(rng, data["changed"])
+        elif service == "reconnect":
+            c.reconnect(next(r for r in c.racks if r.location == data["location"]))
+        elif service == "wait":
+            c.wait(data["seconds"])
+        else:
+            c.do(service, data)
+    c.settle()
+    c.reached()
 
 
 @pytest.mark.parametrize("seed", range(16))
 @pytest.mark.parametrize("idle_off", [0, 120])
-def test_random_operations_never_pass_the_budget(seed, idle_off):
-    rng = random.Random(seed)
-    c = Cellar(idle_off=idle_off)
-    for _ in range(80):
-        service, data = _operation(rng, c)
-        if service == "settle":
-            c.settle()
-        else:
-            c.do(service, data)
-    c.settle()
+def test_random_operations_never_pass_the_budget(seed, idle_off, monkeypatch):
+    _run(Cellar(idle_off=idle_off, monkeypatch=monkeypatch), random.Random(seed), 80)
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("budget_a", [1.5, 2.0, 2.5, 4.0])
+def test_random_operations_near_the_least_the_racks_draw(seed, budget_a, monkeypatch):
+    """The two racks can draw 1.9 A at 1 % (every bin Ambient) and 1.32 A
+    dark. A budget below 1.9 A is refused by the options and held at 1.9 A
+    if a rack line grew since; just above it most of the time is spent
+    waiting for room."""
+    _run(Cellar(budget_a=budget_a, monkeypatch=monkeypatch), random.Random(seed), 60)

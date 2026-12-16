@@ -24,6 +24,8 @@ The rows are the rack's own: a bin is ``BIN_WIDTH_MM`` of strip at
 
 from __future__ import annotations
 
+import itertools
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -141,6 +143,21 @@ def load_rows(load: RackLoad, level: int, ambient: Sequence[int]) -> Rows:
     if load.locator is not None:
         rows = reserve(rows, locator_rows(load.rack, load.locator, load.locator_level))
     return rows
+
+
+def least_budget_a(racks: Iterable[Rack], ambient: Sequence[int]) -> float:
+    """The smallest budget every rack fits in whatever it shows, at 1 %.
+
+    Every bin in its brightest colour at 1 % (a lit channel never rounds to
+    dark), standing current included. Below it the racks can be over the
+    budget with nothing left to dim.
+    """
+    total_ma = 0.0
+    for rack in racks:
+        total_ma += max(
+            sum(picture_rows(rack, letter * rack.cells, 1, ambient)) for letter in "RUPANW"
+        )
+    return math.ceil(total_ma / 100) / 10
 
 
 def _levels_at(loads: Mapping[str, RackLoad], factor: float) -> dict[str, int]:
@@ -279,28 +296,28 @@ def step_levels(
     target: Mapping[str, Levels],
     pictures: Mapping[str, RackLoad],
     budget_a: float,
-) -> tuple[dict[str, Levels], bool] | None:
-    """The levels to send now on the way to ``target``, and whether ``pictures``
-    (new pictures to send right after) can go with them.
+) -> tuple[dict[str, Levels], set[str]]:
+    """The levels to send now on the way to ``target``, and which of the new
+    ``pictures`` (by rack, sent right after the levels) may go with them.
 
-    ``target`` itself when that, with the new pictures, keeps every mix the
-    boards may show within budget. Otherwise each rack at no more than it was
-    sent and its target, times the largest common factor that fits. If even
-    1 % does not fit with the new pictures, they wait (False) and the levels
-    are worked out without them. None when not even that fits: the racks
-    are already over (a board left at its own 100 %), so the caller dims all
-    it can and sends no picture.
+    ``target`` itself when that keeps every mix the boards may show within
+    budget. Otherwise each rack at no more than it was sent and its target
+    (locator brightness included), times the largest common factor that
+    fits, with as many of the new pictures as fit; the others wait. When
+    nothing fits, not even 1 % without any new picture (the racks are over
+    already, or the budget is below what they draw), the lowest levels.
+
+    A picture that adds nothing to its rack's reserved rows at those levels
+    (an all-dark one, say) always goes: it can only lower what the boards
+    draw, so Lights off works whatever the budget.
     """
     budget = budget_a * 1000
 
-    def cost(levels: Mapping[str, Levels], with_pictures: bool) -> float:
+    def cost(levels: Mapping[str, Levels], keys: Iterable[str]) -> float:
+        chosen = set(keys)
         return sum(
-            sum(
-                display_rows(
-                    displays[key], levels[key], pictures.get(key) if with_pictures else None
-                )
-            )
-            for key in displays
+            sum(display_rows(displays[k], levels[k], pictures[k] if k in chosen else None))
+            for k in displays
         )
 
     def at(factor: float) -> dict[str, Levels]:
@@ -314,12 +331,31 @@ def step_levels(
             out[key] = (level, locate, ambient)
         return out
 
-    for with_pictures in (True, False) if pictures else (False,):
-        if cost(target, with_pictures) <= budget:
-            return dict(target), with_pictures
-        if cost(at(0.0), with_pictures) <= budget:
-            def fits(factor: float, with_pictures: bool = with_pictures) -> bool:
-                return cost(at(factor), with_pictures) <= budget
+    keys = sorted(pictures)
+    if len(keys) <= 4:
+        subsets = [
+            set(combo)
+            for size in range(len(keys), -1, -1)
+            for combo in itertools.combinations(keys, size)
+        ]
+    else:
+        subsets = [set(keys), set()]
+    levels: dict[str, Levels] = at(0.0)
+    admitted: set[str] = set()
+    for subset in subsets:
+        if cost(target, subset) <= budget:
+            levels, admitted = dict(target), subset
+            break
+        if cost(at(0.0), subset) <= budget:
 
-            return at(_largest_factor(fits)), with_pictures
-    return None
+            def fits(factor: float, subset: set[str] = subset) -> bool:
+                return cost(at(factor), subset) <= budget
+
+            levels, admitted = at(_largest_factor(fits)), subset
+            break
+    for key in keys:
+        if key not in admitted and display_rows(
+            displays[key], levels[key], pictures[key]
+        ) == display_rows(displays[key], levels[key]):
+            admitted.add(key)
+    return levels, admitted

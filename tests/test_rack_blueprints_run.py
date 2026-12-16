@@ -360,9 +360,28 @@ def test_other_attributes_changing_paint_nothing():
     assert run(scenario()).actions() == []
 
 
+def test_a_sync_repaints_the_picture_the_budget_allowed():
+    """Gustav's review of d31b460: a sync must not send around the budget.
+    It repaints the picture the boards were allowed (``picture``), not the
+    overview asked for, which may still be waiting for room."""
+
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, overview=OVERVIEW, picture="." * CELLS)
+        automation = paint(w)
+        await automation.state_change(SYNC_SENSOR, "2026-12-15T12:00:00+00:00", "later")
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("light_rack_levels")
+    assert all(data["grid"] == "." * CELLS for _, data in w.sent())
+
+
 def test_a_sync_in_ambient_paints_warm_white():
     async def scenario():
         w = ambient_world()
+        w.set_attr(GRID_SENSOR, picture=AMBIENT)
         automation = paint(w)
         await automation.state_change(SYNC_SENSOR, "2026-12-15T12:00:00+00:00", "later")
         await automation.settle()
