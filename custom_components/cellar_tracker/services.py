@@ -42,6 +42,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .analytics import consume_year, drink_status, find_bottles, is_peak
+from .board_directory import async_forget_board
 from .const import (
     DEFAULT_HIGHLIGHT_SECONDS,
     DEFAULT_LOCATE_SECONDS,
@@ -91,6 +92,8 @@ SERVICE_HIGHLIGHT_BOTTLES = "highlight_bottles"
 SERVICE_SHOW_OVERVIEW = "show_overview"
 SERVICE_TURN_OFF_RACKS = "turn_off_racks"
 SERVICE_SET_RACK_LIGHTING = "set_rack_lighting"
+SERVICE_FORGET_BOARD = "forget_board"
+ATTR_BOARD = "board"
 
 ATTR_BIN = "bin"
 ATTR_LOCATION = "location"
@@ -181,6 +184,8 @@ SHOW_OVERVIEW_SCHEMA = vol.Schema(
 )
 
 TURN_OFF_RACKS_SCHEMA = vol.Schema({vol.Optional(ATTR_LOCATION): cv.string})
+
+FORGET_BOARD_SCHEMA = vol.Schema({vol.Required(ATTR_BOARD): cv.string})
 
 
 def _loaded_coordinators(hass: HomeAssistant) -> list[WineCellarData]:
@@ -768,7 +773,21 @@ def async_setup_services(hass: HomeAssistant) -> None:
             locator_brightness=call.data.get(ATTR_LOCATOR_BRIGHTNESS),
         )
 
+    async def handle_forget_board(call: ServiceCall) -> None:
+        # Only a board that is gone: one still present would be rediscovered
+        # at once, so "forgetting" it would only hide its history.
+        board = call.data[ATTR_BOARD].strip()
+        if not await async_forget_board(hass, board):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="board_not_missing",
+                translation_placeholders={"board": board},
+            )
+
     hass.services.async_register(DOMAIN, SERVICE_REFRESH, handle_refresh, schema=REFRESH_SCHEMA)
+    hass.services.async_register(
+        DOMAIN, SERVICE_FORGET_BOARD, handle_forget_board, schema=FORGET_BOARD_SCHEMA
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_SET_RACK_LIGHTING,

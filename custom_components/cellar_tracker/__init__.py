@@ -8,6 +8,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.typing import ConfigType
 
+from .board_directory import async_setup_board_directory
 from .cellar_data import CellarTrackerConfigEntry, WineCellarData, async_remove_cache
 from .const import DASHBOARD_FILENAME, DASHBOARD_URL, DOMAIN, PLATFORMS
 from .firmware import async_setup_firmware_check
@@ -106,6 +107,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: CellarTrackerConfigEntry
 
     # A Repairs issue for each rack controller behind this release.
     entry.async_on_unload(async_setup_firmware_check(hass))
+
+    # Which physical board is which, what each can report and which rows it
+    # lights (0.0.48). Read through the coordinator so an options change to
+    # the LED racks is seen at the next registry or state change, as well as
+    # by the reload the change triggers.
+    entry.async_on_unload(await async_setup_board_directory(hass, lambda: coordinator.racks))
 
     return True
 

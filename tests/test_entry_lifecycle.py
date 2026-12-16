@@ -155,6 +155,9 @@ def test_the_coordinator_lives_on_the_entry(hass):
         # unload (tests/test_rack_power.py).
         "cellar_tracker_rack_power",
         "cellar_tracker_rack_lights_change_hook",
+        # The board directory follows the loaded entry too, and is removed
+        # at unload (tests/test_board_directory.py).
+        "cellar_tracker_board_directory",
     }, "nothing else should accumulate in hass.data any more"
     assert entry.runtime_data not in hass.data.values()
 

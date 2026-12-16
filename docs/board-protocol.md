@@ -436,6 +436,87 @@ A board without the Display state sensor (0.0.47 firmware) gets the legacy
 actions as in 0.0.47 and its delivery is `unconfirmed`, settled by the 2 s
 schedule as before, clearly marked so.
 
+### 8.4 Discovery, identity and topology
+
+Phase 3 (`board_topology.py`, pure; `board_directory.py`, the Home Assistant
+side). The power controller does not read it yet; phase 4 will.
+
+**Discovery.** A board is a device in Home Assistant's device registry whose
+manufacturer and model are the ESPHome project name (`guvhas.cellartracker`),
+the same test as the firmware check. Its Display state entity is the
+`sensor` entity of platform `esphome` on that device whose unique id ends in
+`display_state`, found through the entity registry, so renaming the device,
+the entity or its entity id changes nothing. Its report is that entity's
+state. The directory re-classifies on every device registry and entity
+registry change and on state changes of the Display state entities only.
+
+**Identity.** A board's key is `mac:<lower-case MAC>` from the device's
+connections, else `device:<device id>`. The MAC survives deleting and
+re-adding the device; the device id is the fallback.
+
+**Capability**, in order of evidence:
+
+1. a Display state entity exists (enabled or not): reporting;
+2. else the device's firmware version: older than 0.0.48 is legacy, 0.0.48
+   or newer is reporting (its entity not created yet);
+3. else the last-known capability; a board never seen is reporting.
+
+Legacy therefore needs the board's own evidence (old firmware and no
+entity). A reporting board that goes offline, is disabled or disappears is
+never downgraded to legacy.
+
+**Board status.**
+
+| Status | When | Rows |
+|---|---|---|
+| reporting | valid report, Location in the LED racks option, rack rows and columns equal to it | its reported rows |
+| legacy | rule 2 says older than 0.0.48 | none: its rack settles as 0.0.47 |
+| unavailable | reporting, but the entity has no state, `unavailable` or `unknown` | last-known rows, unknown |
+| disabled | the device or the Display state entity is disabled | last-known rows, unknown |
+| invalid | the report does not parse (reason from the parser) | last-known rows, unknown |
+| unknown_location | the reported Location is not in the LED racks option | last-known rows, unknown |
+| wrong_dimensions | the rack's rows x columns differ from the LED racks option | last-known rows, unknown |
+| missing | a known reporting board no longer in the device registry | last-known rows, unknown |
+
+A board that is not reporting and has no last-known rows makes **every** row
+of its last-known rack unknown: it could light any of them.
+
+**Persistence.** For every board ever seen the directory stores, in
+`.storage/cellar_tracker.boards`, its name, capability and its last valid
+topology (Location, first row, row count, rack rows, columns), written only
+when it changes. A board removed from Home Assistant stays `missing`, its
+rows unknown and reserved, until `cellar_tracker.forget_board` is called
+with its key; only a missing board can be forgotten. A storage failure is
+logged and never stops discovery.
+
+**Rack mode.** Per rack in the LED racks option:
+
+* **legacy**: no board places itself in this rack (no member at all): it
+  settles by the 2 s schedule as in 0.0.47, marked unconfirmed;
+* **confirmed**: every row is claimed by exactly one reporting board;
+* **unknown**: any row unclaimed, claimed twice or held by a board that is
+  not reporting. Its unknown rows are reserved at their maximum (8.2).
+
+So removing or disabling 1B while 1A stays online leaves Rack 1 **unknown**
+with rows H-N reserved, never legacy.
+
+**Repairs**, each created and deleted by the directory as the condition
+starts and ends, all deleted at unload:
+
+| Issue id | Condition |
+|---|---|
+| `board_missing_<key>` | a known reporting board left the device registry |
+| `board_reporting_disabled_<key>` | its device or Display state entity is disabled |
+| `board_invalid_report_<key>` | its report does not parse |
+| `board_unknown_location_<key>` | its Location is not in the LED racks option |
+| `board_wrong_dimensions_<key>` | its rack size disagrees with the option |
+| `rack_rows_overlap_<rack>` | two boards claim the same rows (duplicates included) |
+| `rack_rows_missing_<rack>` | rows of a rack with members that no board claims |
+
+**Lifecycle.** The directory is set up with the config entry, after the
+firmware check, and its unload removes its three listeners, its entry in
+`hass.data` and its issues; a reload sets it up afresh from storage.
+
 ## 9. Shared scenarios
 
 `tests/board_protocol_vectors.txt` lists command scenarios (tab separated, the

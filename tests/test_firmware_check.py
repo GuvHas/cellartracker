@@ -186,6 +186,8 @@ def setup_hass(monkeypatch):
     import cellar_tracker
 
     class _Coordinator:
+        racks: list = []
+
         async def async_config_entry_first_refresh(self):
             return None
 
@@ -214,7 +216,13 @@ def test_a_board_that_reconnects_is_checked_again(setup_hass):
 def test_unloading_stops_listening(setup_hass):
     entry = ConfigEntry()
     asyncio.run(async_setup_entry(setup_hass, entry))
-    assert [kind for kind, _ in setup_hass.bus.listeners] == [REGISTRY_UPDATED]
+    # The firmware check's, then the board directory's own (0.0.48).
+    assert [kind for kind, _ in setup_hass.bus.listeners] == [
+        REGISTRY_UPDATED,
+        REGISTRY_UPDATED,
+        "entity_registry_updated",
+        "state_changed",
+    ]
     # The update listener is registered the same way but takes arguments;
     # what Home Assistant calls at unload are the argument-free callbacks.
     for unload in entry.unload_callbacks:

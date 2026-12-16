@@ -210,6 +210,7 @@ _module(
     CONF_USERNAME="username",
     CONF_SCAN_INTERVAL="scan_interval",
     PERCENTAGE="%",
+    EVENT_STATE_CHANGED="state_changed",
     EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
 )
 _module(
@@ -341,6 +342,8 @@ class FakeDeviceRegistry:
         model="cellartracker",
         sw_version=None,
         name_by_user=None,
+        connections=frozenset(),
+        disabled_by=None,
     ):
         self.devices[device_id] = types.SimpleNamespace(
             id=device_id,
@@ -349,8 +352,13 @@ class FakeDeviceRegistry:
             manufacturer=manufacturer,
             model=model,
             sw_version=sw_version,
+            connections=set(connections),
+            disabled_by=disabled_by,
         )
         return self.devices[device_id]
+
+    def remove(self, device_id):
+        self.devices.pop(device_id, None)
 
 
 def _device_registry(hass):
@@ -540,16 +548,39 @@ _module(
 
 
 class FakeEntityRegistry:
-    """Stub of the entity registry: entity ids by (domain, platform, unique id)."""
+    """Stub of the entity registry: entity ids by (domain, platform, unique id),
+    and entries by entity id with the fields the board directory reads."""
 
     def __init__(self):
         self._ids = {}
+        self.entities = {}
 
     def add(self, domain, platform, unique_id, entity_id):
         self._ids[(domain, platform, unique_id)] = entity_id
 
     def async_get_entity_id(self, domain, platform, unique_id):
         return self._ids.get((domain, platform, unique_id))
+
+    def add_entry(self, entity_id, *, device_id, unique_id, platform="esphome", disabled_by=None):
+        domain = entity_id.split(".", 1)[0]
+        self.add(domain, platform, unique_id, entity_id)
+        self.entities[entity_id] = types.SimpleNamespace(
+            entity_id=entity_id,
+            domain=domain,
+            device_id=device_id,
+            unique_id=unique_id,
+            platform=platform,
+            disabled_by=disabled_by,
+        )
+        return self.entities[entity_id]
+
+
+def _async_entries_for_device(registry, device_id, include_disabled_entities=False):
+    return [
+        e
+        for e in registry.entities.values()
+        if e.device_id == device_id and (include_disabled_entities or e.disabled_by is None)
+    ]
 
 
 def _entity_registry(hass):
@@ -558,7 +589,12 @@ def _entity_registry(hass):
     return hass.entity_registry
 
 
-_module("homeassistant.helpers.entity_registry", async_get=_entity_registry)
+_module(
+    "homeassistant.helpers.entity_registry",
+    async_get=_entity_registry,
+    async_entries_for_device=_async_entries_for_device,
+    EVENT_ENTITY_REGISTRY_UPDATED="entity_registry_updated",
+)
 
 
 def _async_at_started(hass, at_start):
@@ -987,9 +1023,31 @@ class SetupHass:
         self.bus = FakeBus()
         # Timers async_call_later recorded (the power budget's settling).
         self.later = []
+        # What the state machine holds, entity id -> state string.
+        self.states = FakeStates()
+        # Coroutines handed to async_create_task, run by run_tasks().
+        self.tasks = []
 
     async def async_add_executor_job(self, func, *args):
         return func(*args)
+
+    def async_create_task(self, coro, *args, **kwargs):
+        self.tasks.append(coro)
+
+    def run_tasks(self):
+        while self.tasks:
+            asyncio.run(self.tasks.pop(0))
+
+
+class FakeStates:
+    """hass.states: get() answers an object with .state, or None."""
+
+    def __init__(self):
+        self.values = {}
+
+    def get(self, entity_id):
+        value = self.values.get(entity_id)
+        return None if value is None else types.SimpleNamespace(state=value)
 
 
 class _SetupEntries:
@@ -1047,7 +1105,14 @@ class FakeBus:
     def async_fire(self, event_type, event_data=None, **kwargs):
         self.events.append((event_type, dict(event_data or {})))
 
-    def async_listen(self, event_type, listener):
+    def async_listen(self, event_type, listener, event_filter=None):
+        if event_filter is not None:
+            inner = listener
+
+            def listener(event, _inner=inner, _filter=event_filter):
+                if _filter(event.data):
+                    _inner(event)
+
         entry = (event_type, listener)
         self.listeners.append(entry)
 

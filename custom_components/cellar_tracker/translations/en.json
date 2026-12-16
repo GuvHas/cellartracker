@@ -308,6 +308,16 @@
           "description": "The brightness of a located bin in percent, 1-100, whatever the rack's own brightness."
         }
       }
+    },
+    "forget_board": {
+      "name": "Forget a rack board",
+      "description": "Forgets a rack board that has been removed from Home Assistant for good, so its rows stop being held as unknown. Only a board shown as gone in Repairs can be forgotten; the Repairs notice names its key.",
+      "fields": {
+        "board": {
+          "name": "Board",
+          "description": "The board's key from the Repairs notice, for example mac:aa:bb:cc:dd:ee:ff."
+        }
+      }
     }
   },
   "exceptions": {
@@ -325,12 +335,43 @@
     },
     "custom_is_not_a_preset": {
       "message": "Custom is shown when the brightness matches no preset; pick a preset or set the brightness instead."
+    },
+    "board_not_missing": {
+      "message": "Board {board} is not one that has gone from Home Assistant, so there is nothing to forget. Only a board shown as gone in Repairs can be forgotten."
     }
   },
   "issues": {
     "firmware_outdated": {
       "title": "Re-flash {name}",
       "description": "The rack controller **{name}** runs the cellartracker {installed} configuration, but this release expects {expected}. Update its configuration in the ESPHome Device Builder to the {expected} example (or move its `packages:` tag to {expected}), then press Install. This notice goes away once the board reconnects with the new firmware."
+    },
+    "board_missing": {
+      "title": "{name} has gone from Home Assistant",
+      "description": "The rack board **{name}** used to report what it shows ({location}, rows {rows}), but it is no longer in Home Assistant. Until it returns, cellartracker treats those rows as unknown and keeps their full current reserved, so the rest of the rack is not dimmed by guesswork. Re-add the board in the ESPHome integration, or, if it is gone for good, call the `cellar_tracker.forget_board` action with board `{board}`. This notice goes away by itself either way."
+    },
+    "board_reporting_disabled": {
+      "title": "Display state of {name} is disabled",
+      "description": "The **Display state** sensor of the rack board **{name}** is disabled, so cellartracker cannot confirm what the board shows. Its rows ({rows}) are treated as unknown and keep their full current reserved. Enable the sensor under Settings > Devices & services > ESPHome > {name}. This notice goes away once the sensor is enabled."
+    },
+    "board_invalid_report": {
+      "title": "{name} sends a report cellartracker cannot read",
+      "description": "The rack board **{name}** publishes a Display state that cellartracker refuses (reason: {reason}). Its rows are treated as unknown and keep their full current reserved. Re-flash the board with the configuration of this release. This notice goes away once a readable report arrives."
+    },
+    "board_unknown_location": {
+      "title": "{name} reports a rack that is not set up",
+      "description": "The rack board **{name}** says it sits in **{location}**, but the LED racks option names no such rack. Fix the board's `rack_location` substitution to match a CellarTracker Location (for example `Rack 1`), or add the rack to the LED racks option. Until then cellartracker does not know which rows the board lights, so it treats them as unknown. This notice goes away once the two agree."
+    },
+    "board_wrong_dimensions": {
+      "title": "{name} disagrees about the size of {location}",
+      "description": "The rack board **{name}** reports {location} as {shape} (rows x columns), but the LED racks option says {expected}. Until they agree, cellartracker does not trust the board's rows and treats the whole rack as unknown. Correct the board's substitutions or the LED racks option. This notice goes away once they match."
+    },
+    "rack_rows_overlap": {
+      "title": "Two boards light the same rows of {location}",
+      "description": "In **{location}**, rows {rows} are claimed by more than one board ({boards}). cellartracker treats those rows as unknown and keeps their full current reserved. Check each board's `first_row` and `row_count` substitutions. This notice goes away once every row has one board."
+    },
+    "rack_rows_missing": {
+      "title": "No board lights rows {rows} of {location}",
+      "description": "In **{location}**, no board that reports its picture claims rows {rows}. cellartracker treats those rows as unknown and keeps their full current reserved. Check that every board of the rack is online, enabled and flashed with this release. This notice goes away once each row has a board."
     }
   },
   "selector": {
