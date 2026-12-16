@@ -168,6 +168,11 @@
         font-size: 0.875rem;
         margin-top: 4px;
     }
+    #brightness-effective {
+        font-size: 0.8125rem;
+        color: var(--status-amber);
+        margin: -6px 0 4px;
+    }
     #brightness input[type="range"] { width: 100%; min-height: 44px; accent-color: var(--accent-color); }
     .status-dot {
         flex: 0 0 10px;
@@ -735,8 +740,11 @@
             <span>Brightness</span> <output id="brightness-level-value"></output>
         </label>
         <input type="range" id="brightness-level" min="1" max="100" step="1" value="100">
+        <!-- Only while the shared power budget holds a rack below what was
+             asked: what it gets instead. -->
+        <div id="brightness-effective" hidden></div>
         <label class="level" for="locator-level">
-            <span>Located bottle</span> <output id="locator-level-value"></output>
+            <span>Locator brightness</span> <output id="locator-level-value"></output>
         </label>
         <input type="range" id="locator-level" min="1" max="100" step="1" value="100">
     </details>
@@ -1682,21 +1690,34 @@
         return chosen && locations.indexOf(chosen) !== -1 ? [chosen] : locations.slice();
     }
 
-    // What the panel shows for those racks: the preset and levels they share,
-    // or Mixed where they differ (the sliders then sit at the first rack's).
+    // What the panel shows for those racks: the preset they share, or
+    // Mixed, each level as the range it spans across them (the sliders sit
+    // at the first rack's), and what the power budget lets them have.
     // null when the integration says nothing about brightness (before 0.0.47).
     function brightnessShown(racks, targets) {
         const chosen = (racks || []).filter((rack) => targets.indexOf(rack.location) !== -1
             && rack.brightness != null);
         if (chosen.length === 0) return null;
+        const span = (key) => {
+            const values = chosen.map((rack) => Number(rack[key]));
+            return [Math.min(...values), Math.max(...values)];
+        };
         const same = (key) => chosen.every((rack) => rack[key] === chosen[0][key]);
+        const effective = chosen.map((rack) => Number(rack.effective_brightness != null
+            ? rack.effective_brightness : rack.brightness));
         return {
             preset: same('preset') ? chosen[0].preset : 'mixed',
             brightness: chosen[0].brightness,
-            brightnessMixed: !same('brightness'),
+            brightnessRange: span('brightness'),
             locator: chosen[0].locator_brightness,
-            locatorMixed: !same('locator_brightness'),
+            locatorRange: span('locator_brightness'),
+            effectiveRange: [Math.min(...effective), Math.max(...effective)],
+            limited: chosen.some((rack) => rack.power_limited === true),
         };
+    }
+
+    function percentRange(range) {
+        return range[0] === range[1] ? range[0] + ' %' : range[0] + '–' + range[1] + ' %';
     }
 
     // The action for a change: one call without a location for every rack.
@@ -1722,9 +1743,13 @@
             key: 'locator_brightness' },
     };
 
-    function showLevel(field, value, mixed) {
+    // `range` is the levels across the racks, when they differ.
+    function showLevel(field, value, range) {
         const text = document.getElementById(LEVEL_FIELDS[field].text);
-        if (text) text.textContent = mixed ? 'Mixed' : Math.round(Number(value)) + ' %';
+        if (!text) return;
+        text.textContent = range && range[0] !== range[1]
+            ? 'Mixed · ' + percentRange(range)
+            : Math.round(Number(value)) + ' %';
     }
 
     function sendLevel(field, value) {
@@ -1745,7 +1770,7 @@
         lightingGeneration += 1;
         clearTimeout(lightingPoll);
         clearTimeout(levelDrag.timer);
-        showLevel(field, value, false);
+        showLevel(field, value, null);
         levelDrag.timer = quietTimeout(() => sendLevel(field, value), BRIGHTNESS_DEBOUNCE_MS);
     }
 
@@ -1816,14 +1841,21 @@
         const summary = document.getElementById('brightness-summary');
         if (summary) summary.textContent = PRESET_NAMES[shown.preset] || 'Custom';
 
-        [['brightness', shown.brightness, shown.brightnessMixed],
-            ['locator', shown.locator, shown.locatorMixed]].forEach(([field, value, mixed]) => {
+        [['brightness', shown.brightness, shown.brightnessRange],
+            ['locator', shown.locator, shown.locatorRange]].forEach(([field, value, range]) => {
             // Under the finger: the finger wins until it lets go.
             if (levelDrag.field === field) return;
             const slider = document.getElementById(LEVEL_FIELDS[field].slider);
             if (slider) slider.value = String(value);
-            showLevel(field, value, mixed);
+            showLevel(field, value, range);
         });
+        const effective = document.getElementById('brightness-effective');
+        if (effective) {
+            effective.hidden = !shown.limited;
+            effective.textContent = shown.limited
+                ? 'Effective ' + percentRange(shown.effectiveRange) + ' · Power budget active'
+                : '';
+        }
     }
 
     function renderLighting() {

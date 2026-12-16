@@ -23,17 +23,18 @@ pytestmark = requires_node
 
 
 def rack(location, preset="full", brightness=100, locator=100, style="colours", **extra):
-    return status(
-        location,
-        "overview",
-        lit_bins=3,
-        preset=preset,
-        style=style,
-        brightness=brightness,
-        locator_brightness=locator,
-        ambient_rgb=[255, 140, 40],
-        **extra,
-    )
+    fields = {
+        "lit_bins": 3,
+        "preset": preset,
+        "style": style,
+        "brightness": brightness,
+        "effective_brightness": brightness,
+        "power_limited": False,
+        "locator_brightness": locator,
+        "ambient_rgb": [255, 140, 40],
+    }
+    fields.update(extra)
+    return status(location, "overview", **fields)
 
 
 SAME = [rack("Rack 1", "night", 10), rack("Rack 2", "night", 10)]
@@ -96,9 +97,11 @@ def test_racks_that_agree_show_their_setting():
             {
                 "preset": "night",
                 "brightness": 10,
-                "brightnessMixed": False,
+                "brightnessRange": [10, 10],
                 "locator": 100,
-                "locatorMixed": False,
+                "locatorRange": [100, 100],
+                "effectiveRange": [10, 10],
+                "limited": False,
             },
             "the shared setting",
         )
@@ -112,9 +115,11 @@ def test_racks_that_differ_show_mixed():
             {
                 "preset": "mixed",
                 "brightness": 10,
-                "brightnessMixed": True,
+                "brightnessRange": [10, 100],
                 "locator": 100,
-                "locatorMixed": True,
+                "locatorRange": [60, 100],
+                "effectiveRange": [10, 100],
+                "limited": False,
             },
             "differing racks should be mixed",
         )
@@ -169,8 +174,12 @@ def test_racks_that_differ_say_mixed_on_the_panel():
         PANEL
         + shown(MIXED)
         + equals("document.getElementById('brightness-summary').textContent", "Mixed", "")
-        + equals("document.getElementById('brightness-level-value').textContent", "Mixed", "")
-        + equals("document.getElementById('locator-level-value').textContent", "Mixed", "")
+        + equals(
+            "document.getElementById('brightness-level-value').textContent", "Mixed · 10–100 %", ""
+        )
+        + equals(
+            "document.getElementById('locator-level-value').textContent", "Mixed · 60–100 %", ""
+        )
     )
 
 
@@ -287,4 +296,48 @@ def test_opening_the_page_sets_nothing():
     loaded(
         PANEL + equals(URLS, [], "opening the page asked for something"),
         lighting={"racks": SAME},
+    )
+
+
+def test_the_locator_slider_is_called_locator_brightness():
+    from dashboard_js import CELLAR_HTML
+
+    html = CELLAR_HTML.read_text()
+    assert "<span>Locator brightness</span>" in html
+    assert "Located bottle" not in html
+
+
+def test_the_effective_level_shows_only_while_the_budget_holds_a_rack_back():
+    limited = [
+        rack("Rack 1", "full", 80, effective_brightness=62, power_limited=True),
+        rack("Rack 2", "full", 80, effective_brightness=62, power_limited=True),
+    ]
+    page(
+        PANEL
+        + shown(SAME)
+        + check("document.getElementById('brightness-effective').hidden", "shown within budget")
+        + shown(limited)
+        + check("!document.getElementById('brightness-effective').hidden", "not shown")
+        + equals(
+            "document.getElementById('brightness-effective').textContent",
+            "Effective 62 % · Power budget active",
+            "",
+        )
+        + equals("document.getElementById('brightness-level-value').textContent", "80 %", "")
+    )
+
+
+def test_racks_held_back_differently_show_the_range():
+    limited = [
+        rack("Rack 1", "full", 100, effective_brightness=66, power_limited=True),
+        rack("Rack 2", "ambient", 25, effective_brightness=16, power_limited=True, style="ambient"),
+    ]
+    page(
+        PANEL
+        + shown(limited)
+        + equals(
+            "document.getElementById('brightness-effective').textContent",
+            "Effective 16–66 % · Power budget active",
+            "",
+        )
     )
