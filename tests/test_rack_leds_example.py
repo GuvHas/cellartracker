@@ -35,7 +35,7 @@ import pytest
 import yaml
 
 from cellar_tracker.cellar_data import _drink_window_counts
-from cellar_tracker.racks import STATES, bottles_off_rack, parse_racks, rack_grid
+from cellar_tracker.racks import AMBIENT, STATES, bottles_off_rack, parse_racks, rack_grid
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXAMPLES = REPO_ROOT / "examples"
@@ -991,9 +991,9 @@ def test_every_state_the_integration_emits_is_a_state_the_nodes_draw():
 
     The grid sensors index racks.STATES with a rank; the nodes switch on the
     same characters. Adding a state to one side without the other paints an
-    occupied bin as empty.
+    occupied bin as empty. Ambient's W is emitted too, by the overview picture.
     """
-    emitted = set(STATES) - {"."}
+    emitted = (set(STATES) - {"."}) | {AMBIENT}
     for node in NODES.values():
         drawn = set(re.findall(r"case '([A-Z])':", node["substitutions"]["colour_of"]))
         assert emitted == drawn, "the integration and a node disagree about the states"
@@ -1374,14 +1374,39 @@ def test_manual_control_starts_off_after_every_boot():
         assert flag["initial_value"] == "false", name
 
 
+def test_levels_start_at_full_after_every_boot():
+    """Like manual control: Home Assistant sends a board that comes back its
+    levels, so a board that rebooted shows 100 % until then, as before 0.0.47."""
+    for name, node in NODES.items():
+        globals_ = {g["id"]: g for g in node["globals"]}
+        subs = node["substitutions"]
+        for level in ("overview_level", "locate_level"):
+            assert globals_[level]["restore_value"] is False, name
+            assert globals_[level]["initial_value"] == "100", name
+        for channel, value in zip("rgb", ("255", "140", "40"), strict=True):
+            assert subs[f"colour_ambient_{channel}"] == value, name
+            ambient = globals_[f"ambient_{channel}"]
+            assert ambient["initial_value"] == f"${{colour_ambient_{channel}}}", name
+            assert ambient["restore_value"] is False, name
+
+
 def test_render_feeds_the_tested_functions_the_boards_real_state():
     """The glue between the tested C++ and ESPHome: which globals and which
     light properties go in, and full brightness when a strand is taken back."""
     render = next(s for s in NODE1A["script"] if s["id"] == "render")["then"][0]["lambda"]
     assert "hands_off(id(manual_control), id(ota_active))" in render
     assert "if (!leave_strands) {" in render
-    breathes = "id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active));"
-    assert breathes in render
+    flat = " ".join(render.split())
+    assert (
+        "id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active),"
+        " (uint32_t) ${locate_pulse_ms});"
+    ) in flat
+    # The levels and ambient colour set_levels leaves are what the picture is
+    # composed at.
+    assert (
+        "id(ota_active), id(overview_level), id(locate_level),"
+        " Color(id(ambient_r), id(ambient_g), id(ambient_b)), id(cell_rgb));"
+    ) in flat
     for wired in (
         "strand_effect(id(pulse_cell), ${node_first_row} + s)",
         'call.set_effect(wanted == kEffectLocate ? "Locate" : "Rack");',

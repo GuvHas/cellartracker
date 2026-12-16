@@ -902,8 +902,8 @@ TEST_SUITE("light_row input") {
     CHECK(row1a(nullptr) == -1);
   }
 
-  TEST_CASE("the states are the six the boards draw, either case") {
-    for (char ch : std::string(".NARUPnarup")) {
+  TEST_CASE("the states are the seven the boards draw, either case") {
+    for (char ch : std::string(".NARUPWnarupw")) {
       CAPTURE(ch);
       CHECK(state1a(ch));
     }

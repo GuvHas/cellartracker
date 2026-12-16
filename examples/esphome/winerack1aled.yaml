@@ -255,11 +255,12 @@ substitutions:
       return -1;
     };
 
-  # Whether `ch` is a state the boards draw: the five drinking-window letters
-  # and '.', either case. Shared by light_rack and light_row.
+  # Whether `ch` is a state the boards draw: the five drinking-window letters,
+  # W for a bin lit in the ambient colour, and '.', either case. Shared by
+  # light_rack and light_row.
   state_ok: |-
     auto state_ok = [](char ch) -> bool {
-      return ch != '\0' && strchr(".NARUPnarup", ch) != nullptr;
+      return ch != '\0' && strchr(".NARUPWnarupw", ch) != nullptr;
     };
 
   # The locator's colour from the r, g, b light_bin is sent. Those are ints
@@ -302,39 +303,58 @@ substitutions:
       return shown == label ? nullptr : label;
     };
 
-  # Each state letter's colour from the palette below; anything else is
-  # dark. tests/cpp compiles this text.
+  # Each state letter's colour from the palette below, W the ambient colour
+  # Home Assistant set; anything else is dark. tests/cpp compiles this text.
   colour_of: |-
-    auto colour_of = [](uint8_t state) -> Color {
+    auto colour_of = [](uint8_t state, Color ambient) -> Color {
       switch (state) {
         case 'R': return Color(${colour_ready});
         case 'U': return Color(${colour_urgent});
         case 'P': return Color(${colour_past});
         case 'A': return Color(${colour_aging});
         case 'N': return Color(${colour_no_window});
+        case 'W': return ambient;
         default: return Color(0, 0, 0);
       }
     };
 
+  # A colour at `level` % (1-100; anything outside counts as the nearer end),
+  # rounded half up. A channel that is lit never rounds to dark: at 1 % an
+  # occupied bin is still lit, so a dim picture never sends the all-black
+  # frame that hands back a strand's claim on the LED rail. tests/cpp compiles
+  # this text and checks every channel at every level.
+  scale_colour: |-
+    auto scale_colour = [](Color full, int level) -> Color {
+      const int at = level < 1 ? 1 : (level > 100 ? 100 : level);
+      auto channel = [at](uint8_t value) -> int {
+        if (value == 0) return 0;
+        const int scaled = ((int) value * at + 50) / 100;
+        return scaled < 1 ? 1 : scaled;
+      };
+      return Color(channel(full.r), channel(full.g), channel(full.b));
+    };
+
   # The picture, one colour per bin of the envelope into `out_rgb`, from what
-  # the actions left: the state of every bin, a locator, and whether a
-  # firmware update is being written. A locator answers "which bin", so it
-  # blacks out everything else rather than competing with the overview for
-  # your attention; an update is dark whatever else is asked. Needs colour_of
-  # declared ahead of it. tests/cpp compiles this text and checks every pixel
-  # it leads to.
+  # the actions left: the state of every bin, a locator, whether a firmware
+  # update is being written, and the levels set_levels left. A locator
+  # answers "which bin", so it blacks out everything else rather than
+  # competing with the overview for your attention, and it has its own level;
+  # an update is dark whatever else is asked. Needs colour_of and
+  # scale_colour declared ahead of it. tests/cpp compiles this text and checks
+  # every pixel it leads to.
   compose_cells: |-
-    auto compose_cells = [&colour_of](const uint8_t *cell_states, int located_cell,
-                                      Color located_colour, bool dark_for_update,
-                                      uint8_t *out_rgb) {
+    auto compose_cells = [&colour_of, &scale_colour](
+                             const uint8_t *cell_states, int located_cell, Color located_colour,
+                             bool dark_for_update, int level, int located_level, Color ambient,
+                             uint8_t *out_rgb) {
       for (int i = 0; i < ${rack_cells}; i++) {
         Color shown(0, 0, 0);
         if (dark_for_update) {
           // stays black
         } else if (located_cell >= 0) {
-          if (i == located_cell) shown = located_colour;
+          if (i == located_cell) shown = scale_colour(located_colour, located_level);
         } else {
-          shown = colour_of(cell_states[i]);
+          shown = scale_colour(colour_of(cell_states[i], ambient), level);
         }
         out_rgb[i * 3] = shown.r;
         out_rgb[i * 3 + 1] = shown.g;
@@ -459,11 +479,15 @@ substitutions:
     };
 
   # Which bin breathes after a render: the locator's, unless render's hands
-  # are off the picture (manual control holds it steady, as it was) or a
-  # firmware update has the rack dark. tests/cpp compiles this text.
+  # are off the picture (manual control holds it steady, as it was), a
+  # firmware update has the rack dark, or the locator is steady
+  # (`locate_pulse_ms` 0). A bin that does not breathe leaves its row on the
+  # Rack effect, so a steady locator is not redrawn every 20 ms for nothing.
+  # tests/cpp compiles this text.
   pulse_target: |-
-    auto pulse_target = [](int located_cell, bool leave_strands, bool updating) -> int {
-      return leave_strands || updating ? -1 : located_cell;
+    auto pulse_target = [](int located_cell, bool leave_strands, bool updating,
+                           uint32_t period_ms) -> int {
+      return leave_strands || updating || period_ms == 0 ? -1 : located_cell;
     };
 
   # The pulse's brightness, 0-1, `elapsed_ms` after it started. Taken modulo
@@ -544,6 +568,11 @@ substitutions:
   colour_aging: "0, 45, 120" # dashboard --accent-color
   colour_no_window: "35, 35, 35" # dashboard --status-grey
   colour_locate: "150, 120, 0" # the locator, when the caller passes r=g=b=0
+  # The Ambient preset's warm white at full level, until Home Assistant sends
+  # its own (set_levels). Scaled by the overview level like the palette.
+  colour_ambient_r: "255"
+  colour_ambient_g: "140"
+  colour_ambient_b: "40"
 
 esphome:
   name: ${device_name}
@@ -998,6 +1027,29 @@ globals:
     type: bool
     restore_value: false
     initial_value: 'false'
+  # The rack's levels and ambient colour, as Home Assistant last sent them
+  # with set_levels. Never restored, like manual control: a board that
+  # reboots shows 100 % until Home Assistant sends them again.
+  - id: overview_level
+    type: int
+    restore_value: false
+    initial_value: '100'
+  - id: locate_level
+    type: int
+    restore_value: false
+    initial_value: '100'
+  - id: ambient_r
+    type: int
+    restore_value: false
+    initial_value: '${colour_ambient_r}'
+  - id: ambient_g
+    type: int
+    restore_value: false
+    initial_value: '${colour_ambient_g}'
+  - id: ambient_b
+    type: int
+    restore_value: false
+    initial_value: '${colour_ambient_b}'
 
   - id: cell_state
     type: uint8_t[182] # rack_cells
@@ -1075,6 +1127,7 @@ script:
     then:
       - lambda: |-
           ${colour_of}
+          ${scale_colour}
           ${compose_cells}
           ${row_lit}
           ${strand_command}
@@ -1089,11 +1142,13 @@ script:
           const bool leave_strands = hands_off(id(manual_control), id(ota_active));
           if (!leave_strands) {
             compose_cells(id(cell_state), id(locate_cell),
-                          Color(id(locate_r), id(locate_g), id(locate_b)),
-                          id(ota_active), id(cell_rgb));
+                          Color(id(locate_r), id(locate_g), id(locate_b)), id(ota_active),
+                          id(overview_level), id(locate_level),
+                          Color(id(ambient_r), id(ambient_g), id(ambient_b)), id(cell_rgb));
           }
           // The bin the strands' effects breathe; see paint_pulse.
-          id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active));
+          id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active),
+                                       (uint32_t) ${locate_pulse_ms});
 
           // One strand per bin row this board drives, in row order. A row with
           // nothing to show is switched off, so Home Assistant's light

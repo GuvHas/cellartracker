@@ -96,10 +96,16 @@ uint8_t cell_rgb[kRows * kCols * 3];
 int pulse_cell = -1;
 uint32_t locate_started = 0;
 
-void compose(const uint8_t *states, int located, Color locator, bool updating) {
+void compose(const uint8_t *states, int located, Color locator, bool updating, int in_level,
+             int in_locate_level, Color in_ambient) {
 #include "rack1a/colour_of.inc"
+#include "rack1a/scale_colour.inc"
 #include "rack1a/compose_cells.inc"
-  compose_cells(states, located, locator, updating, cell_rgb);
+  compose_cells(states, located, locator, updating, in_level, in_locate_level, in_ambient, cell_rgb);
+}
+Color scale(Color in_full, int in_level) {
+#include "rack1a/scale_colour.inc"
+  return scale_colour(in_full, in_level);
 }
 bool lit(int row) {
 #include "rack1a/row_lit.inc"
@@ -118,9 +124,9 @@ bool hands(bool manual_flag, bool updating_flag) {
 #include "rack1a/hands_off.inc"
   return hands_off(manual_flag, updating_flag);
 }
-int target(int in_located, bool in_leave, bool in_updating) {
+int target(int in_located, bool in_leave, bool in_updating, uint32_t in_period) {
 #include "rack1a/pulse_target.inc"
-  return pulse_target(in_located, in_leave, in_updating);
+  return pulse_target(in_located, in_leave, in_updating, in_period);
 }
 /// One frame of a strand's effect - Rack and Locate run the same text.
 void paint(FakeLight &it, int kRow) {
@@ -165,10 +171,16 @@ uint8_t cell_rgb[kRows * kCols * 3];
 int pulse_cell = -1;
 uint32_t locate_started = 0;
 
-void compose(const uint8_t *states, int located, Color locator, bool updating) {
+void compose(const uint8_t *states, int located, Color locator, bool updating, int in_level,
+             int in_locate_level, Color in_ambient) {
 #include "rack1b/colour_of.inc"
+#include "rack1b/scale_colour.inc"
 #include "rack1b/compose_cells.inc"
-  compose_cells(states, located, locator, updating, cell_rgb);
+  compose_cells(states, located, locator, updating, in_level, in_locate_level, in_ambient, cell_rgb);
+}
+Color scale(Color in_full, int in_level) {
+#include "rack1b/scale_colour.inc"
+  return scale_colour(in_full, in_level);
 }
 bool lit(int row) {
 #include "rack1b/row_lit.inc"
@@ -187,9 +199,9 @@ bool hands(bool manual_flag, bool updating_flag) {
 #include "rack1b/hands_off.inc"
   return hands_off(manual_flag, updating_flag);
 }
-int target(int in_located, bool in_leave, bool in_updating) {
+int target(int in_located, bool in_leave, bool in_updating, uint32_t in_period) {
 #include "rack1b/pulse_target.inc"
-  return pulse_target(in_located, in_leave, in_updating);
+  return pulse_target(in_located, in_leave, in_updating, in_period);
 }
 /// One frame of a strand's effect - Rack and Locate run the same text.
 void paint(FakeLight &it, int kRow) {
@@ -234,10 +246,16 @@ uint8_t cell_rgb[kRows * kCols * 3];
 int pulse_cell = -1;
 uint32_t locate_started = 0;
 
-void compose(const uint8_t *states, int located, Color locator, bool updating) {
+void compose(const uint8_t *states, int located, Color locator, bool updating, int in_level,
+             int in_locate_level, Color in_ambient) {
 #include "rack2/colour_of.inc"
+#include "rack2/scale_colour.inc"
 #include "rack2/compose_cells.inc"
-  compose_cells(states, located, locator, updating, cell_rgb);
+  compose_cells(states, located, locator, updating, in_level, in_locate_level, in_ambient, cell_rgb);
+}
+Color scale(Color in_full, int in_level) {
+#include "rack2/scale_colour.inc"
+  return scale_colour(in_full, in_level);
 }
 bool lit(int row) {
 #include "rack2/row_lit.inc"
@@ -256,9 +274,9 @@ bool hands(bool manual_flag, bool updating_flag) {
 #include "rack2/hands_off.inc"
   return hands_off(manual_flag, updating_flag);
 }
-int target(int in_located, bool in_leave, bool in_updating) {
+int target(int in_located, bool in_leave, bool in_updating, uint32_t in_period) {
 #include "rack2/pulse_target.inc"
-  return pulse_target(in_located, in_leave, in_updating);
+  return pulse_target(in_located, in_leave, in_updating, in_period);
 }
 /// One frame of a strand's effect - Rack and Locate run the same text.
 void paint(FakeLight &it, int kRow) {
@@ -310,6 +328,12 @@ struct BoardState {
   uint32_t now{0};      // millis()
   uint32_t started{0};  // locate_started: when the last light_bin landed
   int pulse{-1};        // pulse_cell: the bin that breathes, as render left it
+  // What set_levels left: the overview and locator levels in %, and the
+  // ambient colour a `W` bin is drawn in. A fresh board is at 100 %.
+  int level{100};
+  int locate_level{100};
+  Color ambient{255, 140, 40};
+  uint32_t pulse_ms{2000};  // locate_pulse_ms; 0 holds the locator steady
   std::vector<Strand> strands;
 };
 
@@ -317,12 +341,13 @@ struct Board {
   const char *name;
   int rows, cols, first_row, node_rows, strand_leds;
   bool fed_from_last_column;
-  void (*compose)(const uint8_t *, int, Color, bool);
+  void (*compose)(const uint8_t *, int, Color, bool, int, int, Color);
+  Color (*scale)(Color, int);
   bool (*lit)(int);
   int (*command)(bool, int, bool, int, bool, bool);
   int (*effect_for)(int, int);
   bool (*hands)(bool, bool);
-  int (*target)(int, bool, bool);
+  int (*target)(int, bool, bool, uint32_t);
   void (*paint)(FakeLight &, int);
   float (*level)(uint32_t, uint32_t);
   Color (*dimmed)(Color, float);
@@ -366,9 +391,9 @@ struct Board {
     const bool leave_alone = hands(s.manual, s.updating);
     if (!leave_alone) {
       std::vector<uint8_t> states(s.cells.begin(), s.cells.end());
-      compose(states.data(), s.located, s.locator, s.updating);
+      compose(states.data(), s.located, s.locator, s.updating, s.level, s.locate_level, s.ambient);
     }
-    s.pulse = target(s.located, leave_alone, s.updating);
+    s.pulse = target(s.located, leave_alone, s.updating, s.pulse_ms);
     calls = 0;
     for (int i = 0; i < node_rows; i++) {
       Strand &strand = s.strands[static_cast<size_t>(i)];
@@ -432,7 +457,7 @@ struct Board {
 #define RACK_BOARD(ns, label, mirrored)                                                     \
   Board {                                                                                   \
     label, ns::kRows, ns::kCols, ns::kFirstRow, ns::kNodeRows, ns::kStrandLeds, mirrored,   \
-        ns::compose, ns::lit, ns::command, ns::effect_for, ns::hands, ns::target, ns::paint, \
+        ns::compose, ns::scale, ns::lit, ns::command, ns::effect_for, ns::hands, ns::target, ns::paint, \
         ns::level, ns::dimmed, ns::locate, ns::picture, ns::set_pulse                        \
   }
 const Board kRack1a = RACK_BOARD(rack1a, "rack 1A", false);
@@ -673,7 +698,7 @@ TEST_SUITE("render: switching strands") {
       BoardState state = board->fresh(every_state_grid(*board));
       board->render(state);
       std::vector<uint8_t> states(state.cells.begin(), state.cells.end());
-      board->compose(states.data(), -1, Color(), false);
+      board->compose(states.data(), -1, Color(), false, 100, 100, Color(255, 140, 40));
       for (int i = 0; i < board->node_rows; i++) {
         const Strand &strand = state.strands[static_cast<size_t>(i)];
         CHECK(board->command(board->lit(board->first_row + i), kRackEffect, strand.on, strand.effect,
@@ -703,8 +728,8 @@ TEST_SUITE("render: the boards agree") {
     // give 1A's pixels.
     const std::string grid = every_state_grid(kRack1a);
     std::vector<uint8_t> states(grid.begin(), grid.end());
-    rack1a::compose(states.data(), -1, Color(), false);
-    rack1b::compose(states.data(), -1, Color(), false);
+    rack1a::compose(states.data(), -1, Color(), false, 100, 100, Color(255, 140, 40));
+    rack1b::compose(states.data(), -1, Color(), false, 100, 100, Color(255, 140, 40));
     CHECK(std::memcmp(rack1a::cell_rgb, rack1b::cell_rgb, sizeof rack1a::cell_rgb) == 0);
     for (int row = 0; row < kRack1a.rows; row++) {
       CAPTURE(row);
@@ -721,8 +746,8 @@ TEST_SUITE("render: the boards agree") {
       CAPTURE(state);
       std::string grid1(182, state), grid2(49, state);
       std::vector<uint8_t> s1(grid1.begin(), grid1.end()), s2(grid2.begin(), grid2.end());
-      rack1a::compose(s1.data(), -1, Color(), false);
-      rack2::compose(s2.data(), -1, Color(), false);
+      rack1a::compose(s1.data(), -1, Color(), false, 100, 100, Color(255, 140, 40));
+      rack2::compose(s2.data(), -1, Color(), false, 100, 100, Color(255, 140, 40));
       CHECK(Color(rack1a::cell_rgb[0], rack1a::cell_rgb[1], rack1a::cell_rgb[2]) ==
             Color(rack2::cell_rgb[0], rack2::cell_rgb[1], rack2::cell_rgb[2]));
     }
@@ -1347,11 +1372,11 @@ TEST_SUITE("pulsing locator") {
         }
       }
       // Hands off (manual) or updating: nothing breathes.
-      CHECK(board->target(5, false, false) == 5);
-      CHECK(board->target(-1, false, false) == -1);
-      CHECK(board->target(5, true, false) == -1);
-      CHECK(board->target(5, false, true) == -1);
-      CHECK(board->target(5, true, true) == -1);
+      CHECK(board->target(5, false, false, 2000) == 5);
+      CHECK(board->target(-1, false, false, 2000) == -1);
+      CHECK(board->target(5, true, false, 2000) == -1);
+      CHECK(board->target(5, false, true, 2000) == -1);
+      CHECK(board->target(5, true, true, 2000) == -1);
     }
   }
 
@@ -1377,6 +1402,247 @@ TEST_SUITE("pulsing locator") {
       const Color full(c, 255 - c, c / 2);
       CHECK(kRack1a.dimmed(full, 0.37f) == kRack1b.dimmed(full, 0.37f));
       CHECK(kRack1a.dimmed(full, 0.37f) == kRack2.dimmed(full, 0.37f));
+    }
+  }
+}
+
+
+// =============================================================================
+// Brightness, Ambient and the steady locator (0.0.47)
+// =============================================================================
+//
+// The oracle for a level is written out here, not taken from the code: a
+// channel is scaled to level/100 and rounded half up, and a channel that is
+// lit stays lit, however low the level - a bin that holds a bottle never
+// sends a black frame. A level outside 1-100 counts as the nearest end.
+
+/// `channel` at `level` %, by the rule above.
+int oracle_channel(int channel, int level) {
+  const int at = level < 1 ? 1 : (level > 100 ? 100 : level);
+  if (channel == 0) return 0;
+  const int scaled = (channel * at + 50) / 100;
+  return scaled < 1 ? 1 : scaled;
+}
+Color oracle_scale(Color full, int level) {
+  return Color(oracle_channel(full.r, level), oracle_channel(full.g, level),
+               oracle_channel(full.b, level));
+}
+
+const int kPresetLevels[] = {1, 10, 25, 50, 80, 100};
+
+/// A grid of every state and `W`, in a pattern that differs on every row.
+std::string every_state_and_ambient_grid(const Board &board) {
+  const std::string letters = ".NARUPW";
+  std::string grid;
+  for (int row = 0; row < board.rows; row++)
+    for (int col = 0; col < board.cols; col++)
+      grid += letters[static_cast<size_t>((row * 5 + col * 3 + row * col) % 7)];
+  return grid;
+}
+
+TEST_SUITE("brightness: every pixel at every level") {
+  TEST_CASE("a colour at a level: the oracle, for every channel and every level, on every board") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      for (int level = 1; level <= 100; level++) {
+        for (int c = 0; c < 256; c++) {
+          const Color full(c, 255 - c, c / 3);
+          REQUIRE(board->scale(full, level) == oracle_scale(full, level));
+        }
+      }
+    }
+  }
+
+  TEST_CASE("a level outside 1-100 counts as the nearest end") {
+    for (const Board *board : kBoards) {
+      const Color amber(150, 55, 0);
+      CHECK(board->scale(amber, 0) == board->scale(amber, 1));
+      CHECK(board->scale(amber, -40) == board->scale(amber, 1));
+      CHECK(board->scale(amber, 101) == amber);
+      CHECK(board->scale(amber, 1000) == amber);
+      CHECK(board->scale(amber, 100) == amber);
+    }
+  }
+
+  TEST_CASE("at 1 % every palette colour and the ambient colour stay lit, never black") {
+    for (const Board *board : kBoards) {
+      for (char state : std::string("NARUP")) {
+        const Color dim = board->scale(palette(state), 1);
+        CAPTURE(state);
+        CHECK((dim.r | dim.g | dim.b) != 0);
+      }
+      const Color warm = board->scale(Color(255, 140, 40), 1);
+      CHECK(warm == Color(3, 1, 1));
+      CHECK(board->scale(palette('U'), 1) == Color(2, 1, 0));
+    }
+  }
+
+  TEST_CASE("the overview at each preset level, on every pixel of every board") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_grid(*board);
+      for (int level : kPresetLevels) {
+        CAPTURE(level);
+        BoardState state = board->fresh(grid);
+        state.level = level;
+        const Frame frame = board->render(state);
+        check_every_pixel(*board, frame, [&](int row, int col) {
+          return oracle_scale(palette(state_at(*board, grid, row, col)), level);
+        });
+      }
+    }
+  }
+
+  TEST_CASE("an occupied bin at 1 % keeps its row switched on") {
+    for (const Board *board : kBoards) {
+      std::string grid(static_cast<size_t>(board->rows * board->cols), '.');
+      const int row = board->first_row + 2;
+      grid[static_cast<size_t>(cell(*board, row, 0))] = 'N';
+      BoardState state = board->fresh(grid);
+      state.level = 1;
+      board->render(state);
+      CHECK(state.strands[2].on);
+      CHECK(state.strands[2].effect == kRackEffect);
+    }
+  }
+
+  TEST_CASE("W is drawn in the ambient colour at the overview level, gaps of the grid stay dark") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_and_ambient_grid(*board);
+      for (int level : kPresetLevels) {
+        CAPTURE(level);
+        BoardState state = board->fresh(grid);
+        state.level = level;
+        const Frame frame = board->render(state);
+        check_every_pixel(*board, frame, [&](int row, int col) {
+          const char letter = state_at(*board, grid, row, col);
+          return oracle_scale(letter == 'W' ? Color(255, 140, 40) : palette(letter), level);
+        });
+      }
+    }
+  }
+
+  TEST_CASE("an ambient colour set from Home Assistant is the one drawn") {
+    for (const Board *board : kBoards) {
+      const std::string grid(static_cast<size_t>(board->rows * board->cols), 'W');
+      BoardState state = board->fresh(grid);
+      state.ambient = Color(200, 90, 10);
+      state.level = 25;
+      const Frame frame = board->render(state);
+      check_every_pixel(*board, frame, [&](int, int) { return Color(50, 23, 3); });
+    }
+  }
+
+  TEST_CASE("the grid takes W in either case and stores it upper case") {
+    for (const Board *board : kBoards) {
+      std::string sent(static_cast<size_t>(board->rows * board->cols), 'w');
+      sent[0] = 'W';
+      BoardState state = board->fresh(std::string(sent.size(), '.'));
+      CHECK(board->send(state, sent, true) == 0);
+      CHECK(state.cells == std::string(sent.size(), 'W'));
+    }
+  }
+
+  TEST_CASE("the locator has its own level: dim overview, full locator") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_grid(*board);
+      BoardState state = board->fresh(grid);
+      state.level = 10;
+      const int bin = cell(*board, board->first_row + 1, 2);
+      board->locate(state, bin, Color(150, 120, 0));
+      // Steady, so the frame is the locator's colour and nothing else.
+      state.pulse_ms = 0;
+      for (int locate_level : {100, 30, 1}) {
+        CAPTURE(locate_level);
+        state.locate_level = locate_level;
+        const Frame frame = board->render(state);
+        check_every_pixel(*board, frame, [&](int row, int col) {
+          return cell(*board, row, col) == bin ? oracle_scale(Color(150, 120, 0), locate_level)
+                                               : kBlack;
+        });
+      }
+    }
+  }
+
+  TEST_CASE("when the locator ends the overview comes back at the level set meanwhile") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_and_ambient_grid(*board);
+      BoardState state = board->fresh(grid);
+      state.level = 80;
+      board->locate(state, cell(*board, board->first_row, 0), Color(150, 120, 0));
+      board->render(state);
+      state.level = 25;  // changed while the locator runs
+      board->render(state);
+      state.located = -1;  // the hold runs out
+      const Frame frame = board->render(state);
+      check_every_pixel(*board, frame, [&](int row, int col) {
+        const char letter = state_at(*board, grid, row, col);
+        return oracle_scale(letter == 'W' ? Color(255, 140, 40) : palette(letter), 25);
+      });
+    }
+  }
+
+  TEST_CASE("a firmware update is dark at any level, and the picture returns at that level") {
+    for (const Board *board : kBoards) {
+      const std::string grid = every_state_grid(*board);
+      BoardState state = board->fresh(grid);
+      state.level = 50;
+      state.updating = true;
+      check_every_pixel(*board, board->render(state), [](int, int) { return kBlack; });
+      state.updating = false;
+      check_every_pixel(*board, board->render(state), [&](int row, int col) {
+        return oracle_scale(palette(state_at(*board, grid, row, col)), 50);
+      });
+    }
+  }
+
+  TEST_CASE("the breath runs between 20 % and 100 % of the locator's own level") {
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(std::string(static_cast<size_t>(board->rows * board->cols), '.'));
+      const int bin = cell(*board, board->first_row, 0);
+      state.locate_level = 50;
+      board->locate(state, bin, Color(150, 120, 0));
+      board->render(state);
+      const Color at_level = oracle_scale(Color(150, 120, 0), 50);  // (75, 60, 0)
+      state.now = state.started;
+      const Frame start = board->frame(state);
+      state.now = state.started + 1000;  // half a breath
+      const Frame half = board->frame(state);
+      const int led = board->fed_from_last_column ? board->strand_leds - 1 : 0;
+      CHECK(start[0][static_cast<size_t>(led)] == at_level);
+      CHECK(half[0][static_cast<size_t>(led)] == board->dimmed(at_level, 0.2f));
+    }
+  }
+}
+
+TEST_SUITE("the steady locator") {
+  TEST_CASE("with locate_pulse_ms 0 nothing breathes, so the located row runs Rack, not Locate") {
+    for (const Board *board : kBoards) {
+      CAPTURE(board->name);
+      for (int row = 0; row < board->rows; row++) {
+        const int bin = cell(*board, row, 0);
+        CHECK(board->target(bin, false, false, 0) == -1);
+        CHECK(board->effect_for(board->target(bin, false, false, 0), row) == kRackEffect);
+        CHECK(board->effect_for(board->target(bin, false, false, 2000), row) == kLocateEffect);
+      }
+    }
+  }
+
+  TEST_CASE("a steady locator shows its bin at full colour on every frame, and no strand is called again") {
+    for (const Board *board : kBoards) {
+      BoardState state = board->fresh(std::string(static_cast<size_t>(board->rows * board->cols), '.'));
+      state.pulse_ms = 0;
+      const int bin = cell(*board, board->first_row, 0);
+      board->locate(state, bin, Color(150, 120, 0));
+      board->render(state);
+      CHECK(state.strands[0].effect == kRackEffect);
+      for (uint32_t t : {0u, 500u, 1000u, 1500u}) {
+        state.now = state.started + t;
+        const Frame frame = board->frame(state);
+        const int led = board->fed_from_last_column ? board->strand_leds - 1 : 0;
+        CHECK(frame[0][static_cast<size_t>(led)] == Color(150, 120, 0));
+      }
+      board->render(state);
+      CHECK(board->calls == 0);
     }
   }
 }
