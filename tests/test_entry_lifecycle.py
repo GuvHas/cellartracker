@@ -158,6 +158,8 @@ def test_the_coordinator_lives_on_the_entry(hass):
         # The board directory follows the loaded entry too, and is removed
         # at unload (tests/test_board_directory.py).
         "cellar_tracker_board_directory",
+        # Its store and write order outlive a reload, like the lighting store.
+        "cellar_tracker_boards_store",
     }, "nothing else should accumulate in hass.data any more"
     assert entry.runtime_data not in hass.data.values()
 

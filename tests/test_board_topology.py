@@ -19,20 +19,30 @@ The rules (docs/board-protocol.md, section 8.4):
 * The last-known topology of every board survives restarts and removal; a
   board removed from Home Assistant stays "missing" (its rows unknown) until
   it is forgotten on purpose.
+* Placement is trusted only from a report the boot-freshness tracker vouches
+  for (``fresh``); any other report placing a board elsewhere leaves it
+  "unverified" where it was trusted to be. A reporting board with no trusted
+  placement is unplaced, and while one exists no rack settles as legacy.
+
+Most tests below stand for a tracker that vouches for every report on show
+(``classify`` here passes them all as fresh); the trusted-placement tests
+call ``classify_as_seen`` with exactly what the tracker has established.
 """
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
-from cellar_tracker.board_report import Report, format_report
+from cellar_tracker.board_report import Report, ReportError, format_report, parse_report
 from cellar_tracker.board_topology import (
     Board,
     Known,
     RackShape,
-    classify,
     identity,
 )
+from cellar_tracker.board_topology import classify as classify_as_seen
 
 RACKS = [RackShape("Rack 1", 14, 13), RackShape("Rack 2", 7, 7)]
 
@@ -56,6 +66,20 @@ def report(location="Rack 1", first=0, rows=7, rack_rows=14, cols=13, **kw) -> s
     )
     fields.update(kw)
     return format_report(Report(**fields))
+
+
+def vouched(boards) -> dict[str, Report]:
+    """Every readable report on show, as an established tracker would pass it."""
+    out = {}
+    for b in boards:
+        with contextlib.suppress(ReportError):
+            out[b.key] = parse_report(b.state or "")
+    return out
+
+
+def classify(boards, known, racks, **kw):
+    boards = list(boards)
+    return classify_as_seen(boards, known, racks, vouched(boards), **kw)
 
 
 def board(key, state=None, firmware="0.0.48", entity=True, disabled=False, name=None):
@@ -116,6 +140,7 @@ def test_reporting_boards_are_remembered_with_their_rows():
         row_count=7,
         rack_rows=14,
         cols=13,
+        device_id="dev-1b",
     )
 
 
@@ -144,6 +169,9 @@ def test_new_firmware_without_its_entity_yet_is_unavailable():
     d = classify([board("1a", None, firmware="0.0.48", entity=False)], {}, RACKS)
     assert d.boards["1a"].status == "unavailable"
     assert d.boards["1a"].capability == "reporting"
+    assert d.unplaced == {"1a"}
+    assert d.racks["rack 1"].mode == "unknown", "it may be any rack's board"
+    assert d.racks["rack 2"].mode == "unknown"
 
 
 def test_a_known_reporting_board_with_unknown_firmware_stays_reporting():
@@ -297,3 +325,160 @@ def test_every_board_issue_names_all_its_placeholders():
     missing = d.issues["board_missing_1b"]
     assert (missing["location"], missing["rows"]) == ("Rack 1", "H-N")
     assert d.issues["board_invalid_report_y"]["reason"] == "fields"
+
+
+# --- unplaced boards: missing evidence is never evidence of legacy ------------
+
+
+def test_first_start_with_every_entity_still_missing_is_unknown_everywhere():
+    boards = [board(k, None, entity=False) for k in ("1a", "1b", "r2")]
+    d = classify_as_seen(boards, {}, RACKS, {}, grace_over=False)
+    assert d.unplaced == {"1a", "1b", "r2"}
+    assert {r.mode for r in d.racks.values()} == {"unknown"}
+    assert d.racks["rack 2"].unknown_rows == frozenset(range(7))
+    assert not d.topology_complete
+    assert not [i for i in d.issues if i.startswith("board_unplaced_")], "still starting"
+    d = classify_as_seen(boards, {}, RACKS, {}, grace_over=True)
+    assert {i for i in d.issues if i.startswith("board_unplaced_")} == {
+        "board_unplaced_1a",
+        "board_unplaced_1b",
+        "board_unplaced_r2",
+    }
+
+
+def test_rack_2_reporting_without_a_trusted_placement_is_not_legacy():
+    boards = [board("1a", A), board("1b", B), board("r2", R2)]
+    fresh = vouched(boards[:2])  # rack 2's boot not established yet
+    d = classify_as_seen(boards, {}, RACKS, fresh)
+    assert d.boards["r2"].status == "unverified"
+    assert d.unplaced == {"r2"}
+    assert d.racks["rack 1"].mode == "confirmed"
+    assert d.racks["rack 2"].mode == "unknown"
+    assert "r2" not in d.known or d.known["r2"].location is None
+
+
+@pytest.mark.parametrize("state", [report(location="Rack 9"), "v9|nonsense"])
+def test_a_first_report_that_places_nothing_leaves_the_board_unplaced(state):
+    d = classify([board("1a", A), board("1b", B), board("r2", state)], {}, RACKS)
+    assert d.unplaced == {"r2"}
+    assert d.racks["rack 2"].mode == "unknown"
+
+
+def test_genuinely_legacy_boards_still_settle_as_before():
+    old = [board(k, None, firmware="0.0.47", entity=False) for k in ("1a", "1b", "r2")]
+    d = classify_as_seen(old, {}, RACKS, {})
+    assert d.unplaced == frozenset()
+    assert {r.mode for r in d.racks.values()} == {"legacy"}
+    assert d.topology_complete
+
+
+# --- trusted placement --------------------------------------------------------
+
+
+def trusted_installation():
+    boards = healthy()
+    return classify_as_seen(boards, {}, RACKS, vouched(boards))
+
+
+def test_a_delayed_report_claiming_another_rack_keeps_the_trusted_placement():
+    first = trusted_installation()
+    stray = report(first=7)  # Rack 1 H-N, e.g. a delayed report from another boot
+    boards = [board("1a", A), board("1b", B), board("r2", stray)]
+    fresh = vouched(healthy())  # the tracker has established nothing newer
+    d = classify_as_seen(boards, first.known, RACKS, fresh)
+    assert d.boards["r2"].status == "unverified"
+    assert d.boards["r2"].location == "rack 2"
+    assert d.known["r2"] == first.known["r2"], "storage keeps the trusted placement"
+    assert d.racks["rack 1"].mode == "confirmed", "no overlap from an unproven report"
+    assert d.racks["rack 2"].mode == "unknown", "never legacy"
+    assert "rack_rows_overlap_rack_1" not in d.issues
+    reloaded = classify_as_seen([board("1a", A), board("1b", B)], d.known, RACKS, {})
+    assert reloaded.boards["r2"].status == "missing"
+    assert reloaded.boards["r2"].location == "rack 2"
+
+
+def test_a_wrong_dimensions_report_naming_another_rack_keeps_the_original():
+    first = trusted_installation()
+    odd = report(location="Rack 1", rack_rows=14, cols=12)
+    boards = [board("1a", A), board("1b", B), board("r2", odd)]
+    d = classify(boards, first.known, RACKS)
+    assert d.boards["r2"].status == "wrong_dimensions"
+    assert (d.boards["r2"].location, d.boards["r2"].rows) == ("rack 2", frozenset(range(7)))
+    assert d.racks["rack 2"].mode == "unknown"
+    assert d.racks["rack 2"].boards == ("r2",)
+    issue = d.issues["board_wrong_dimensions_r2"]
+    assert (issue["location"], issue["shape"], issue["expected"]) == (
+        "Rack 1",
+        "14 x 12",
+        "14 x 13",
+    )
+    assert d.known["r2"] == first.known["r2"]
+
+
+def test_a_relocation_commits_once_the_tracker_vouches_for_it():
+    first = trusted_installation()
+    moved = report(location="Rack 2", rack_rows=7, cols=7, first=0)
+    boards = [board("1a", A), board("1b", B), board("r2", moved)]
+    d = classify_as_seen(boards, first.known, RACKS, vouched(boards))
+    assert d.boards["r2"].status == "reporting"
+    assert d.known["r2"] == first.known["r2"]  # same placement, nothing moved
+    relocated = report(location="Rack 1", first=7)
+    boards = [board("1a", A), board("r2", relocated)]
+    d = classify_as_seen(boards, first.known, RACKS, {"r2": vouched(boards)["r2"]})
+    assert d.boards["r2"].status == "reporting"
+    assert d.known["r2"].location == "rack 1" and d.known["r2"].first_row == 7
+    assert d.boards["1b"].status == "missing"
+    assert "rack_rows_overlap_rack_1" in d.issues, "1B's trusted rows are still 1B's"
+
+
+def test_a_fresh_report_the_racks_option_rejects_moves_nothing():
+    first = trusted_installation()
+    odd = report(location="Rack 9")
+    boards = [board("1a", A), board("1b", B), board("r2", odd)]
+    d = classify_as_seen(boards, first.known, RACKS, vouched(boards))
+    assert d.known["r2"] == first.known["r2"]
+    assert d.boards["r2"].status == "unknown_location"
+
+
+# --- firmware evidence --------------------------------------------------------
+
+
+@pytest.mark.parametrize("version", ["0.0.48-dev", "garbage", "", None])
+def test_an_unreadable_version_never_downgrades_a_reporting_board(version):
+    first = trusted_installation()
+    boards = [board("1a", A), board("1b", None, firmware=version, entity=False), board("r2", R2)]
+    d = classify(boards, first.known, RACKS)
+    assert d.boards["1b"].status == "unavailable"
+    assert d.known["1b"] == first.known["1b"]
+    assert d.racks["rack 1"].mode == "unknown"
+
+
+def test_an_unreadable_version_on_a_new_board_is_not_legacy_either():
+    d = classify([board("x", None, firmware="0.0.48-dev", entity=False)], {}, RACKS)
+    assert d.boards["x"].capability == "reporting"
+    assert d.unplaced == {"x"}
+
+
+# --- identity migration -------------------------------------------------------
+
+
+def test_a_device_that_gains_a_mac_keeps_its_record():
+    first = trusted_installation()
+    known = dict(first.known)
+    record = known.pop("1b")
+    known["device:dev-1b"] = Known(**{**record.__dict__, "key": "device:dev-1b"})
+    mac = identity("dev-1b", {("mac", "AA:00:00:00:00:1B")})
+    gained = Board(mac, "dev-1b", "1b", "0.0.48", "sensor.x", False, "unavailable")
+    d = classify_as_seen([board("1a", A), gained, board("r2", R2)], known, RACKS, {})
+    assert "device:dev-1b" not in d.known and "device:dev-1b" not in d.boards
+    assert d.known[mac].first_row == 7
+    assert d.boards[mac].rows == frozenset(range(7, 14))
+    assert not [i for i in d.issues if "overlap" in i or "missing" in i]
+
+
+def test_records_are_not_merged_by_name_or_rows():
+    first = trusted_installation()
+    stranger = Board("mac:ff", "dev-other", "1b", "0.0.48", "sensor.y", False, "unavailable")
+    d = classify_as_seen([board("1a", A), stranger, board("r2", R2)], first.known, RACKS, {})
+    assert d.boards["1b"].status == "missing"
+    assert d.boards["mac:ff"].status == "unavailable"

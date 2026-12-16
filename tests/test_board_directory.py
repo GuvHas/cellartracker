@@ -20,6 +20,8 @@ import pytest
 from cellar_tracker.board_directory import (
     SIGNAL_BOARDS,
     STORAGE_KEY,
+    UNPLACED_GRACE,
+    async_board_report_fresh,
     async_forget_board,
     async_setup_board_directory,
     directory,
@@ -54,6 +56,8 @@ class Hass:
         self.data = {}
         self.states = States()
         self.tasks = []
+        # async_call_later timers: [delay, action, cancelled]
+        self.later = []
         self.device_registry = None
         self.entity_registry = None
         self.issue_registry = None
@@ -73,9 +77,20 @@ def hass():
 
 MACS = {"1a": "AA:00:00:00:00:1A", "1b": "AA:00:00:00:00:1B", "r2": "AA:00:00:00:00:02"}
 
+#: The unique ids Home Assistant's ESPHome integration gives the Display state
+#: sensor, as aioesphomeapi's build_device_unique_id builds them for
+#: ``name: Display state`` (checked against aioesphomeapi 46.25.1; Home
+#: Assistant 2026.8 and 2026.12 use version 3). ``mac`` is the device's MAC as
+#: Home Assistant formats it (lower case, colons).
+UNIQUE_ID = {
+    "v1": "{mac}-text_sensor-display_state",
+    "v2": "{mac}-text_sensor-Display state",
+    "v3": "{mac}/0/text_sensor/Display state",
+}
+
 
 def add_board(hass, name, *, version="0.0.48 (ESPHome 2026.12.0)", entity=True, state=None,
-              entity_disabled=False, device_disabled=False):  # fmt: skip
+              entity_disabled=False, device_disabled=False, uid="v3"):  # fmt: skip
     from homeassistant.helpers import device_registry as dr
     from homeassistant.helpers import entity_registry as er
 
@@ -92,7 +107,7 @@ def add_board(hass, name, *, version="0.0.48 (ESPHome 2026.12.0)", entity=True, 
         er.async_get(hass).add_entry(
             entity_id,
             device_id=device_id,
-            unique_id=f"{MACS[name].lower()}-textsensor-display_state",
+            unique_id=UNIQUE_ID.get(uid, uid).format(mac=MACS[name].lower()),
             disabled_by="user" if entity_disabled else None,
         )
         if state is not None:
@@ -106,10 +121,29 @@ def healthy(hass):
     add_board(hass, "r2", state=report("Rack 2", rack_rows=7, cols=7))
 
 
-def setup(hass, racks=RACKS):
+def setup(hass, racks=RACKS, *, vouch=True):
+    """Set up the directory; ``vouch`` stands for an established freshness
+    tracker that vouches for every report on show."""
     unload = asyncio.run(async_setup_board_directory(hass, lambda: racks))
     hass.settle()
+    if vouch:
+        vouch_all(hass)
     return unload
+
+
+def vouch_all(hass):
+    for key, status in list(directory(hass).boards.items()):
+        if status.report is not None:
+            async_board_report_fresh(hass, key, status.report)
+    hass.settle()
+
+
+def fire_timers(hass, delay=None):
+    due = [t for t in hass.later if not t[2] and (delay is None or t[0] == delay)]
+    for timer in due:
+        hass.later.remove(timer)
+        timer[1](None)
+    hass.settle()
 
 
 def issues(hass):
@@ -119,7 +153,8 @@ def issues(hass):
 
 
 def statuses(hass):
-    return {k.rsplit(":", 1)[-1]: s.status for k, s in directory(hass).boards.items()}
+    names = {key: name for name, key in KEY.items()}
+    return {names.get(k, k): s.status for k, s in directory(hass).boards.items()}
 
 
 KEY = {name: f"mac:{mac.lower()}" for name, mac in MACS.items()}
@@ -353,6 +388,7 @@ def setup_hass(monkeypatch):
     monkeypatch.setattr(cellar_tracker, "async_setup_rack_power", lambda hass, c: lambda: None)
     hass = SetupHass()
     hass.storage_backend = {}
+    hass.states._states = hass.states.values  # add_board writes here
     return hass
 
 
@@ -378,8 +414,10 @@ def test_setup_discovers_the_boards(setup_hass):
     add_board(setup_hass, "1a", state=None)
     setup_hass.states.values["sensor.winerack1aled_display_state"] = report(first=0)
     _setup_entry(setup_hass)
-    assert statuses(setup_hass) == {"1a": "reporting"}
-    assert "rack_rows_missing_rack_1" in issues(setup_hass)
+    # Nothing vouches for its boot yet (phase 4 will): seen, not yet placed.
+    assert statuses(setup_hass) == {"1a": "unverified"}
+    assert directory(setup_hass).unplaced == {KEY["1a"]}
+    assert directory(setup_hass).racks["rack 1"].mode == "unknown"
 
 
 def test_unload_and_reload_leave_one_directory_and_no_listener(setup_hass):
@@ -402,3 +440,195 @@ def test_unload_and_reload_leave_one_directory_and_no_listener(setup_hass):
     )
     _unload_entry(again)
     assert setup_hass.bus.listeners == []
+
+
+# --- P1-1: the unique ids Home Assistant really gives ----------------------------
+
+
+@pytest.mark.parametrize("uid", ["v1", "v2", "v3"])
+def test_the_display_state_is_found_in_every_esphome_unique_id_format(hass, uid):
+    add_board(hass, "r2", state=report("Rack 2", rack_rows=7, cols=7), uid=uid)
+    setup(hass)
+    assert statuses(hass) == {"r2": "reporting"}
+    assert directory(hass).racks["rack 2"].mode == "confirmed"
+
+
+@pytest.mark.parametrize(
+    "uid",
+    [
+        pytest.param("{mac}/5/text_sensor/Display state", id="v3 sub-device"),
+        pytest.param("{mac}-text_sensor-Display state@5", id="v2 sub-device"),
+        pytest.param("{mac}-text_sensor-display_state@5", id="v1 sub-device"),
+        pytest.param("{mac}/0/sensor/Display state", id="other entity type"),
+        pytest.param("{mac}/0/text_sensor/Old display_state", id="ends in display_state"),
+        pytest.param("{mac}-text_sensor-old_display_state", id="v1 suffix only"),
+        pytest.param("aa:ff:ff:ff:ff:ff/0/text_sensor/Display state", id="another MAC"),
+        pytest.param("{mac}-textsensor-display_state", id="not a real format"),
+    ],
+)
+def test_lookalike_entities_are_not_the_display_state(hass, uid):
+    add_board(hass, "r2", state=report("Rack 2", rack_rows=7, cols=7), uid=uid)
+    setup(hass)
+    assert statuses(hass) == {"r2": "unavailable"}
+    assert directory(hass).unplaced == {KEY["r2"]}
+    assert directory(hass).racks["rack 2"].mode == "unknown", "never legacy"
+
+
+def test_renaming_the_entity_changes_nothing(hass):
+    from homeassistant.helpers import entity_registry as er
+
+    add_board(hass, "r2", uid="v3")
+    registry = er.async_get(hass)
+    entry = registry.entities.pop("sensor.winerackr2led_display_state")
+    entry.entity_id = "sensor.cellar_rack_two_picture"
+    registry.entities[entry.entity_id] = entry
+    hass.states._states[entry.entity_id] = report("Rack 2", rack_rows=7, cols=7)
+    setup(hass)
+    assert statuses(hass) == {"r2": "reporting"}
+
+
+def test_two_display_state_lookalikes_are_ambiguous(hass):
+    from homeassistant.helpers import entity_registry as er
+
+    add_board(hass, "r2", state=report("Rack 2", rack_rows=7, cols=7), uid="v3")
+    er.async_get(hass).add_entry(
+        "sensor.winerackr2led_display_state_2",
+        device_id="dev_r2",
+        unique_id=UNIQUE_ID["v1"].format(mac=MACS["r2"].lower()),
+    )
+    setup(hass)
+    assert statuses(hass) == {"r2": "ambiguous"}
+    assert f"board_display_state_ambiguous_{KEY['r2']}" in issues(hass)
+    assert directory(hass).racks["rack 2"].mode == "unknown"
+
+
+# --- P1-2: unplaced boards and the start-up grace ---------------------------------
+
+
+def test_an_unplaced_board_is_an_issue_only_after_start_up(hass):
+    for name in ("1a", "1b", "r2"):
+        add_board(hass, name, entity=False)
+    unload = setup(hass)
+    d = directory(hass)
+    assert d.unplaced == set(KEY.values())
+    assert {r.mode for r in d.racks.values()} == {"unknown"}
+    assert not [i for i in issues(hass) if i.startswith("board_unplaced_")]
+    assert [t[0] for t in hass.later if not t[2]] == [UNPLACED_GRACE]
+    fire_timers(hass, UNPLACED_GRACE)
+    assert {f"board_unplaced_{k}" for k in KEY.values()} <= issues(hass)
+    unload()
+    assert issues(hass) == set()
+
+
+def test_unload_cancels_the_grace_timer(hass):
+    unload = setup(hass)
+    unload()
+    assert all(t[2] for t in hass.later)
+
+
+# --- P1-3: trusted placement in the directory --------------------------------------
+
+
+def test_a_delayed_report_from_another_rack_does_not_move_a_board(hass):
+    healthy(hass)
+    setup(hass)
+    before = dict(hass.storage_backend[STORAGE_KEY])
+    entity = "sensor.winerackr2led_display_state"
+    hass.states._states[entity] = report(first=7)  # claims Rack 1 H-N
+    hass.bus.deliver("state_changed", {"entity_id": entity})
+    hass.settle()
+    d = directory(hass)
+    assert d.boards[KEY["r2"]].status == "unverified"
+    assert d.boards[KEY["r2"]].location == "rack 2"
+    assert d.racks["rack 1"].mode == "confirmed"
+    assert d.racks["rack 2"].mode == "unknown"
+    assert hass.storage_backend[STORAGE_KEY] == before
+
+
+def test_a_vouched_relocation_is_stored(hass):
+    healthy(hass)
+    setup(hass)
+    entity = "sensor.winerackr2led_display_state"
+    hass.states._states[entity] = report(first=7)
+    hass.bus.deliver("state_changed", {"entity_id": entity})
+    hass.settle()
+    vouch_all(hass)
+    assert hass.storage_backend[STORAGE_KEY][KEY["r2"]]["location"] == "rack 1"
+
+
+# --- P2-2: storage --------------------------------------------------------------
+
+
+def _remove_1b(hass):
+    from homeassistant.helpers import device_registry as dr
+
+    dr.async_get(hass).remove("dev_1b")
+    hass.bus.deliver("device_registry_updated", {"action": "remove"})
+    hass.settle()
+
+
+def test_forgetting_while_storage_fails_says_so_and_retries(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    healthy(hass)
+    setup(hass)
+    _remove_1b(hass)
+    hass.storage_save_error = OSError("disk full")
+    with pytest.raises(HomeAssistantError) as raised:
+        asyncio.run(async_forget_board(hass, KEY["1b"]))
+    assert raised.value.translation_key == "board_forget_not_saved"
+    assert KEY["1b"] in hass.storage_backend[STORAGE_KEY], "not durable yet"
+    assert f"board_missing_{KEY['1b']}" not in issues(hass), "forgotten in memory"
+    hass.storage_save_error = None
+    fire_timers(hass, 10)
+    assert KEY["1b"] not in hass.storage_backend[STORAGE_KEY]
+    hass.data.clear()  # restart: it stays forgotten
+    setup(hass)
+    assert KEY["1b"] not in directory(hass).boards
+
+
+def test_a_failed_write_is_retried_with_back_off(hass):
+    hass.storage_save_error = OSError("disk")
+    healthy(hass)
+    setup(hass)
+    assert STORAGE_KEY not in hass.storage_backend
+    delays = []
+    for _ in range(3):
+        pending = [t for t in hass.later if not t[2] and t[0] != UNPLACED_GRACE]
+        assert len(pending) == 1, "one retry at a time"
+        delays.append(pending[0][0])
+        fire_timers(hass, pending[0][0])
+    assert delays == [10, 20, 40]
+    hass.storage_save_error = None
+    fire_timers(hass, 80)
+    assert hass.storage_backend[STORAGE_KEY][KEY["1b"]]["first_row"] == 7
+
+
+def test_changes_while_a_write_is_queued_are_written_once_newest_last(hass):
+    healthy(hass)
+    setup(hass, vouch=False)
+    for key, status in list(directory(hass).boards.items()):
+        async_board_report_fresh(hass, key, status.report)  # several changes...
+    assert len(hass.tasks) == 1, "...one queued write"
+    hass.settle()
+    assert len(hass.storage_backend[STORAGE_KEY]) == 3
+    saves = hass.storage_saves
+    hass.settle()
+    assert hass.storage_saves == saves
+
+
+def test_a_reload_while_a_write_is_pending_keeps_the_newest_topology(hass):
+    healthy(hass)
+    unload = setup(hass)
+    hass.storage_save_error = OSError("busy")
+    entity = "sensor.winerackr2led_display_state"
+    hass.states._states[entity] = report(first=7)
+    hass.bus.deliver("state_changed", {"entity_id": entity})
+    vouch_all(hass)  # r2 moved to Rack 1 H-N; its write fails
+    unload()  # ...and a final write is queued
+    hass.storage_save_error = None
+    asyncio.run(async_setup_board_directory(hass, lambda: RACKS))  # reload first
+    assert directory(hass).boards[KEY["r2"]].location == "rack 1", "handed over"
+    hass.settle()  # the old directory's write now runs: it must not win
+    assert hass.storage_backend[STORAGE_KEY][KEY["r2"]]["location"] == "rack 1"
+    hass.data.pop("cellar_tracker_board_directory")

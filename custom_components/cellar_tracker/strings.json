@@ -338,6 +338,9 @@
     },
     "board_not_missing": {
       "message": "Board {board} is not one that has gone from Home Assistant, so there is nothing to forget. Only a board shown as gone in Repairs can be forgotten."
+    },
+    "board_forget_not_saved": {
+      "message": "Board {board} is forgotten for now, but that could not be saved and is being retried. If Home Assistant restarts before it is saved, the board comes back as missing; forget it again then."
     }
   },
   "issues": {
@@ -372,6 +375,14 @@
     "rack_rows_missing": {
       "title": "No board lights rows {rows} of {location}",
       "description": "In **{location}**, no board that reports its picture claims rows {rows}. cellartracker treats those rows as unknown and keeps their full current reserved. Check that every board of the rack is online, enabled and flashed with this release. This notice goes away once each row has a board."
+    },
+    "board_display_state_ambiguous": {
+      "title": "{name} has more than one Display state sensor",
+      "description": "The rack board **{name}** has several sensors that look like its Display state, so cellartracker cannot tell which report is the board's. Its rows are treated as unknown and keep their full current reserved. Remove the stale sensor under Settings > Devices & services > ESPHome > {name}. This notice goes away once one is left."
+    },
+    "board_unplaced": {
+      "title": "{name} has not said where it sits",
+      "description": "The rack board **{name}** runs firmware that reports what it shows, but cellartracker has no confirmed Location and rows for it yet. Until it does, the board is reserved at a full board's current and no rack it could be on falls back to the old 2 s settling. Check that the board is online and that its Display state sensor is enabled. This notice goes away once the board's report is confirmed."
     }
   },
   "selector": {

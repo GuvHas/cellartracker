@@ -444,61 +444,114 @@ side). The power controller does not read it yet; phase 4 will.
 **Discovery.** A board is a device in Home Assistant's device registry whose
 manufacturer and model are the ESPHome project name (`guvhas.cellartracker`),
 the same test as the firmware check. Its Display state entity is the
-`sensor` entity of platform `esphome` on that device whose unique id ends in
-`display_state`, found through the entity registry, so renaming the device,
-the entity or its entity id changes nothing. Its report is that entity's
-state. The directory re-classifies on every device registry and entity
-registry change and on state changes of the Display state entities only.
+`sensor` entity of platform `esphome` on that device whose unique id is the
+firmware's `Display state` text sensor in one of the formats aioesphomeapi's
+`build_device_unique_id` makes (Home Assistant 2026.8 and 2026.12 use v3):
+
+| Version | Unique id |
+|---|---|
+| v1 | `<mac>-text_sensor-display_state` |
+| v2 | `<mac>-text_sensor-Display state` |
+| v3 | `<mac>/0/text_sensor/Display state` |
+
+Type and name must match whole; an entity of a sub-device (`@<id>` in v1/v2,
+a device id other than 0 in v3) is not the board's, and where the device has
+a MAC the unique id must carry the same one. Several matching entities make
+the board **ambiguous** (unknown, with an issue). Renaming the device, the
+entity or its entity id changes nothing. The directory re-classifies on
+every device and entity registry change and on state changes of the Display
+state entities only.
 
 **Identity.** A board's key is `mac:<lower-case MAC>` from the device's
-connections, else `device:<device id>`. The MAC survives deleting and
-re-adding the device; the device id is the fallback.
+connections, else `device:<device id>`. Each record also keeps the device id
+it was last seen as: when a device gains a MAC, its `device:` record moves
+to the `mac:` key in the same step, so no phantom missing board or overlap
+appears. Records are never merged by name or by matching rows.
 
 **Capability**, in order of evidence:
 
-1. a Display state entity exists (enabled or not): reporting;
-2. else the device's firmware version: older than 0.0.48 is legacy, 0.0.48
+1. a Display state entity exists (enabled or not, or ambiguous): reporting;
+2. else a **readable** firmware version: older than 0.0.48 is legacy, 0.0.48
    or newer is reporting (its entity not created yet);
-3. else the last-known capability; a board never seen is reporting.
+3. else (no version, or one that cannot be read, such as `0.0.48-dev`) the
+   last-known capability; a board never seen is reporting.
 
-Legacy therefore needs the board's own evidence (old firmware and no
-entity). A reporting board that goes offline, is disabled or disappears is
-never downgraded to legacy.
+Legacy therefore needs the board's own readable evidence (old firmware and
+no entity). Missing evidence is never evidence of legacy.
+
+**Trusted placement.** A board's placement (Location, first row, row count,
+rack rows, columns) is what the reservations will use, so it is trusted,
+not merely observed:
+
+| Placement | Source |
+|---|---|
+| observed | the report on show (the entity's state), any boot |
+| candidate | an observed placement that differs from the trusted one |
+| trusted | changed only by a report the boot-freshness tracker vouches for (section 5: the report of an established boot), and only if the LED racks option accepts its Location and size |
+| persisted | the trusted placement; storage holds nothing else |
+
+`async_board_report_fresh(hass, key, report)` is the interface: phase 4's
+tracker calls it with each newest report of an established boot. A
+relocation commits there, atomically, and is then stored. A report that
+places a board elsewhere but is not vouched for (a delayed report from
+another boot, say) leaves the board **unverified** at its trusted placement:
+its trusted rows stay its own and unknown, storage is untouched, and no
+overlap is raised on the rack it claims. Wrong dimensions or an unknown
+Location never move a board either, whatever rack the report names.
 
 **Board status.**
 
 | Status | When | Rows |
 |---|---|---|
-| reporting | valid report, Location in the LED racks option, rack rows and columns equal to it | its reported rows |
+| reporting | valid report whose placement is the trusted one | trusted rows |
 | legacy | rule 2 says older than 0.0.48 | none: its rack settles as 0.0.47 |
-| unavailable | reporting, but the entity has no state, `unavailable` or `unknown` | last-known rows, unknown |
-| disabled | the device or the Display state entity is disabled | last-known rows, unknown |
-| invalid | the report does not parse (reason from the parser) | last-known rows, unknown |
-| unknown_location | the reported Location is not in the LED racks option | last-known rows, unknown |
-| wrong_dimensions | the rack's rows x columns differ from the LED racks option | last-known rows, unknown |
-| missing | a known reporting board no longer in the device registry | last-known rows, unknown |
+| unverified | valid report placing it elsewhere, not vouched for | trusted rows, unknown |
+| unavailable | reporting, but no entity, no state, `unavailable` or `unknown` | trusted rows, unknown |
+| disabled | the device or the Display state entity is disabled | trusted rows, unknown |
+| ambiguous | more than one entity matches | trusted rows, unknown |
+| invalid | the report does not parse (reason from the parser) | trusted rows, unknown |
+| unknown_location | the reported Location is not in the LED racks option | trusted rows, unknown |
+| wrong_dimensions | the reported rack size differs from the option | trusted rows, unknown |
+| missing | a known reporting board no longer in the device registry | trusted rows, unknown |
 
-A board that is not reporting and has no last-known rows makes **every** row
-of its last-known rack unknown: it could light any of them.
-
-**Persistence.** For every board ever seen the directory stores, in
-`.storage/cellar_tracker.boards`, its name, capability and its last valid
-topology (Location, first row, row count, rack rows, columns), written only
-when it changes. A board removed from Home Assistant stays `missing`, its
-rows unknown and reserved, until `cellar_tracker.forget_board` is called
-with its key; only a missing board can be forgotten. A storage failure is
-logged and never stops discovery.
+**Unplaced boards.** A reporting board that is not `reporting` and has no
+trusted placement is **unplaced** (`Directory.unplaced`): it could be any
+rack's board. Phase 4 reserves each unplaced board once, at the largest
+board maximum (9.10 A), and not again through any rack's rows.
+`Directory.topology_complete` is true only with no unplaced board and no
+unknown rack.
 
 **Rack mode.** Per rack in the LED racks option:
 
-* **legacy**: no board places itself in this rack (no member at all): it
-  settles by the 2 s schedule as in 0.0.47, marked unconfirmed;
+* **legacy**: no board is trusted to be in this rack **and no board is
+  unplaced**: it settles by the 2 s schedule as in 0.0.47, marked
+  unconfirmed. An installation of genuinely legacy boards therefore stays
+  legacy, while one still being discovered does not;
 * **confirmed**: every row is claimed by exactly one reporting board;
 * **unknown**: any row unclaimed, claimed twice or held by a board that is
-  not reporting. Its unknown rows are reserved at their maximum (8.2).
+  not reporting, or no member while a board is unplaced.
 
 So removing or disabling 1B while 1A stays online leaves Rack 1 **unknown**
-with rows H-N reserved, never legacy.
+with rows H-N reserved, and a first start with no Display state entities yet
+leaves every rack unknown, never legacy.
+
+**Persistence.** For every board ever seen the directory stores, in
+`.storage/cellar_tracker.boards`, its name, device id, capability and
+trusted placement. Storage is transactional, like the sequence allocator:
+
+* the durable snapshot is what the last successful write held; a change is
+  dirty until a write of it succeeds;
+* writes are serialized by one lock that outlives reloads, and each takes
+  its snapshot inside the lock, so the newest state is written last;
+* a failed write is retried after 10 s, doubling to 300 s; never dropped;
+* unload hands a dirty state to the next directory and queues a last write;
+  a directory that is no longer the store's owner never writes, so an older
+  write cannot overwrite a newer directory after a reload;
+* `cellar_tracker.forget_board` (only a missing board) awaits its write and
+  fails with an error if it is not durable; the board stays forgotten in
+  memory and the write is retried.
+
+A storage read failure is logged and never stops discovery.
 
 **Repairs**, each created and deleted by the directory as the condition
 starts and ends, all deleted at unload:
@@ -507,15 +560,18 @@ starts and ends, all deleted at unload:
 |---|---|
 | `board_missing_<key>` | a known reporting board left the device registry |
 | `board_reporting_disabled_<key>` | its device or Display state entity is disabled |
+| `board_display_state_ambiguous_<key>` | several entities match its Display state |
 | `board_invalid_report_<key>` | its report does not parse |
 | `board_unknown_location_<key>` | its Location is not in the LED racks option |
 | `board_wrong_dimensions_<key>` | its rack size disagrees with the option |
+| `board_unplaced_<key>` | unplaced (unavailable or unverified) 300 s after setup |
 | `rack_rows_overlap_<rack>` | two boards claim the same rows (duplicates included) |
 | `rack_rows_missing_<rack>` | rows of a rack with members that no board claims |
 
 **Lifecycle.** The directory is set up with the config entry, after the
-firmware check, and its unload removes its three listeners, its entry in
-`hass.data` and its issues; a reload sets it up afresh from storage.
+firmware check. Its unload removes its three listeners and the start-up
+grace timer, cancels a pending retry, hands over unsaved state, removes its
+entry in `hass.data` and deletes its issues; a reload starts afresh.
 
 ## 9. Shared scenarios
 

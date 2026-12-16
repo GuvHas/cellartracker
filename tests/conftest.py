@@ -28,6 +28,8 @@ import typing
 from datetime import UTC
 from datetime import datetime as _datetime
 
+import pytest
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "custom_components"))
 
@@ -50,12 +52,24 @@ class ConfigEntryNotReady(Exception):
     """Stub of homeassistant.exceptions.ConfigEntryNotReady."""
 
 
-class ServiceValidationError(Exception):
-    """Stub of homeassistant.exceptions.ServiceValidationError.
+class HomeAssistantError(Exception):
+    """Stub of homeassistant.exceptions.HomeAssistantError.
 
     Keeps the translation arguments so a test can check the error would render
     from strings.json rather than be a bare message.
     """
+
+    def __init__(
+        self, *args, translation_domain=None, translation_key=None, translation_placeholders=None
+    ):
+        super().__init__(*args)
+        self.translation_domain = translation_domain
+        self.translation_key = translation_key
+        self.translation_placeholders = translation_placeholders
+
+
+class ServiceValidationError(HomeAssistantError):
+    """Stub of homeassistant.exceptions.ServiceValidationError (a HomeAssistantError)."""
 
     def __init__(
         self, *args, translation_domain=None, translation_key=None, translation_placeholders=None
@@ -264,6 +278,7 @@ _module(
     "homeassistant.exceptions",
     ConfigEntryAuthFailed=ConfigEntryAuthFailed,
     ConfigEntryNotReady=ConfigEntryNotReady,
+    HomeAssistantError=HomeAssistantError,
     ServiceValidationError=ServiceValidationError,
 )
 _module("homeassistant.helpers")
@@ -1033,10 +1048,22 @@ class SetupHass:
 
     def async_create_task(self, coro, *args, **kwargs):
         self.tasks.append(coro)
+        _UNRUN.append(coro)
 
     def run_tasks(self):
         while self.tasks:
             asyncio.run(self.tasks.pop(0))
+
+
+#: Coroutines SetupHass was handed; those a test never ran are closed after it.
+_UNRUN: list = []
+
+
+@pytest.fixture(autouse=True)
+def _close_unrun_tasks():
+    yield
+    while _UNRUN:
+        _UNRUN.pop().close()
 
 
 class FakeStates:
