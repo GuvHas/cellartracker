@@ -136,7 +136,7 @@ struct Result {
   std::string want, got;
 };
 
-std::vector<Result> run_scenarios() {
+std::vector<Result> run_scenarios(int *per_board = nullptr) {
   std::vector<Result> out;
   std::ifstream file(BOARD_PROTOCOL_VECTORS);
   std::string line, scenario, verdict;
@@ -156,6 +156,7 @@ std::vector<Result> run_scenarios() {
     } else if (word == "board") {
       const auto shape = split(a[2], '.');
       ops = a[1] == "Rack 2" ? &kR2 : (shape[0] == "0" ? &kR1a : &kR1b);
+      if (per_board != nullptr) per_board[ops == &kR1a ? 0 : (ops == &kR1b ? 1 : 2)]++;
       const auto rgb = split(a[4], '.');
       for (int i = 0; i < 3; i++) amb[i] = num(rgb[static_cast<size_t>(i)]);
       ops->boot(sim, hex(a[3]), amb[0], amb[1], amb[2]);
@@ -256,6 +257,14 @@ TEST_SUITE("board protocol") {
       CAPTURE(r.step);
       CHECK(r.got == r.want);
     }
+  }
+
+  TEST_CASE("every board's own copy runs the common scenarios") {
+    int per_board[3] = {0, 0, 0};
+    run_scenarios(per_board);
+    CHECK(per_board[0] >= 16);  // rack 1A
+    CHECK(per_board[1] >= 16);  // rack 1B
+    CHECK(per_board[2] >= 16);  // rack 2
   }
 
   TEST_CASE("a board restarts rather than wrap its report counter") {

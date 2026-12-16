@@ -123,6 +123,15 @@ Picture parts:
   control or sequence number. The same nonce again is idempotent; a nonce of
   0 or out of range, or another boot, is refused. Section 5.1 says why.
 
+**Bin ids** (`locate_v2`, and the legacy `light_bin`) have one grammar, the
+boards' `parse_bin_id` and the model's `parse_bin`: optional spaces or tabs,
+one letter A-Z in either case, then ASCII digits with spaces, tabs, `-` or
+`_` anywhere among them, the number 1-999. `A2`, `a-2`, `A 02` and ` c_0_5`
+all parse; `A0`, `A1000`, `A+1`, `AA1`, `A²` and anything non-ASCII are
+refused, never raised. A bin is canonicalised (`C5`) before it is
+fingerprinted or reserved. It must lie on the rack (row < rack rows, column
+<= rack columns); a bin on the other half of rack 1 is valid on both halves.
+
 Levels part: the five values replace the board's levels. A board under Manual
 control stores pictures and levels but does not draw them (the rows keep what
 was set by hand); it draws them when Manual control ends.
@@ -203,12 +212,27 @@ So a boot is **established** only by a fresh, correlated answer:
    establishes it: the previous boot is retired and its outstanding commands
    dropped (the board refuses them). No delayed report can carry a nonce
    chosen after it was sent.
-4. A report from the established boot is still processed while a candidate
-   waits. A probe for a candidate that is not running is refused by the
-   board that is (its report shows `refused` + 1); that refusal establishes
-   nothing and retires nothing. Another unfamiliar boot replaces the
-   candidate and gets a new challenge; the old challenge then establishes
-   nothing.
+4. **Monotonic observation.** Per boot, a report whose counter is not above
+   the highest seen from that boot is never believed, a matching echo
+   included. The integration keeps the candidate's newest report; the
+   candidate is established only by a report newer than every one seen from
+   it **and** carrying the current challenge. An echo overtaken by a newer
+   report earns a fresh challenge instead.
+5. **Eventual recovery.** While a candidate waits, the established boot is
+   challenged too (a fresh nonce, issued after the candidate appeared). Its
+   answer, a newer report from the established boot echoing that nonce,
+   clears the candidate without retiring it (if that boot really comes up
+   later, it can still be established). A probe refused by the running
+   board, or a plain report from it, proves nothing either way. Another
+   unfamiliar boot replaces the candidate and both challenges are issued
+   afresh; answers to the old ones establish and clear nothing.
+6. **Conservative uncertainty.** Nothing expires. A challenge is sent at once,
+   then every 5 s, three times per nonce; unanswered, the next round uses a
+   fresh nonce (an echo may have been overwritten by a delayed probe) after
+   a back-off of 10 s doubling to at most 60 s, for as long as the question
+   stands. Until it is answered the board stays at its maximum; a timeout
+   alone never releases anything, and a board that stays unresolved is
+   reported (Repairs) rather than guessed.
 
 This holds for the very first report after a Home Assistant restart too. The
 integration sends sequenced commands only to an established boot. The
@@ -259,8 +283,10 @@ has left (retired).
 | established boot, counter higher than seen | accepted |
 | established boot, counter not higher | stale, ignored |
 | a retired boot | ignored |
-| the candidate boot echoing its challenge | established (5.1); the old boot retired, its outstanding commands dropped; numbering starts at 1 |
-| any other boot | candidate: board at maximum, probe sent, nothing released |
+| established boot, newer, echoing the recheck challenge | accepted, and the candidate cleared (5.1, rule 5) |
+| the candidate boot, newer than any seen from it, echoing its challenge | established (5.1); the old boot retired, its outstanding commands dropped; numbering starts at 1 |
+| the candidate boot, not newer than its newest | stale; if it echoes the challenge, a fresh one is issued |
+| any other boot | candidate: board at maximum, both challenges sent, nothing released |
 
 A report from a newly established boot is believed as observed state (it is
 the board's own account of what it holds, and the echo proves it is
@@ -366,28 +392,38 @@ everything reserved, indefinitely.
 
 After a Home Assistant restart with every board unknown that is 23.45 A,
 over a 14 A budget. A smaller reservation is less uncertainty, not less
-current, so recovery is decided on what each board **may actually draw**:
-for each board the lowest and highest cost over every state it may be in
+current, so recovery is decided on what each board **may actually draw**.
+
+Current has two parts. **Standing current**, 1 mA per LED whether lit or
+not, is always reserved: 0.518 A for 1A, 0.518 A for 1B, 0.280 A for rack 2,
+1.316 A together. A report of an all-dark picture does not show that the LED
+rail is off (the relay stays on 2 s after dark, and a board may have no
+relay), so 0.0.48 never releases it, with or without a relay. **Illumination
+current** is the rest; all dark is 0. For each board the integration keeps
+the lowest and highest illumination over every state the board may be in
 (observed, outstanding, or anything at all while unknown, which includes
 dark). A command taking a board to new states is admitted when either
 
-* the worst case fits: the other boards' highs plus the larger of this
-  board's old and new highs is within budget (until confirmed, the board may
-  still show its old states), or
-* it is a provable decrease: its new states cost no more than the cheapest
-  state the board may be in now, so whatever it actually shows, nothing
-  rises.
+* the worst case fits: all standing current, plus the other boards'
+  illumination highs, plus the larger of this board's old and new highs, is
+  within budget (until confirmed, the board may still show its old states),
+  or
+* it is a provable decrease in illumination: its new states light no more
+  than the dimmest state the board may be in now, so whatever it actually
+  shows, nothing rises.
 
-Example: 1A and 1B may draw 6 A each, rack 2 is unknown (0-5.25 A). Rack
-2's desired 4 A picture could make 16 A: refused, although its reservation
-would fall from 5.25 A to 4 A. The universal recovery step for an unknown
-board under automatic control is an **all-dark** `paint_v2` (replace true,
-current levels): it costs nothing, so it is always a provable decrease. Once
-the board confirms dark, its range is 0-0 and the desired picture is
-admitted by the worst-case rule as soon as it fits. A board under Manual
+Example: 1A and 1B may light 6 A each; rack 2 is unknown (0-4.97 A
+illumination, its 5.25 A maximum less 0.28 A standing). Rack 2's desired 4 A
+picture could make 1.316 + 12 + 4.97 A: refused, although its reservation
+would fall. The universal recovery step for an unknown board under automatic
+control is an **all-dark** `paint_v2` (replace true, current levels): it
+lights nothing, so it is always a provable decrease. Once the board confirms
+dark its illumination range is 0-0 (its 0.28 A standing current stays
+reserved) and the desired picture is admitted as soon as 1.316 A plus every
+illumination high fits: not while 1A and 1B may light 12 A together. A board under Manual
 control is not reset (dark would end Manual): it keeps its maximum until its
-own report and the Manual rules settle it. (`admissible` in the reference
-model.)
+own report and the Manual rules settle it. (`admissible` and `reserved_total` in the
+reference model.)
 
 ### 8.3 Older firmware
 
@@ -403,7 +439,9 @@ covers the acceptance table, a late brightness change, levels under a
 locator, same-number retries, a retry of a lost locate, boot targeting and
 reboot, bad commands, Manual control, legacy actions, probes (and a probe
 after a reboot), a finite locator kept across later commands, and a rack 1
-lower half.
+lower half; the common scenarios run on all three geometries (rack 2, 1A,
+1B), with the bin grammar, each rack's last valid bin and the first bins past
+its edges, and a locator on the other half of rack 1.
 `run_scenarios` in the reference model reproduces it in
 `tests/test_board_protocol.py`, and every board's `take_v2` (the C++ each
 sequenced action decides with, lifted from the node YAML) reproduces it in

@@ -193,6 +193,38 @@ LEGACY_ACTIONS = frozenset(
 )
 
 
+def parse_bin(text: str) -> tuple[int, int] | None:
+    """(row, column index) of a bin id, or None: the boards' parse_bin_id.
+
+    Spaces or tabs, then one letter (either case), then ASCII digits with
+    spaces, tabs, '-' or '_' anywhere among them: "A2", "a-2", "A 02" and
+    " c_0_5" all parse. The number is 1-999. Anything else is refused,
+    never raised.
+    """
+    i = 0
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if i >= len(text):
+        return None
+    letter = text[i]
+    if "a" <= letter <= "z":
+        letter = chr(ord(letter) - 32)
+    if not "A" <= letter <= "Z":
+        return None
+    number, any_digit = 0, False
+    for ch in text[i + 1 :]:
+        if "0" <= ch <= "9":
+            if number > 99:
+                return None
+            number = number * 10 + ord(ch) - ord("0")
+            any_digit = True
+        elif ch not in " \t-_":
+            return None
+    if not any_digit or number < 1:
+        return None
+    return (ord(letter) - ord("A"), number - 1)
+
+
 def _seq_ok(seq: int) -> bool:
     return 1 <= seq <= MAX_SEQ
 
@@ -296,13 +328,10 @@ class BoardModel:
 
     def _bin(self, bin_id: str) -> str | None:
         """The canonical id of a bin on this rack (C5, N13), or None."""
-        text = bin_id.strip().upper()
-        if len(text) < 2 or not "A" <= text[0] <= "Z" or not text[1:].isdigit():
+        parsed = parse_bin(bin_id)
+        if parsed is None or parsed[0] >= self.rack_rows or parsed[1] >= self.cols:
             return None
-        row, col = ord(text[0]) - ord("A"), int(text[1:])
-        if row >= self.rack_rows or not 1 <= col <= self.cols:
-            return None
-        return f"{text[0]}{col}"
+        return f"{chr(ord('A') + parsed[0])}{parsed[1] + 1}"
 
     def _content_ok(self, command: Command) -> bool:
         if isinstance(command, Paint):
@@ -493,8 +522,10 @@ def reachable_pictures(
         if isinstance(command, (Paint, Locate)):
             grids.add(command.grid.upper())
         if isinstance(command, Locate):
-            text = command.bin.strip().upper()
-            canonical = f"{text[0]}{int(text[1:])}"
+            parsed = parse_bin(command.bin)
+            if parsed is None:
+                continue  # refused by the board: shows nothing new
+            canonical = f"{chr(ord('A') + parsed[0])}{parsed[1] + 1}"
             locators.add((canonical, locate_colour(command.colour, locate_default), command.pseq))
     return {(grid, locator) for grid in grids for locator in locators}
 
@@ -616,61 +647,152 @@ class SequenceAllocator:
 # --- Reports ---------------------------------------------------------------
 
 
+#: A challenge is sent this often until answered, this many times per nonce;
+#: then a fresh nonce after a back-off that doubles up to PROBE_BACKOFF_MAX.
+PROBE_INTERVAL = 5.0
+PROBE_SENDS = 3
+PROBE_BACKOFF_FIRST = 10.0
+PROBE_BACKOFF_MAX = 60.0
+
+
+@dataclass
+class Challenge:
+    """One outstanding question to one boot, and when to ask it again."""
+
+    boot: int
+    nonce: int
+    next_at: float
+    sends: int = 0
+    backoff: float = PROBE_BACKOFF_FIRST
+
+
+@dataclass
+class Candidate:
+    """A boot not yet established: the newest report seen from it (so an
+    echo can never roll observation back) and the challenge it must echo."""
+
+    challenge: Challenge
+    highest_counter: int
+    latest: Report
+
+
 class ReportTracker:
     """Which reports to believe.
 
     Per board: the established boot session (its newest report), one
-    candidate boot with the challenge sent to it, and the boots left behind.
-    A boot id alone proves nothing about time - ids are random - so a boot not
-    yet established, even the first after a Home Assistant restart, is only a
-    candidate: the board counts as unknown (reserved at its maximum) and the
-    established session's outstanding commands stay reserved. The candidate
-    is established only by a report from that boot echoing the challenge sent
-    to it (``probe_v2``), which no delayed report can hold.
+    candidate boot, and the boots left behind. A boot id alone proves nothing
+    about time - ids are random - so a boot not yet established, even the
+    first after a Home Assistant restart, is only a candidate: the board
+    counts as unknown (reserved at its maximum) and the established session's
+    outstanding commands stay reserved. Three rules hold:
+
+    * Monotonic observation: per boot, a report whose counter is not above
+      the highest seen from that boot is never believed, an echo included.
+      The candidate is established by its newest report, and only if that
+      report echoes the current challenge; an overtaken echo earns a fresh
+      challenge instead.
+    * Eventual recovery: while a candidate waits, the established boot is
+      challenged too; its fresh answer (a challenge issued after the
+      candidate appeared) clears the candidate without retiring it.
+    * Conservative uncertainty: nothing here ever expires. Challenges are
+      resent at a bounded rate (``probes_due``) for as long as the question
+      stands; a timeout alone never releases anything.
     """
 
     def __init__(self, retired: int = 8, nonce: Callable[[], int] | None = None) -> None:
         self._current: dict[str, Report] = {}
-        self._candidate: dict[str, tuple[int, int]] = {}
+        self._candidate: dict[str, Candidate] = {}
+        self._recheck: dict[str, Challenge] = {}
         self._retired: dict[str, deque[int]] = {}
         self._keep = retired
         self._nonce = nonce or (lambda: secrets.randbelow(MAX_SEQ) + 1)
+        self._used: set[int] = set()
+
+    def _fresh(self) -> int:
+        while True:
+            value = self._nonce()
+            if value not in self._used:
+                self._used.add(value)
+                return value
 
     def current(self, board: str) -> Report | None:
         return self._current.get(board)
 
     def candidate(self, board: str) -> tuple[int, int] | None:
-        """(boot, challenge) to probe, while a candidate awaits its echo."""
-        return self._candidate.get(board)
+        """(boot, challenge) the candidate must echo, while one waits."""
+        cand = self._candidate.get(board)
+        return (cand.challenge.boot, cand.challenge.nonce) if cand else None
 
-    def observe(self, board: str, report: Report) -> str:
-        """accepted (established boot, newer counter), stale (established
-        boot, counter not newer), retired (a boot this board has left),
-        candidate (an unestablished boot: probe it, reserve the maximum) or
-        adopted (the candidate echoed its challenge: now established, the
-        previous boot retired)."""
+    def recheck(self, board: str) -> tuple[int, int] | None:
+        """(boot, challenge) put to the established boot while a candidate
+        waits; its answer clears the candidate."""
+        chal = self._recheck.get(board)
+        return (chal.boot, chal.nonce) if chal else None
+
+    def probes_due(self, board: str, now: float) -> list[tuple[int, int]]:
+        """The probe_v2 calls to send now, (boot, nonce) each; records them."""
+        out = []
+        cand = self._candidate.get(board)
+        for chal in (cand.challenge if cand else None, self._recheck.get(board)):
+            if chal is None or now < chal.next_at:
+                continue
+            if chal.sends >= PROBE_SENDS:
+                # unanswered three times: perhaps an echo was overwritten by a
+                # delayed probe, so the next round asks with a fresh nonce
+                chal.nonce = self._fresh()
+                chal.sends = 0
+            out.append((chal.boot, chal.nonce))
+            chal.sends += 1
+            if chal.sends < PROBE_SENDS:
+                chal.next_at = now + PROBE_INTERVAL
+            else:
+                chal.next_at = now + chal.backoff
+                chal.backoff = min(chal.backoff * 2, PROBE_BACKOFF_MAX)
+        return out
+
+    def observe(self, board: str, report: Report, now: float = 0.0) -> str:
+        """accepted (established boot, newer counter), confirmed (that, and it
+        answered the recheck: the candidate is cleared), stale (counter not
+        above the highest seen from its boot), retired (a boot this board has
+        left), candidate (an unestablished boot: probe it, reserve the
+        maximum) or adopted (the candidate's newest report echoed its
+        challenge: now established, the previous boot retired)."""
         retired = self._retired.setdefault(board, deque(maxlen=self._keep))
         current = self._current.get(board)
         if current is not None and report.boot == current.boot:
             if report.counter <= current.counter:
                 return "stale"
             self._current[board] = report
+            chal = self._recheck.get(board)
+            if chal is not None and report.probe == chal.nonce:
+                self._candidate.pop(board, None)
+                del self._recheck[board]
+                return "confirmed"
             return "accepted"
         if report.boot in retired:
             return "retired"
-        pending = self._candidate.get(board)
-        if pending is not None and pending[0] == report.boot:
-            if report.probe == pending[1]:
-                if current is not None:
-                    retired.append(current.boot)
-                self._current[board] = report
-                del self._candidate[board]
-                return "adopted"
-            return "candidate"
-        challenge = self._nonce()
-        while pending is not None and challenge == pending[1]:
-            challenge = self._nonce()
-        self._candidate[board] = (report.boot, challenge)
+        cand = self._candidate.get(board)
+        if cand is not None and cand.challenge.boot == report.boot:
+            if report.counter <= cand.highest_counter:
+                if report.probe == cand.challenge.nonce:
+                    # answered, but overtaken by a newer report: ask again
+                    cand.challenge = Challenge(report.boot, self._fresh(), now)
+                return "candidate"
+            cand.highest_counter = report.counter
+            cand.latest = report
+            if report.probe != cand.challenge.nonce:
+                return "candidate"
+            if current is not None:
+                retired.append(current.boot)
+            self._current[board] = report
+            del self._candidate[board]
+            self._recheck.pop(board, None)
+            return "adopted"
+        self._candidate[board] = Candidate(
+            Challenge(report.boot, self._fresh(), now), report.counter, report
+        )
+        if current is not None:
+            self._recheck[board] = Challenge(current.boot, self._fresh(), now)
         return "candidate"
 
 
@@ -731,15 +853,33 @@ def confirm(expected: Expected, report: Report) -> Confirmation:
 
 @dataclass(frozen=True)
 class Range:
-    """What a board may be drawing, amps: lowest and highest over every state
-    it may be in (observed, outstanding, unknown)."""
+    """The illumination current a board may be drawing, amps, on top of its
+    standing current: lowest and highest over every state it may be in
+    (observed, outstanding, unknown). All dark is 0."""
 
     low: float
     high: float
 
 
-def admissible(budget: float, prior: dict[str, Range], board: str, new: Range) -> bool:
+def reserved_total(ranges: dict[str, Range], standing: dict[str, float]) -> float:
+    """Every board's standing current plus the highest illumination each
+    may draw: what the boards may draw in all."""
+    return sum(standing.values()) + sum(r.high for r in ranges.values())
+
+
+def admissible(
+    budget: float,
+    prior: dict[str, Range],
+    board: str,
+    new: Range,
+    standing: dict[str, float],
+) -> bool:
     """Whether a command taking ``board`` to states costing ``new`` may go.
+
+    Ranges are illumination current only. ``standing`` (1 mA per LED, per
+    board) is always counted on top: a report of an all-dark picture does
+    not show the LED rail is off - the relay stays on 2 s after dark, and a
+    board may have no relay at all - so 0.0.48 never releases it.
 
     Within budget on the worst case: until it is confirmed the board may show
     its old states or the new, so the total of highs with ``board`` at
@@ -750,7 +890,7 @@ def admissible(budget: float, prior: dict[str, Range], board: str, new: Range) -
     """
     others = sum(r.high for name, r in prior.items() if name != board)
     old = prior.get(board, Range(0.0, 0.0))
-    if others + max(old.high, new.high) <= budget + 1e-9:
+    if sum(standing.values()) + others + max(old.high, new.high) <= budget + 1e-9:
         return True
     return new.high <= old.low + 1e-9
 
@@ -892,6 +1032,8 @@ __all__ = [
     "Probe",
     "Range",
     "admissible",
+    "parse_bin",
+    "reserved_total",
     "retry_command",
     "MAX_SEQ",
     "PROTOCOL",

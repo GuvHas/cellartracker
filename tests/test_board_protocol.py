@@ -48,8 +48,10 @@ from cellar_tracker.board_protocol import (
     Verdict,
     admissible,
     confirm,
+    parse_bin,
     reachable_levels,
     reachable_pictures,
+    reserved_total,
     retry_command,
     run_scenarios,
 )
@@ -557,6 +559,105 @@ def test_a_probe_echo_from_another_boot_adopts_nothing():
     assert tracker.current("rack2") is None
 
 
+def test_a_delayed_matching_echo_never_rolls_back_what_was_seen():
+    """Boot 4 answers challenge 111 at s1, but that report is delayed past
+    a newer one (s3, a picture taken, echo 110). The late s1 establishes
+    nothing; a fresh challenge goes out and the board stays at maximum."""
+    tracker = ReportTracker(nonce=Nonces())
+    board = rack2()
+    assert tracker.observe("rack2", _report(board)) == "candidate"
+    _boot, nonce = tracker.candidate("rack2")
+    board.accept(Probe(boot=BOOT, nonce=nonce))
+    late = _report(board)  # s1, echoes the challenge: delayed
+    board.accept(Probe(boot=BOOT, nonce=nonce - 1))
+    board.accept(paint(1, 1))
+    assert tracker.observe("rack2", _report(board)) == "candidate"  # s3 first
+    assert tracker.observe("rack2", late) == "candidate"
+    assert tracker.current("rack2") is None
+    _boot, fresh = tracker.candidate("rack2")
+    assert fresh != nonce, "a fresh challenge replaces the overtaken one"
+    board.accept(Probe(boot=BOOT, nonce=fresh))
+    assert tracker.observe("rack2", _report(board)) == "adopted"
+    assert (tracker.current("rack2").counter, tracker.current("rack2").pseq) == (4, 1)
+
+
+def test_a_stale_candidate_is_cleared_once_the_running_boot_answers():
+    """A delayed report from boot 2 must not hold boot 3 at maximum for
+    ever: boot 3 is challenged too, and its fresh answer clears boot 2."""
+    stale = _report(rack2(boot=OTHER_BOOT))
+    board = rack2()
+    tracker = ReportTracker(nonce=Nonces())
+    _adopt(tracker, board)
+    assert tracker.observe("rack2", stale) == "candidate"
+    challenge = tracker.recheck("rack2")
+    assert challenge is not None and challenge[0] == BOOT
+    board.accept(paint(1, 1))
+    assert tracker.observe("rack2", _report(board)) == "accepted"
+    assert tracker.candidate("rack2") is not None, "a plain report proves nothing"
+    board.accept(Probe(boot=OTHER_BOOT, nonce=tracker.candidate("rack2")[1]))
+    assert tracker.observe("rack2", _report(board)) == "accepted"
+    assert tracker.candidate("rack2") is not None, "a refusal proves nothing"
+    board.accept(Probe(boot=BOOT, nonce=challenge[1]))
+    assert tracker.observe("rack2", _report(board)) == "confirmed"
+    assert tracker.candidate("rack2") is None and tracker.recheck("rack2") is None
+    assert tracker.current("rack2").boot == BOOT
+    # boot 2 was not retired: if it really comes up later, it can be adopted
+    assert tracker.observe("rack2", stale) == "candidate"
+
+
+def test_a_new_candidate_during_a_recheck_needs_a_newer_answer():
+    """The running boot answering a challenge sent before another candidate
+    appeared says nothing about that candidate."""
+    board = rack2()
+    tracker = ReportTracker(nonce=Nonces())
+    _adopt(tracker, board)
+    tracker.observe("rack2", _report(rack2(boot=OTHER_BOOT)))
+    first = tracker.recheck("rack2")
+    third_boot = 0x00C0FFEE
+    tracker.observe("rack2", _report(rack2(boot=third_boot)))
+    second = tracker.recheck("rack2")
+    assert second[1] != first[1]
+    board.accept(Probe(boot=BOOT, nonce=first[1]))
+    assert tracker.observe("rack2", _report(board)) == "accepted"
+    assert tracker.candidate("rack2")[0] == third_boot
+    board.accept(Probe(boot=BOOT, nonce=second[1]))
+    assert tracker.observe("rack2", _report(board)) == "confirmed"
+    assert tracker.candidate("rack2") is None
+
+
+def test_lost_probes_are_resent_at_a_bounded_rate():
+    """A challenge is resent every 5 s, three sends per nonce, then a fresh
+    nonce after a back-off doubling to at most 60 s, for as long as the
+    question stands. The candidate never simply times out."""
+    tracker = ReportTracker(nonce=Nonces())
+    tracker.observe("rack2", _report(rack2()), now=0.0)
+    sent = []
+    t = 0.0
+    while t <= 600:
+        sent += [(t, *probe) for probe in tracker.probes_due("rack2", t)]
+        t += 1.0
+    times = [x[0] for x in sent]
+    assert times[:3] == [0.0, 5.0, 10.0]
+    assert all(b - a >= 5.0 for a, b in zip(times, times[1:], strict=False))
+    assert max(b - a for a, b in zip(times, times[1:], strict=False)) <= 60.0
+    nonces = [x[2] for x in sent]
+    assert len(set(nonces[:3])) == 1 and nonces[3] != nonces[0]
+    assert all(nonces.count(n) <= 3 for n in set(nonces))
+    assert tracker.candidate("rack2") is not None
+    # the newest challenge is what an echo must carry
+    assert tracker.candidate("rack2")[1] == nonces[-1]
+
+
+def test_no_probe_is_due_once_answered():
+    tracker = ReportTracker(nonce=Nonces())
+    board = rack2()
+    tracker.observe("rack2", _report(board), now=0.0)
+    ((boot, nonce),) = tracker.probes_due("rack2", 0.0)
+    board.accept(Probe(boot=boot, nonce=nonce))
+    assert tracker.observe("rack2", _report(board), now=1.0) == "adopted"
+    assert tracker.probes_due("rack2", 100.0) == []
+
+
 def test_a_probe_changes_nothing_but_the_echo():
     board = rack2()
     board.accept(locate(1, 1, seconds=60))
@@ -723,29 +824,107 @@ def test_a_bad_legacy_action_changes_nothing_and_counts_nothing():
 # --- Recovery from over budget ----------------------------------------------
 
 
+STANDING = {"1a": 0.518, "1b": 0.518, "rack2": 0.280}  # 1 mA per LED, always
+
+
 def test_an_unknown_board_may_not_be_lit_while_others_could_use_the_budget():
-    """1A and 1B may draw 6 A each; rack 2 is unknown (0-5.25 A). Its
-    desired 4 A picture could take the cellar to 16 A: refused, although its
-    reservation would fall. An all-dark replacement cannot increase anything
-    and is admitted; once confirmed dark, the picture fits."""
-    prior = {"1a": Range(6.0, 6.0), "1b": Range(6.0, 6.0), "rack2": Range(0.0, 5.25)}
-    assert not admissible(14.0, prior, "rack2", Range(4.0, 4.0))
-    assert admissible(14.0, prior, "rack2", Range(0.0, 0.0))
-    confirmed = {**prior, "rack2": Range(0.0, 0.0)}
-    assert not admissible(14.0, confirmed, "rack2", Range(4.0, 4.0)), "12 + 4 > 14 still"
-    assert admissible(14.0, {**confirmed, "1a": Range(4.0, 4.0)}, "rack2", Range(4.0, 4.0))
+    """Ranges are illumination current; every board's standing current is
+    always counted on top. 1A and 1B may light 6 A each; rack 2 is unknown.
+    Its 4 A picture could take the cellar over 14 A: refused, although its
+    reservation would fall. All dark lights nothing and is admitted."""
+    prior = {"1a": Range(6.0, 6.0), "1b": Range(6.0, 6.0), "rack2": Range(0.0, 4.97)}
+    assert not admissible(14.0, prior, "rack2", Range(4.0, 4.0), STANDING)
+    assert admissible(14.0, prior, "rack2", Range(0.0, 0.0), STANDING)
+    dark = {**prior, "rack2": Range(0.0, 0.0)}
+    assert not admissible(14.0, dark, "rack2", Range(4.0, 4.0), STANDING), "1.316 + 12 + 4"
+    assert not admissible(14.0, {**dark, "1a": Range(4.0, 4.0)}, "rack2", Range(4.0, 4.0), STANDING)
+    assert admissible(14.0, {**dark, "1a": Range(2.0, 2.0)}, "rack2", Range(4.0, 4.0), STANDING)
+
+
+@pytest.mark.parametrize("relay_fitted", [True, False])
+def test_a_confirmed_dark_board_keeps_its_standing_current(relay_fitted):
+    """A Display state report of an all-dark picture does not show the rail
+    is off (the relay stays on 2 s after dark, and may not be fitted at all),
+    so 0.0.48 always reserves the 1 mA per LED."""
+    dark = {"1a": Range(0.0, 0.0), "1b": Range(0.0, 0.0), "rack2": Range(0.0, 0.0)}
+    assert reserved_total(dark, STANDING) == pytest.approx(1.316)
+
+
+def test_standing_current_counts_against_the_budget():
+    prior = {"1a": Range(6.0, 6.0), "1b": Range(6.0, 6.0), "rack2": Range(0.0, 0.0)}
+    assert admissible(14.0, prior, "rack2", Range(0.6, 0.6), STANDING)  # 13.916
+    assert not admissible(14.0, prior, "rack2", Range(0.8, 0.8), STANDING)  # 14.116
 
 
 def test_within_budget_a_command_is_admitted_on_its_worst_case():
-    prior = {"1a": Range(1.0, 2.0), "rack2": Range(0.0, 5.25)}
-    assert admissible(14.0, prior, "rack2", Range(3.0, 3.0))  # 2 + 5.25 worst case
+    prior = {"1a": Range(1.0, 2.0), "rack2": Range(0.0, 4.97)}
+    assert admissible(14.0, prior, "rack2", Range(3.0, 3.0), STANDING)
 
 
 def test_over_budget_only_a_provable_decrease_is_admitted():
-    prior = {"1a": Range(9.1, 9.1), "1b": Range(9.1, 9.1), "rack2": Range(2.0, 5.25)}
-    assert admissible(14.0, prior, "1a", Range(0.0, 0.0))
-    assert admissible(14.0, prior, "rack2", Range(1.0, 2.0))
-    assert not admissible(14.0, prior, "rack2", Range(1.0, 2.5))
+    prior = {"1a": Range(8.58, 8.58), "1b": Range(8.58, 8.58), "rack2": Range(2.0, 4.97)}
+    assert admissible(14.0, prior, "1a", Range(0.0, 0.0), STANDING)
+    assert admissible(14.0, prior, "rack2", Range(1.0, 2.0), STANDING)
+    assert not admissible(14.0, prior, "rack2", Range(1.0, 2.5), STANDING)
+
+
+# --- One bin grammar --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("A1", (0, 0)),
+        ("a1", (0, 0)),
+        ("A01", (0, 0)),
+        ("A-1", (0, 0)),
+        ("A_1", (0, 0)),
+        ("A 1", (0, 0)),
+        ("  b-0-2_", (1, 1)),
+        ("\tC5", (2, 4)),
+        ("N 1 3", (13, 12)),
+        ("Z999", (25, 998)),
+    ],
+)
+def test_the_bin_grammar_matches_the_boards_parse_bin_id(text, want):
+    assert parse_bin(text) == want
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "A",
+        "1A",
+        "A0",
+        "A000",
+        "A1000",
+        "A1x",
+        "A+1",
+        "A.1",
+        "AA1",
+        "A²",
+        "A١",
+        "Å1",
+        "-A1",
+        "A\x001",
+    ],
+)
+def test_a_malformed_bin_is_refused_never_raised(text):
+    assert parse_bin(text) is None
+    board = rack2()
+    assert board.accept(locate(1, 1, bin_id=text)) == Verdict.REFUSED
+
+
+def test_the_reservation_canonicalises_bins_like_the_board():
+    start = rack2()
+    start.accept(paint(1, 1))
+    pictures = reachable_pictures(
+        start.held_picture(), [locate(2, 1, bin_id=" c-0-5")], LOCATE_DEFAULT
+    )
+    board = start.copy()
+    board.accept(locate(2, 1, bin_id=" c-0-5"))
+    assert board.held_picture() in pictures
 
 
 # --- Retries per channel ----------------------------------------------------
@@ -785,6 +964,14 @@ def test_a_locator_whose_hold_ended_is_never_resent():
 
 
 # --- The shared scenarios ---------------------------------------------------
+
+
+def test_the_scenarios_cover_every_board_geometry():
+    boards = [line.split("\t")[1:3] for line in VECTORS.read_text().splitlines()
+              if line.startswith("board\t")]  # fmt: skip
+    assert boards.count(["Rack 1", "0.7.14.13"]) >= 16
+    assert boards.count(["Rack 1", "7.7.14.13"]) >= 16
+    assert boards.count(["Rack 2", "0.7.7.7"]) >= 16
 
 
 def test_the_scenarios_file_runs_exactly():
