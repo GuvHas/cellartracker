@@ -648,28 +648,60 @@ def test_lost_probes_are_resent_at_a_bounded_rate():
     assert tracker.candidate("rack2")[1] == nonces[-1]
 
 
-def test_the_challenge_history_stays_bounded():
-    """Fresh challenges never repeat a recent one, and the tracker does not
-    remember every nonce it ever issued."""
-    tracker = ReportTracker(nonce=Nonces())
+def test_challenges_never_repeat_and_memory_stays_bounded():
+    """The default challenges count up from a random start: none is issued
+    twice in 2^31 challenges, and nothing is remembered to ensure it."""
+    tracker = ReportTracker()
     tracker.observe("rack2", _report(rack2()), now=0.0)
+    seen = []
     t = 0.0
-    while t < 100_000:
+    while t < 2_000_000:
+        seen += [nonce for _boot, nonce in tracker.probes_due("rack2", t)]
+        t += 5.0
+    issued = {n for n in seen}
+    assert len(issued) > 10_000
+    assert all(seen.count(n) <= 3 for n in list(issued)[:200])
+    for value in vars(tracker).values():
+        if isinstance(value, (dict, set, list)):
+            assert len(value) <= 1, "per-board state only"
+
+
+def test_a_delayed_echo_of_a_long_retired_challenge_satisfies_nothing():
+    tracker = ReportTracker()
+    board = rack2()
+    tracker.observe("rack2", _report(board), now=0.0)
+    _boot, first = tracker.candidate("rack2")
+    board.accept(Probe(boot=BOOT, nonce=first))
+    delayed = _report(board)  # answers the first challenge, held up
+    t = 0.0
+    while t < 100_000:  # hundreds of fresh challenges later
         tracker.probes_due("rack2", t)
         t += 5.0
-    assert tracker.remembered_nonces <= 256
-    assert tracker.candidate("rack2") is not None
+    assert tracker.candidate("rack2")[1] != first
+    assert tracker.observe("rack2", delayed, now=t) == "candidate"
+    assert tracker.current("rack2") is None
 
 
-def test_a_fresh_challenge_skips_recent_ones():
-    values = iter([5, 5, 5, 6, 5, 7])
+def test_an_outstanding_challenge_is_never_reissued():
+    values = iter([10, 10, 10, 11])
     tracker = ReportTracker(nonce=lambda: next(values))
-    tracker.observe("rack2", _report(rack2()))
-    assert tracker.candidate("rack2")[1] == 5
+    tracker.observe("rack2", _report(rack2()), now=0.0)
+    assert tracker.candidate("rack2")[1] == 10
+    for t in (0.0, 5.0, 10.0, 20.0):  # the fourth send rotates the nonce
+        tracker.probes_due("rack2", t)
+    assert tracker.candidate("rack2")[1] == 11
+
+
+def test_candidate_and_recheck_challenges_are_distinct():
+    values = iter([1, 20, 20, 21])
+    tracker = ReportTracker(nonce=lambda: next(values))
+    board = rack2()
+    tracker.observe("rack2", _report(board))
+    board.accept(Probe(boot=BOOT, nonce=1))
+    assert tracker.observe("rack2", _report(board)) == "adopted"
     tracker.observe("rack2", _report(rack2(boot=OTHER_BOOT)))
-    assert tracker.candidate("rack2")[1] == 6
-    tracker.observe("rack2", _report(rack2(boot=0x00C0FFEE)))
-    assert tracker.candidate("rack2")[1] == 7
+    assert tracker.candidate("rack2")[1] == 20
+    assert tracker.recheck("rack2")[1] == 21
 
 
 def test_no_probe_is_due_once_answered():

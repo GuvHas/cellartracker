@@ -653,8 +653,6 @@ PROBE_INTERVAL = 5.0
 PROBE_SENDS = 3
 PROBE_BACKOFF_FIRST = 10.0
 PROBE_BACKOFF_MAX = 60.0
-#: How many recent challenges a fresh one must differ from.
-NONCE_MEMORY = 256
 
 
 @dataclass
@@ -707,21 +705,33 @@ class ReportTracker:
         self._recheck: dict[str, Challenge] = {}
         self._retired: dict[str, deque[int]] = {}
         self._keep = retired
-        self._nonce = nonce or (lambda: secrets.randbelow(MAX_SEQ) + 1)
-        # The last NONCE_MEMORY challenges issued: a fresh one never repeats
-        # one whose echo could still be in flight. Bounded, so a board left
-        # unresolved for months costs no memory.
-        self._recent: deque[int] = deque(maxlen=NONCE_MEMORY)
+        # Challenges count up from a random start (1..MAX_SEQ, wrapping), so
+        # none repeats within 2^31 challenges and a delayed echo of an old
+        # one can never answer a newer one - with no history kept, so memory
+        # does not grow with uptime or retries. ``nonce`` replaces the
+        # counter in tests; either way an outstanding challenge is skipped.
+        if nonce is None:
+            start = secrets.randbelow(MAX_SEQ) + 1
+            self._counter = start
 
-    @property
-    def remembered_nonces(self) -> int:
-        return len(self._recent)
+            def counting() -> int:
+                value = self._counter
+                self._counter = value % MAX_SEQ + 1
+                return value
+
+            nonce = counting
+        self._nonce = nonce
+
+    def _outstanding(self) -> set[int]:
+        out = {c.challenge.nonce for c in self._candidate.values()}
+        out |= {c.nonce for c in self._recheck.values()}
+        return out
 
     def _fresh(self) -> int:
+        taken = self._outstanding()
         while True:
             value = self._nonce()
-            if value not in self._recent:
-                self._recent.append(value)
+            if value not in taken:
                 return value
 
     def current(self, board: str) -> Report | None:

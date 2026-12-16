@@ -233,8 +233,11 @@ So a boot is **established** only by a fresh, correlated answer:
    a back-off of 10 s doubling to at most 60 s, for as long as the question
    stands. Until it is answered the board stays at its maximum; a timeout
    alone never releases anything, and a board that stays unresolved is
-   reported (Repairs) rather than guessed. A fresh nonce differs from the
-   last 256 issued; older ones are forgotten, so memory stays bounded.
+   reported (Repairs) rather than guessed. Challenges count up from a
+   random start (1-2147483647, wrapping), skipping any still outstanding: none
+   repeats within 2^31 challenges, the candidate's and the recheck's always
+   differ, a delayed echo of an old challenge never answers a newer one, and
+   no history is kept, so memory does not grow with uptime or retries.
 
 This holds for the very first report after a Home Assistant restart too. The
 integration sends sequenced commands only to an established boot. The
