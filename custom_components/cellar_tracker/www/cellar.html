@@ -1858,6 +1858,9 @@
     let locatedButton = null;
     let mapCells = [];
     let mapGrids = {};
+    // Where each rack was scrolled to, by location. Kept while the list is
+    // shown, so a trip to the list and back finds the same columns.
+    const mapScroll = {};
 
     // Mark the located bin on the map as it stands, in words too. On a
     // zoomed map, a bin newly located on a rack is scrolled into view, once:
@@ -1893,6 +1896,13 @@
     function renderMap() {
         const map = document.getElementById('rack-map');
         if (!map) return;
+        // Noted before anything changes: a hidden rack reads as scrolled to
+        // the start.
+        if (!map.hidden) {
+            Object.keys(mapGrids).forEach((location) => {
+                mapScroll[location] = mapGrids[location].scrollLeft;
+            });
+        }
         map.hidden = !mapOpen || rackShapes.length === 0;
         const tools = document.getElementById('map-tools');
         if (tools) tools.hidden = map.hidden;
@@ -1904,12 +1914,6 @@
             return;
         }
         renderMapTools();
-        // Where each rack was scrolled to, so a redraw - a filter, a search,
-        // a tapped bin - leaves you looking at the same columns.
-        const scrolled = {};
-        Object.keys(mapGrids).forEach((location) => {
-            scrolled[location] = mapGrids[location].scrollLeft;
-        });
         mapCells = [];
         mapGrids = {};
         const filtered = view.filter !== 'all' || String(view.term || '').trim() !== '';
@@ -1924,9 +1928,11 @@
         drawn.forEach((shape) => fragment.appendChild(buildRack(shape, shown, widest)));
         fragment.appendChild(buildLegend());
         map.replaceChildren(fragment);
+        // A redraw - a filter, a search, a tapped bin, the way back from the
+        // list - leaves you looking at the same columns.
         Object.keys(mapGrids).forEach((location) => {
-            if (typeof scrolled[location] === 'number') {
-                mapGrids[location].scrollLeft = scrolled[location];
+            if (typeof mapScroll[location] === 'number') {
+                mapGrids[location].scrollLeft = mapScroll[location];
             }
         });
         markLocated();

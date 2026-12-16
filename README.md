@@ -405,7 +405,7 @@ way they go dark on the rack. Places that are not bins are hatched. Tap a bin to
 under it and, with lighting linked, light it; an empty bin lights too, which is a quick way to find
 the space for a bottle you are putting away. **Zoom** makes every bin a thumb wide and lets the rack
 scroll sideways (a phone starts zoomed), and the rack buttons show one rack at a time. A zoomed
-rack keeps its place when the list changes, and scrolls to a newly located bin, on whichever rack
+rack keeps its place when the list changes or you go to the list and back, and scrolls to a newly located bin, on whichever rack
 the newest locate is. The page remembers the view, the rack and the zoom on each device.
 
 The page follows your Home Assistant light/dark theme (or the system's, opened on its own),
