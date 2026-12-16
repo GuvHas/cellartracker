@@ -117,7 +117,7 @@ class BoardModel:
 class Cellar:
     """The integration, its grid sensor, the paint automation and two boards."""
 
-    def __init__(self, *, idle_off: int = 0):
+    def __init__(self, *, idle_off: int = 0, power: bool = False):
         self.world = World()
         self.boards = {node: BoardModel() for node in NODES}
         coordinator = FakeCoordinator(
@@ -141,6 +141,11 @@ class Cellar:
             },
         )
         self._seen = 0
+        if power:
+            # The shared power budget, which sends every automatic paint.
+            from cellar_tracker.rack_power import async_setup_rack_power
+
+            async_setup_rack_power(self.hass, coordinator)
         self.publish()
 
     @property
@@ -201,16 +206,19 @@ class Cellar:
         await self.automation.settle()
 
 
-def scenario(steps):
+def scenario(steps, *, power: bool = False):
     import types
 
+    import cellar_tracker.rack_power as rack_power
     import cellar_tracker.services as services
 
-    cellar = Cellar()
+    cellar = Cellar(power=power)
     real = services.dt_util
+    real_power = rack_power.dt_util
     # The integration's clock is the world's, so a locator's "until" and the
     # automation's "now" agree.
     services.dt_util = types.SimpleNamespace(utcnow=cellar.world.utcnow)
+    rack_power.dt_util = services.dt_util
 
     async def go():
         await steps(cellar)
@@ -221,6 +229,7 @@ def scenario(steps):
         return asyncio.run(go())
     finally:
         services.dt_util = real
+        rack_power.dt_util = real_power
 
 
 # =============================================================================
@@ -436,7 +445,7 @@ def manual_switch(c: Cellar):
     return switch
 
 
-def manual_scenario(steps):
+def manual_scenario(steps, *, power: bool = False):
     def wrapped(c: Cellar):
         async def go():
             c.switch = manual_switch(c)
@@ -447,7 +456,7 @@ def manual_scenario(steps):
 
         return go()
 
-    return scenario(wrapped)
+    return scenario(wrapped, power=power)
 
 
 def test_turning_manual_control_on_tells_every_board_and_sends_no_picture():
@@ -685,3 +694,118 @@ def test_lights_that_do_not_line_up_with_the_nodes_repaint_every_board():
     c = scenario(steps)
     assert "replace_rack" in c.boards["winerack1aled"].log[c.before :]
     assert c.boards["winerack1bled"].cells == c.overview
+
+
+# --- Gustav's review of ef5c112: Manual control with the power budget ------
+#
+# The grid sensor's revision became the last request sent to the boards. The
+# budget sends nothing for a rack under Manual control, so the switch's event
+# carried a revision the sensor never showed, and the automation dropped it.
+
+
+def _delivered(c: Cellar, node: str) -> list[str]:
+    return c.boards[node].log
+
+
+def test_manual_on_from_a_settled_overview_reaches_both_boards_with_the_budget():
+    async def steps(c: Cellar):
+        pass
+
+    c = manual_scenario(steps, power=True)
+    assert c.switch.is_on
+    for node in NODES:
+        assert c.boards[node].manual, node
+        assert _delivered(c, node)[-1] == "set_manual_control", node
+
+
+def test_manual_on_during_a_locator_reaches_the_boards_with_the_budget():
+    def wrapped(c: Cellar):
+        async def go():
+            c.switch = manual_switch(c)
+            await c.act("show_overview")
+            await c.act("locate_bottle", {"location": LOCATION, "bin": "B2", "seconds": 0})
+            assert any(c.boards[n].locator for n in NODES)
+            await c.switch.async_turn_on()
+            await c.deliver_events()
+
+        return go()
+
+    c = scenario(wrapped, power=True)
+    for node in NODES:
+        assert c.boards[node].manual, node
+        assert _delivered(c, node)[-1] == "set_manual_control", node
+
+
+def test_a_locate_queued_before_manual_is_dropped_with_the_budget():
+    def wrapped(c: Cellar):
+        async def go():
+            c.switch = manual_switch(c)
+            await c.act("show_overview")
+            for node in NODES:
+                c.boards[node].log.clear()
+            await c.hass.services.async_call(
+                DOMAIN, "locate_bottle", {"location": LOCATION, "bin": "B2", "seconds": 0}
+            )
+            await c.switch.async_turn_on()
+            await c.deliver_events()
+
+        return go()
+
+    c = scenario(wrapped, power=True)
+    for node in NODES:
+        assert "light_bin" not in _delivered(c, node), node
+        assert c.boards[node].manual, node
+
+
+def test_manual_queued_before_automatic_is_dropped_with_the_budget():
+    def wrapped(c: Cellar):
+        async def go():
+            c.switch = manual_switch(c)
+            await c.act("show_overview")
+            for node in NODES:
+                c.boards[node].log.clear()
+            await c.switch.async_turn_on()
+            await c.switch.async_turn_off()
+            await c.deliver_events()
+
+        return go()
+
+    c = scenario(wrapped, power=True)
+    assert not c.switch.is_on
+    for node in NODES:
+        assert "set_manual_control" not in _delivered(c, node), node
+        assert not c.boards[node].manual, node
+        assert c.boards[node].cells == c.overview, node
+
+
+def test_a_delayed_manual_event_cannot_undo_a_return_to_automatic(monkeypatch):
+    """Even while the repaint that ends Manual control waits for room in the
+    budget (so the sensor's revision has not moved on yet): the boards are
+    told Automatic at once, and the earlier Manual event sends nothing."""
+    import cellar_tracker.rack_power as rack_power
+
+    def wrapped(c: Cellar):
+        async def go():
+            c.switch = manual_switch(c)
+            await c.act("show_overview")
+            for node in NODES:
+                c.boards[node].log.clear()
+            step = rack_power.step_levels
+            monkeypatch.setattr(
+                rack_power, "step_levels", lambda *a, **k: (step(*a, **k)[0], set())
+            )
+            await c.switch.async_turn_on()
+            # A new picture, so the repaint has to wait for room.
+            c.coordinator.data["racks"][LOCATION]["grid"] = "U" * CELLS
+            await c.switch.async_turn_off()
+            await c.deliver_events()
+            assert rack_power._power(c.hass).hold, "the repaint did not wait"
+            for node in NODES:
+                # Told straight away, without waiting for the repaint.
+                assert not c.boards[node].manual, node
+
+        return go()
+
+    c = scenario(wrapped, power=True)
+    for node in NODES:
+        assert not c.boards[node].manual, node

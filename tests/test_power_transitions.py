@@ -28,13 +28,13 @@ import pytest
 import cellar_tracker.rack_power as rack_power
 import cellar_tracker.services as services
 from cellar_tracker import async_setup
-from cellar_tracker.const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_PAINT
+from cellar_tracker.const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
 from cellar_tracker.lighting import LightingOptions
 from cellar_tracker.power import effective_levels, locator_rows, picture_rows, reserve, shown_rows
 from cellar_tracker.rack_lights import manual, rack_attributes, revision
 from cellar_tracker.rack_power import async_setup_rack_power, levels_attribute, rebalance
 from cellar_tracker.rack_settings import async_load_lighting
-from cellar_tracker.racks import parse_bin
+from cellar_tracker.racks import location_key, parse_bin
 from conftest import FakeCoordinator, ViewHass
 
 NOW = datetime(2026, 12, 16, 12, tzinfo=UTC)
@@ -57,6 +57,9 @@ class Board:
     last: tuple[str, tuple[int, int] | None, int, int] | None = None
     # When the locator the board holds runs out by itself.
     until: datetime | None = None
+    # Under Manual control: set_manual_control(true) arrived, and no
+    # replace_rack or light_bin has ended it since.
+    manual: bool = False
 
     def levels(self, pair: tuple[int, int]) -> None:
         self.shown |= {(grid, cell, *pair) for grid, cell, _l, _k in self.shown}
@@ -164,15 +167,23 @@ class Cellar:
             rack = next(r for r in self.racks if r.location == data["location"])
             if data.get("revision") != self.attrs(rack)["revision"]:
                 continue
+            if kind == EVENT_RACK_MANUAL:
+                # Sent only while the switch still says so.
+                if self.attrs(rack)["manual"] == data["manual"]:
+                    board.manual = data["manual"]
+                continue
             if kind == EVENT_RACK_PAINT:
                 # A new style under a running locator keeps the locator.
                 cell = board.last[1] if data.get("keep_locator") else None
                 board.picture(data["grid"], cell, pair)
+                if not data.get("keep_locator"):
+                    board.manual = False  # replace_rack ends it
             elif kind == EVENT_RACK_LOCATE:
                 under = data.get("picture")
                 if not isinstance(under, str):
                     under = board.last[0]
                 board.picture(under, parse_bin(data["bin"]), pair)
+                board.manual = False  # light_bin ends it
                 board.until = (
                     None if not data["seconds"] else self.now + timedelta(seconds=data["seconds"])
                 )
@@ -222,15 +233,32 @@ class Cellar:
         """Each rack shows what it is asked for, if the budget can hold it."""
         loads, requests = rack_power._loads(self.hass, self.coordinator)
         ambient = self.coordinator.lighting_options.ambient_rgb
-        least = sum(sum(shown_rows(load, (1, 1, ambient))) for load in loads.values())
+        # A rack under Manual control keeps all it may show reserved (at
+        # least what its boards may show); the others share the rest.
+        displays = rack_power._power(self.hass).displays
+        held = {location_key(r.location): r for r in self.racks if manual(self.hass, r.location)}
+        reserved = 0.0
+        for key, r in held.items():
+            kept = sum(displays[key].rows())
+            assert sum(self.boards[r.location].worst(r, ambient)) <= kept + 1e-6, r.location
+            reserved += kept
+        least = reserved + sum(
+            sum(shown_rows(load, (1, 1, ambient))) for key, load in loads.items() if key not in held
+        )
         if least > self.budget:
             # Not even 1 % fits: only a dark request has to have landed.
-            loads = {k: v for k, v in loads.items() if set(v.grid or ".") == {"."}}
+            loads = {
+                k: v for k, v in loads.items() if set(v.grid or ".") == {"."} and v.locator is None
+            }
         else:
             # And at the brightness the budget allows now, not a step on
             # the way (a located bin that ran out no longer holds it down).
             budget_a = rack_power.estimate(self.hass)["budget"]
-            target = effective_levels(loads, ambient, budget_a)
+            target = effective_levels(
+                {k: v for k, v in loads.items() if k not in held},
+                ambient,
+                budget_a - reserved / 1000,
+            )
             for key, load in loads.items():
                 if not manual(self.hass, load.rack.location):
                     assert self.pair(load.rack.location)[0] == target[key], (
@@ -238,6 +266,11 @@ class Cellar:
                         self.pair(load.rack.location),
                         target[key],
                     )
+        for rack in self.racks:
+            # The boards agree with the switch.
+            assert self.boards[rack.location].manual == manual(self.hass, rack.location), (
+                rack.location
+            )
         for load in loads.values():
             if manual(self.hass, load.rack.location) or load.grid is None:
                 continue
@@ -273,6 +306,14 @@ class Cellar:
             self.check(("timer", timer[0]))
         for board in self.boards.values():
             board.settle()
+
+    def set_manual(self, location: str, value: bool, *, take: bool = True) -> None:
+        """The rack's Manual control switch, by hand."""
+        rack = next(r for r in self.racks if r.location == location)
+        services.async_set_manual_control(self.hass, self.coordinator, rack, value)
+        if take:
+            self.take()
+            self.check(("manual", location, value))
 
     def do(self, service: str, data: dict | None = None, *, take: bool = True) -> None:
         """A service call; ``take=False`` leaves its events queued, as when
@@ -419,10 +460,53 @@ def test_the_grid_sensor_revision_is_the_last_request_sent(monkeypatch):
     c.reached()
 
 
+# --- Gustav's review of ef5c112 ----------------------------------------------
+
+
+def test_manual_control_during_a_pending_dimming_keeps_the_reservation(monkeypatch):
+    """What rack 1 may still show stays counted when its switch goes on in
+    the middle of a change, and its boards are told."""
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("turn_off_racks", {"location": "Rack 2"})
+    c.settle()
+    c.do("locate_bottle", {"location": "Rack 2", "bin": "A1", "seconds": 0, "colour": WHITE})
+    state = rack_power._power(c.hass)
+    key = "rack 1"
+    before = dict(state.displays[key].states)
+    amps = rack_power.estimate(c.hass)["amps"]
+    assert len(before) > 1 or state.displays[key].in_flight, "nothing pending on rack 1"
+    c.set_manual("Rack 1", True)
+    assert c.boards["Rack 1"].manual
+    assert set(before) <= set(state.displays[key].states)
+    assert rack_power.estimate(c.hass)["amps"] >= amps
+    c.settle()
+    c.reached()
+
+
+@pytest.mark.parametrize("first", ["locate", "manual"])
+def test_manual_and_a_locate_queued_together(first, monkeypatch):
+    """Locate then Manual: the locate is stale, the board goes manual.
+    Manual then Automatic: the manual event is stale, the board repaints."""
+    c = Cellar(monkeypatch=monkeypatch)
+    if first == "locate":
+        c.do("locate_bottle", {"location": "Rack 1", "bin": "A1", "seconds": 0}, take=False)
+        c.set_manual("Rack 1", True, take=False)
+    else:
+        c.set_manual("Rack 1", True, take=False)
+        c.set_manual("Rack 1", False, take=False)
+    c.take()
+    c.settle()
+    c.reached()
+    board = c.boards["Rack 1"]
+    assert board.manual is (first == "locate")
+    if first == "locate":
+        assert board.last[1] is None
+
+
 def _operation(rng: random.Random, c: Cellar) -> tuple[str, dict]:
     rack = rng.choice(["Rack 1", "Rack 2"])
     cells = {"Rack 1": (14, 13), "Rack 2": (7, 7)}[rack]
-    kind = rng.randrange(14)
+    kind = rng.randrange(15)
     if kind == 0:
         return "set_rack_lighting", {
             "location": rack,
@@ -459,6 +543,8 @@ def _operation(rng: random.Random, c: Cellar) -> tuple[str, dict]:
         return "wait", {"seconds": rng.choice([3, 10, 40])}
     if kind == 10:
         return "burst", {}
+    if kind == 11:
+        return "manual", {"location": rack, "value": rng.random() < 0.6}
     return "settle", {}
 
 
@@ -474,7 +560,10 @@ def _burst(c: Cellar, rng: random.Random) -> None:
         if service == "locate_bottle" and rng.random() < 0.5:
             calls.append((service, data))
     for service, data in calls:
-        c.do(service, data, take=False)
+        if service == "manual":
+            c.set_manual(data["location"], data["value"], take=False)
+        else:
+            c.do(service, data, take=False)
     c.take()
     c.check(("burst", calls))
 
@@ -495,6 +584,8 @@ def _run(c: Cellar, rng: random.Random, steps: int) -> None:
             c.reconnect(next(r for r in c.racks if r.location == data["location"]))
         elif service == "wait":
             c.wait(data["seconds"])
+        elif service == "manual":
+            c.set_manual(data["location"], data["value"])
         else:
             c.do(service, data)
     c.settle()

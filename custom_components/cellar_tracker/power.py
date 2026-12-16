@@ -81,9 +81,7 @@ def _colour_ma(colour: Sequence[int], level: int, leds: int) -> float:
     return leds * MA_PER_FULL_CHANNEL * lit / 255
 
 
-def picture_rows(
-    rack: Rack, grid: str, level: int, ambient: Sequence[int]
-) -> Rows:
+def picture_rows(rack: Rack, grid: str, level: int, ambient: Sequence[int]) -> Rows:
     """mA per row for ``grid`` at ``level`` %, standing current included."""
     rows = []
     for r in range(rack.rows):
@@ -239,19 +237,25 @@ class Display:
     So: a picture is costed with the levels sent since the rack last settled
     and the current ones; new levels with every picture it may show. Once the
     boards had time to take everything (``settled``), it shows the last.
+
+    ``held``: the rack went under Manual control, which drops what was sent
+    before it and not yet run, so the last picture may never have landed.
+    Until a picture is sent again every picture it may show stays reserved,
+    at the levels it has.
     """
 
     last: RackLoad
     levels: Levels
     states: dict[tuple[object, ...], tuple[RackLoad, Levels]] = field(default_factory=dict)
     in_flight: set[Levels] = field(default_factory=set)
+    held: bool = False
 
     def __post_init__(self) -> None:
         if not self.states:
             self.states = {(picture_of(self.last), self.levels): (self.last, self.levels)}
 
     def copy(self) -> Display:
-        return Display(self.last, self.levels, dict(self.states), set(self.in_flight))
+        return Display(self.last, self.levels, dict(self.states), set(self.in_flight), self.held)
 
     def send_levels(self, levels: Levels) -> None:
         if levels == self.levels:
@@ -262,6 +266,7 @@ class Display:
         self.levels = levels
 
     def send_picture(self, load: RackLoad) -> None:
+        self.held = False
         if picture_of(load) == picture_of(self.last):
             self.last = load
             return
@@ -270,12 +275,17 @@ class Display:
         self.last = load
 
     def settled(self) -> None:
-        self.states = {(picture_of(self.last), self.levels): (self.last, self.levels)}
+        shown = [load for load, _ in self.states.values()] if self.held else [self.last]
+        self.states = {(picture_of(load), self.levels): (load, self.levels) for load in shown}
         self.in_flight = set()
 
     @property
     def unsettled(self) -> bool:
-        return len(self.states) > 1 or bool(self.in_flight)
+        if self.in_flight:
+            return True
+        if self.held:
+            return any(levels != self.levels for _, levels in self.states.values())
+        return len(self.states) > 1
 
     def rows(self) -> Rows:
         return reserve(*(shown_rows(load, levels) for load, levels in self.states.values()))
@@ -339,6 +349,24 @@ def step_levels(
         return out
 
     keys = sorted(pictures)
+    if lowest:
+        # Only worth it if a waiting picture fits at the lowest levels once
+        # they have settled; otherwise dimming just to rise again loops.
+        calm = {}
+        for key, display in displays.items():
+            calm[key] = display.copy()
+            calm[key].send_levels(at(0.0)[key])
+            calm[key].settled()
+        fits_later = any(
+            sum(
+                sum(display_rows(calm[k], at(0.0)[k], pictures[k] if k == key else None))
+                for k in calm
+            )
+            <= budget
+            for key in keys
+        )
+        if not fits_later:
+            return step_levels(displays, loads, target, pictures, budget_a)
     if len(keys) <= 4:
         subsets = [
             set(combo)

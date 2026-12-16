@@ -37,7 +37,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_PAINT
+from .const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
 from .lighting import LightingOptions
 from .power import (
     Display,
@@ -100,6 +100,9 @@ class _Power:
     busy: bool = False
     # The estimate the sensors were last told about.
     published: float | None = None
+    # Racks back to Automatic whose boards were told so while the picture
+    # that would have ended Manual control waits for room.
+    released: set[str] = field(default_factory=set)
 
 
 def _power(hass: HomeAssistant) -> _Power:
@@ -256,7 +259,15 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
     state.loads = loads
     now = dt_util.utcnow()
     budget_a = _budget_a(coordinator)
-    target_level = effective_levels(loads, ambient, budget_a)
+    # A rack under Manual control keeps everything its boards may show
+    # reserved, at the levels they have; the others share what is left.
+    held = {key for key, load in loads.items() if load.fixed is not None and key in state.displays}
+    reserved_a = sum(sum(state.displays[key].rows()) for key in held) / 1000
+    target_level = effective_levels(
+        {key: load for key, load in loads.items() if key not in held},
+        ambient,
+        budget_a - reserved_a,
+    )
     sent = {key: state.racks.setdefault(key, _Sent()) for key in loads}
     target: dict[str, Levels] = {}
     for key, load in loads.items():
@@ -291,7 +302,17 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
             state.admitted[key] = given
             display.send_picture(replace(display.last, locator=None))
             ran_out = True
-        if load.fixed is not None or asked.grid is None or not _differs(given, asked):
+        if load.fixed is not None:
+            if asked.revision > given.revision:
+                # Manual control went on: the boards are told at once (its
+                # event carries this revision), which also drops anything
+                # sent or waiting from before. What they may show stays
+                # reserved: hand-set rows are not the integration's to know.
+                state.admitted[key] = replace(given, locator=None, revision=asked.revision)
+                display.held = True
+                state.released.discard(key)
+            continue
+        if asked.grid is None or not _differs(given, asked):
             continue
         needs.append(key)
         if picture_of(display.last) != picture_of(load):
@@ -317,6 +338,39 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
         state.displays[key].send_picture(loads[key])
         state.admitted[key] = requests[key]
         progress = True
+    if waiting and settled and not progress:
+        # Settled, and still no room even at the lowest levels: what the
+        # boards may show now (several pictures, after Manual control
+        # dropped one on its way) and the new picture cannot share the
+        # budget during the change. Go through dark, which only lowers the
+        # draw and always goes; from dark the new picture only adds.
+        for key in needs:
+            load = loads[key]
+            dark = "." * load.rack.cells
+            if key not in pictures or key in allowed or state.admitted[key].grid == dark:
+                continue
+            blank = Picture(dark, None, requests[key].revision)
+            events.append(_event(load.rack.location, state.admitted[key], blank, now))
+            state.displays[key].send_picture(replace(load, grid=dark, locator=None))
+            state.admitted[key] = blank
+            progress = True
+    for key in needs:
+        if state.displays[key].held and key not in state.released:
+            # Back to Automatic, but the picture that ends Manual control on
+            # the boards waits for room: end it now. The boards show again
+            # what they hold, which is what stays reserved.
+            state.released.add(key)
+            events.append(
+                (
+                    EVENT_RACK_MANUAL,
+                    {
+                        "location": loads[key].rack.location,
+                        "manual": False,
+                        "revision": state.admitted[key].revision,
+                    },
+                )
+            )
+            progress = True
     if progress:
         # The grid sensors first: an event's run checks their revision.
         async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)

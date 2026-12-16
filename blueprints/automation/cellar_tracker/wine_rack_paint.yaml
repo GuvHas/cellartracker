@@ -318,15 +318,19 @@ actions:
             id: manual
         sequence:
           # Every board on the rack leaves its strands alone from now on, so
-          # rows set by hand keep their colour.
+          # rows set by hand keep their colour. Only while the switch still
+          # says so: one turned back off before this ran sends nothing, even
+          # while its repaint waits for room in the power budget.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
                 - if:
                     - condition: template
                       value_template: >-
-                        {{ trigger.event.data.revision is not defined
-                           or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                        {{ (trigger.event.data.revision is not defined
+                            or state_attr(grid_sensor, 'revision') == trigger.event.data.revision)
+                           and (state_attr(grid_sensor, 'manual') is true)
+                               == (trigger.event.data.manual | bool(false)) }}
                   then:
                     - action: "esphome.{{ repeat.item }}_set_manual_control"
                       continue_on_error: true
