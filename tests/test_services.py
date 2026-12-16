@@ -414,6 +414,7 @@ def test_locate_names_the_rack_and_the_bin(racked):
             "bin": "B2",
             "seconds": 120,
             "revision": 1,
+            "colour": [0, 0, 0],
             "picture": racked.data[DOMAIN]["a"].data["racks"]["Cellar"]["grid"],
         }
     ]

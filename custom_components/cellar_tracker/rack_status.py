@@ -17,7 +17,7 @@ from homeassistant.util import dt as dt_util
 
 from .analytics import consume_year
 from .lighting import LightingOptions, preset_of
-from .rack_lights import lighting, locator, manual, picture, showing, styled_overview
+from .rack_lights import lighting, locator, manual, picture, rack_showing, styled_overview
 from .racks import EMPTY, STATES, Rack, bottles_in_bin, parse_bin
 
 # What the sensor's state can be, in the order a dashboard lists them.
@@ -33,7 +33,7 @@ def lighting_state(hass: HomeAssistant, rack: Rack, idle_off: int, now: datetime
         return "manual"
     if locator(hass, rack.location, now) is not None:
         return "locate"
-    return showing(hass, idle_off)
+    return rack_showing(hass, rack.location, idle_off)
 
 
 def lighting_status(

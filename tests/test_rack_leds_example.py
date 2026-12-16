@@ -842,18 +842,18 @@ def _node_actions(node: dict) -> dict[str, set[str]]:
     }
 
 
-def _calls(node: object) -> list[dict]:
+def _calls(node: object, domain: str = "esphome.") -> list[dict]:
     """Every ESPHome action call in a blueprint, wherever it is nested."""
     found = []
     if isinstance(node, dict):
         target = node.get("action")
-        if isinstance(target, str) and target.startswith("esphome."):
+        if isinstance(target, str) and target.startswith(domain):
             found.append(node)
         for value in node.values():
-            found.extend(_calls(value))
+            found.extend(_calls(value, domain))
     elif isinstance(node, list):
         for item in node:
-            found.extend(_calls(item))
+            found.extend(_calls(item, domain))
     return found
 
 
@@ -885,7 +885,6 @@ def test_the_blueprints_call_the_nodes():
         "replace_rack_levels",
         "set_levels",
         "light_bin",
-        "clear_all",
         "set_manual_control",
     }
 
@@ -939,12 +938,19 @@ def test_every_field_the_blueprints_send_is_a_variable_the_node_takes():
             assert set(data or {}) == _node_actions(node)[_action(call)], call["action"]
 
 
-def test_the_locator_sends_exactly_the_variables_light_bin_takes():
-    """It builds its payload once and hands the same dict to every board."""
-    locate = _controls_choose()["choose"][0]["sequence"]
-    payload = locate[0]["variables"]["payload"]
-    for node in NODES.values():
-        assert set(payload) == _node_actions(node)["light_bin"]
+def test_the_controls_script_sends_nothing_to_the_boards():
+    """Gustav's review of PR #58: an overview the script sent itself reached
+    the boards at levels worked out for the picture the integration thought
+    they showed. Every command now asks the integration, for this rack."""
+    assert _calls(CONTROLS) == []
+    calls = _calls(CONTROLS, "")
+    assert {call["action"] for call in calls} == {
+        "cellar_tracker.locate_bottle",
+        "cellar_tracker.show_overview",
+        "cellar_tracker.turn_off_racks",
+    }
+    for call in calls:
+        assert call["data"]["location"] == "{{ state_attr(grid_sensor, 'location') }}"
 
 
 def test_the_blueprints_name_the_example_boards():
@@ -955,14 +961,22 @@ def test_the_blueprints_name_the_example_boards():
         assert set(re.findall(r"winerack\w+", text)) == set(NODES)
 
 
+# The controls script's node names, from before 0.0.47: kept so scripts made
+# with them still load, optional, and read by nothing.
+UNUSED_INPUTS = {"wine_rack_controls.yaml": {"nodes"}}
+
+
 def test_every_input_a_blueprint_declares_is_used_and_vice_versa():
     """An unused input is a question the user answers for nothing; an
     !input with no declaration fails to import."""
     for path in BLUEPRINT_FILES:
         text = path.read_text()
-        declared = set(_load(path)["blueprint"]["input"])
+        inputs = _load(path)["blueprint"]["input"]
+        unused = UNUSED_INPUTS.get(path.name, set())
         used = set(re.findall(r"!input (\w+)", text))
-        assert declared == used, path.name
+        assert set(inputs) - unused == used, path.name
+        for name in unused:
+            assert name not in used and "default" in inputs[name], name
 
 
 def test_the_blueprints_read_the_integrations_own_sensors():
@@ -1115,9 +1129,11 @@ def test_each_command_does_what_its_label_says():
     assert {o["value"] for o in options} == {"locate", "overview", "off"}
     locate, off = _controls_choose()["choose"]
     assert "'locate'" in locate["conditions"]
-    assert [_action(c) for c in _calls(locate)] == ["light_bin"]
+    assert [c["action"] for c in _calls(locate, "")] == ["cellar_tracker.locate_bottle"]
     assert "'off'" in off["conditions"]
-    assert [_action(c) for c in _calls(off)] == ["clear_all"]
+    assert [c["action"] for c in _calls(off, "")] == ["cellar_tracker.turn_off_racks"]
+    overview = _controls_choose()["default"]
+    assert [c["action"] for c in _calls(overview, "")] == ["cellar_tracker.show_overview"]
 
 
 def test_the_paint_automation_answers_the_dashboards_events():
@@ -1198,7 +1214,7 @@ def test_the_node_names_are_one_box():
 
 
 def test_node_names_are_read_however_they_are_typed():
-    for blueprint in (PAINT, CONTROLS):
+    for blueprint in (PAINT,):
         for typed in (
             "winerack1aled, winerack1bled",
             "winerack1aled,winerack1bled",
@@ -1212,7 +1228,7 @@ def test_node_names_are_read_however_they_are_typed():
 
 def test_automations_saved_with_a_list_of_names_keep_working():
     """Made before the box was one, they hold a list."""
-    for blueprint in (PAINT, CONTROLS):
+    for blueprint in (PAINT,):
         assert _node_names(blueprint, ["winerack1aled", " winerack1b-led"]) == [
             "winerack1aled",
             "winerack1b_led",

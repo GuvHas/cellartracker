@@ -133,28 +133,78 @@ def test_a_background_sync_keeps_a_locator_with_light_rack():
     assert all(data["grid"] == OVERVIEW for _, data in w.sent())
 
 
-def test_the_controls_scripts_overview_is_one_replace_rack_per_board():
+# The controls script asks the integration, for its own rack, and paints
+# nothing itself: the integration paints through this automation, so the
+# power budget always knows the picture (Gustav's review of PR #58).
+
+
+def script_calls(**fields):
     async def scenario():
         w = world()
         script = controls(w)
-        await script.run_script(command="overview")
+        await script.run_script(**fields)
         await script.settle()
         return w
 
-    w = run(scenario())
-    assert w.actions() == per_board("replace_rack_levels")
-    assert all(data["grid"] == OVERVIEW for _, data in w.sent())
+    return run(scenario()).sent()
 
 
-def test_the_controls_scripts_off_is_one_clear_all_per_board():
+def test_the_controls_scripts_overview_asks_the_integration_for_its_rack():
+    assert script_calls(command="overview") == [
+        ("cellar_tracker.show_overview", {"location": LOCATION})
+    ]
+
+
+def test_the_controls_scripts_off_asks_the_integration_for_its_rack():
+    assert script_calls(command="off") == [
+        ("cellar_tracker.turn_off_racks", {"location": LOCATION})
+    ]
+
+
+def test_the_controls_scripts_locator_asks_the_integration():
+    assert script_calls(command="locate", bin=" a2 ", seconds=30) == [
+        (
+            "cellar_tracker.locate_bottle",
+            {"location": LOCATION, "bin": "a2", "seconds": 30, "colour": [0, 0, 0]},
+        )
+    ]
+
+
+def test_the_controls_scripts_locator_keeps_its_colour():
+    calls = script_calls(command="locate", bin="A2", colour=[0, 0, 255])
+    assert calls[0][1]["colour"] == [0, 0, 255]
+    assert calls[0][1]["seconds"] == 120
+
+
+def test_a_located_bin_is_lit_in_the_colour_asked_for():
     async def scenario():
         w = world()
-        script = controls(w)
-        await script.run_script(command="off")
-        await script.settle()
+        automation = paint(w)
+        await automation.event(
+            "cellartracker_rack_locate",
+            {"location": LOCATION, "bin": "A2", "seconds": 30, "colour": [0, 0, 255]},
+        )
+        await automation.settle()
         return w
 
-    assert run(scenario()).actions() == per_board("clear_all")
+    bins = [data for action, data in run(scenario()).sent() if action.endswith("_light_bin")]
+    assert bins and all((d["r"], d["g"], d["b"]) == (0, 0, 255) for d in bins)
+
+
+@pytest.mark.parametrize("colour", [None, [0, 0, 999], "blue", [1, 2]])
+def test_a_locate_without_a_usable_colour_uses_the_boards_own(colour):
+    async def scenario():
+        w = world()
+        automation = paint(w)
+        data = {"location": LOCATION, "bin": "A2", "seconds": 30}
+        if colour is not None:
+            data["colour"] = colour
+        await automation.event("cellartracker_rack_locate", data)
+        await automation.settle()
+        return w
+
+    bins = [data for action, data in run(scenario()).sent() if action.endswith("_light_bin")]
+    assert bins and all((d["r"], d["g"], d["b"]) == (0, 0, 0) for d in bins)
 
 
 # =============================================================================
@@ -308,19 +358,6 @@ def test_a_sync_in_ambient_paints_warm_white():
 
     w = run(scenario())
     assert w.actions() == per_board("light_rack_levels")
-    assert all(data["grid"] == AMBIENT for _, data in w.sent())
-
-
-def test_the_controls_scripts_overview_in_ambient_is_warm_white():
-    async def scenario():
-        w = ambient_world()
-        script = controls(w)
-        await script.run_script(command="overview")
-        await script.settle()
-        return w
-
-    w = run(scenario())
-    assert w.actions() == per_board("replace_rack_levels")
     assert all(data["grid"] == AMBIENT for _, data in w.sent())
 
 

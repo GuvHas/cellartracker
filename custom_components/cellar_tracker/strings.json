@@ -241,6 +241,10 @@
         "seconds": {
           "name": "Hold for",
           "description": "How long to keep the bin lit before the overview comes back. 0 keeps it until something else changes the rack. Ignored when the racks are set to turn off by themselves: the bin stays lit until they do."
+        },
+        "colour": {
+          "name": "Colour",
+          "description": "The locator colour. Leave it unset for the board's own, which is chosen not to be mistaken for any of the status colours."
         }
       }
     },
@@ -260,17 +264,27 @@
     },
     "show_overview": {
       "name": "Show the overview on the racks",
-      "description": "Puts every LED rack back to the full cellar overview, ending a highlight or a located bin.",
+      "description": "Puts every LED rack, or the one named, back to the cellar overview, ending a highlight or a located bin.",
       "fields": {
         "only_if_dark": {
           "name": "Only if the racks are dark",
           "description": "For a door or motion sensor: show the overview only when nothing is lit, and otherwise keep what is showing lit a while longer."
+        },
+        "location": {
+          "name": "Rack",
+          "description": "Only this LED rack, as named in the options. Leave it empty for every rack."
         }
       }
     },
     "turn_off_racks": {
       "name": "Turn the racks off",
-      "description": "Puts every LED rack out and keeps it dark until something asks for it again, ending a highlight or a located bin. Takes a rack under Manual control back to Automatic first. A door or motion sensor's 'only if the racks are dark' overview lights them again."
+      "description": "Puts every LED rack, or the one named, out and keeps it dark until something asks for it again, ending a highlight or a located bin. Takes a rack under Manual control back to Automatic first. A door or motion sensor's 'only if the racks are dark' overview lights them again.",
+      "fields": {
+        "location": {
+          "name": "Rack",
+          "description": "Only this LED rack, as named in the options. Leave it empty for every rack."
+        }
+      }
     },
     "set_rack_lighting": {
       "name": "Set rack lighting",

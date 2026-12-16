@@ -76,6 +76,10 @@ class _RackLights:
     manual: bool = False
     manual_changed_by: str | None = None
     lighting: LightingSettings = LightingSettings()
+    # What this rack alone was asked to show (the controls script's overview
+    # or lights off for its own rack), over what every rack was asked for.
+    # Any request for every rack ends it.
+    showing: Showing | None = None
 
 
 def _rack(hass: HomeAssistant, location: str) -> _RackLights:
@@ -154,6 +158,10 @@ def set_showing(
     hass.data[_SHOWING] = value
     hass.data[_HIGHLIGHT] = grids
     hass.data[_OFF_ON_REQUEST] = value == "off" and on_request
+    for rack_state in (hass.data.get(_RACKS) or {}).values():
+        if rack_state.showing is not None:
+            rack_state.showing = None
+            changed = True
     for location in painted:
         rack = _rack(hass, location)
         rack.revision += 1
@@ -164,6 +172,25 @@ def set_showing(
 
 
 # --- Per rack ----------------------------------------------------------------
+
+
+def rack_showing(hass: HomeAssistant, location: str, idle_off: int) -> Showing:
+    """What this rack was last asked to show: on its own, or with every rack."""
+    own = _rack(hass, location).showing
+    return own if own is not None else showing(hass, idle_off)
+
+
+def set_rack_showing(hass: HomeAssistant, location: str, value: Showing) -> None:
+    """Record a request for this rack alone: an overview or lights off.
+
+    Like ``set_showing`` for one rack: the picture it is about to be sent
+    replaces its locator, at a new revision.
+    """
+    rack = _rack(hass, location)
+    rack.showing = value
+    rack.revision += 1
+    rack.locator = None
+    _changed(hass)
 
 
 def revision(hass: HomeAssistant, location: str) -> int:
@@ -254,7 +281,7 @@ def styled_overview(hass: HomeAssistant, rack: Rack, grid: str) -> str:
 
 def picture(hass: HomeAssistant, location: str, overview: str, cells: int, idle_off: int) -> str:
     """The grid a board of this rack should hold now, under any locator."""
-    now_showing = showing(hass, idle_off)
+    now_showing = rack_showing(hass, location, idle_off)
     if now_showing == "off":
         return "." * cells
     if now_showing == "highlight":
@@ -288,7 +315,7 @@ def rack_attributes(
     return {
         "overview": overview,
         "levels": levels_attribute(hass, rack.location),
-        "showing": showing(hass, idle_off),
+        "showing": rack_showing(hass, rack.location, idle_off),
         "highlight_grid": highlight_grid(hass, rack.location),
         "picture": None
         if overview is None

@@ -200,10 +200,12 @@ def test_levels_alone_cannot_brighten_the_picture_a_board_still_holds():
     }
     target = effective_levels(dark, AMBIENT, 14.0)
     assert target == {"rack 1": 100, "rack 2": 100}
-    first = transition_levels(dark, target, sent, shown, AMBIENT, 14.0, retained=lit)
+    retained = {key: [load] for key, load in lit.items()}
+    first = transition_levels(dark, target, sent, shown, AMBIENT, 14.0, retained=retained)
     held = {key: load_rows(load, first[key], AMBIENT) for key, load in lit.items()}
     assert sum(sum(rows) for rows in held.values()) <= 14000
     assert first == sent
     # Once the dark picture is what the boards hold, nothing stops 100 %.
-    again = transition_levels(dark, target, first, shown, AMBIENT, 14.0, retained=dark)
+    settled = {key: [load] for key, load in dark.items()}
+    again = transition_levels(dark, target, first, shown, AMBIENT, 14.0, retained=settled)
     assert again == target

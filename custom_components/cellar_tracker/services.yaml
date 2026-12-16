@@ -34,6 +34,10 @@ locate_bottle:
           max: 3600
           unit_of_measurement: s
           mode: box
+    colour:
+      required: false
+      selector:
+        color_rgb:
 
 highlight_bottles:
   fields:
@@ -58,8 +62,19 @@ show_overview:
       default: false
       selector:
         boolean:
+    location:
+      required: false
+      example: "Rack 1"
+      selector:
+        text:
 
 turn_off_racks:
+  fields:
+    location:
+      required: false
+      example: "Rack 1"
+      selector:
+        text:
 
 set_rack_lighting:
   fields:

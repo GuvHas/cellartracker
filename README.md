@@ -549,10 +549,10 @@ by its CellarTracker location, and that rack's *paint a wine rack* automation do
 
 | Action | Does | Event |
 |---|---|---|
-| `cellar_tracker.locate_bottle` | `location`, `bin`, optional `seconds` (default 120): lights that bin on its own | `cellartracker_rack_locate` |
+| `cellar_tracker.locate_bottle` | `location`, `bin`, optional `seconds` (default 120) and `colour` (`[r, g, b]`; unset or `[0, 0, 0]` is the board's own): lights that bin on its own | `cellartracker_rack_locate` |
 | `cellar_tracker.highlight_bottles` | `bottles` (a list of `unique_bottle_id`), optional `seconds` (default 600, `0` until the overview is asked for): lights only those bottles' bins, on every rack | `cellartracker_rack_paint` |
-| `cellar_tracker.show_overview` | puts every rack back to the full overview; with `only_if_dark: true`, only when nothing is lit (for a door or motion sensor) | `cellartracker_rack_paint` |
-| `cellar_tracker.turn_off_racks` | puts every rack out and keeps it dark until something asks for it again; ends a highlight, a located bin and a pending return to the overview | `cellartracker_rack_paint` (an all-dark grid) |
+| `cellar_tracker.show_overview` | puts every rack back to the full overview; with `only_if_dark: true`, only when nothing is lit (for a door or motion sensor); with `location`, only that rack | `cellartracker_rack_paint` |
+| `cellar_tracker.turn_off_racks` | puts every rack out and keeps it dark until something asks for it again; ends a highlight, a located bin and a pending return to the overview; with `location`, only that rack (the others keep what they show) | `cellartracker_rack_paint` (an all-dark grid) |
 | `cellar_tracker.set_rack_lighting` | optional `location` (every rack without it), and any of `preset` (`night`, `ambient`, `normal`, `presentation`, `full`), `brightness` and `locator_brightness` (1-100 %): see [Brightness and presets](#brightness-and-presets) | none: the grid sensor's `levels` and `overview` change |
 
 `locate_bottle` refuses a location that is not one of the LED racks, rather than firing an event
@@ -859,13 +859,20 @@ rack controls*, with these inputs:
 | Input | Rack 1 | Rack 2 |
 |---|---|---|
 | Rack grid sensor | *Wine Rack 1 grid* | *Wine Rack 2 grid* |
-| ESPHome node names | `winerack1aled, winerack1bled` | `winerack2led` |
+| ESPHome node names (automation only) | `winerack1aled, winerack1bled` | `winerack2led` |
 | Last synchronised sensor (automation only) | CellarTracker's *Last synchronised* | the same |
 | One light from each board, in the same order as the node names (automation only) | *Wine Rack 1A Row A*, *Wine Rack 1B Row H* | *Wine Rack 2 Row A* |
 
 The pickers only offer CellarTracker's own sensors, so there is no entity ID to type. Node names
 are the `device_name` in each board's YAML, typed into the one box and separated by commas; a dash
-in one is fine. Home Assistant refuses to save with *Missing input nodes* while that box is empty.
+in one is fine. Home Assistant refuses to save the automation with *Missing input nodes* while
+that box is empty.
+
+The controls script sends nothing to the boards itself: since 0.0.47 each command asks the
+integration (`locate_bottle`, `show_overview` or `turn_off_racks` with the rack's `location`), which
+works the rack's brightness out within the [power budget](#brightness-and-presets) and paints through
+the rack's automation. So the automation must exist for the script to light anything. Its old *ESPHome
+node names* input is no longer read; scripts made with it keep working.
 
 For racks that light up when you walk in and go dark when you leave, set **Turn the racks off
 after** in the integration's options (see [Driving the LED racks](#driving-the-led-racks)), then
@@ -973,8 +980,10 @@ The dashboard then shows *Effective 66 % · Power budget active* under the slide
 sensor `power_limited`. A located bin reserves the picture it goes back to, because the board
 brings that picture back by itself when the hold ends. Changes that would brighten one row before
 another dims go in two steps, first only down, then the rest two seconds later, worked out again
-from what is asked for then. Two seconds is a schedule, not an acknowledgement: a board that was
-offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
+from what is asked for then. New levels can reach a board before its new picture, so every picture
+sent until the racks settle stays reserved: after *Lights off* the levels rise only once the dark
+picture has had its two seconds, and a request in between starts the two seconds again. Two seconds
+is a schedule, not an acknowledgement: a board that was offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
 `estimate_complete: false` and the `manual_racks` while a rack is under Manual control, whose
 hand-set rows are unknown. It is an estimate: the fuses, the boards' current limits and measuring
 a strand remain the protection.

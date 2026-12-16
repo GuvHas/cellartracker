@@ -34,6 +34,8 @@ def make(budget=14.0, bottles_everywhere=True):
     asyncio.run(async_setup(hass, {}))
     asyncio.run(async_load_lighting(hass))
     async_setup_rack_power(hass, coordinator)
+    # Settled: the first step from the boards' own 100 % has been taken.
+    run_later(hass)
     return hass, coordinator
 
 
@@ -182,3 +184,75 @@ def test_the_second_step_runs_on_the_event_loop():
     call(hass, {"location": "Rack 2", "preset": "full"})
     waiting = [action for _delay, action, cancelled in hass.later if not cancelled]
     assert waiting and all(getattr(a, "_hass_callback", False) for a in waiting)
+
+
+# --- Gustav's review of f676e33 ----------------------------------------------
+
+
+def test_a_second_request_keeps_the_reservation_of_a_picture_still_showing():
+    """P1: lights off, then at once a locator brightness: the lit picture may
+    still be on the boards, so nothing goes to 100 % before it has settled."""
+    hass, _ = make()
+    before = {rack: levels(hass, rack) for rack in ("Rack 1", "Rack 2")}
+    asyncio.run(hass.services.async_call(DOMAIN, "turn_off_racks", {}))
+    call(hass, {"location": "Rack 2", "locator_brightness": 50})
+    assert {rack: levels(hass, rack) for rack in before} == before
+    assert estimate(hass)["amps"] >= 13.0  # the lit picture is still reserved
+    run_later(hass)
+    assert levels(hass, "Rack 1") == 100
+    assert levels(hass, "Rack 2") == 100
+
+
+def test_every_picture_sent_during_the_settling_is_reserved():
+    """Lit, dark, lit again and dark again inside two seconds: any of them may
+    be on a board, so the levels stay where the lit one fits."""
+    hass, _ = make()
+    before = levels(hass, "Rack 1")
+    for service in ("turn_off_racks", "show_overview", "turn_off_racks"):
+        asyncio.run(hass.services.async_call(DOMAIN, service, {}))
+        assert levels(hass, "Rack 1") == before
+    run_later(hass)
+    assert levels(hass, "Rack 1") == 100
+
+
+def _reload(hass, coordinator, undo, racks):
+    from conftest import FakeCoordinator
+
+    undo()
+    new = FakeCoordinator(racks=racks)
+    new.lighting_options = coordinator.lighting_options
+    for rack in new.racks:
+        new.data["racks"][rack.location]["grid"] = "U" * rack.cells
+    return new, async_setup_rack_power(hass, new)
+
+
+def test_a_rack_made_smaller_reloads():
+    """P2: rows estimated for 14 rows must not meet a 13-row rack."""
+    hass, coordinator = make()
+    undo = async_setup_rack_power(hass, coordinator)
+    asyncio.run(hass.services.async_call(DOMAIN, "turn_off_racks", {}))
+    new, undo = _reload(hass, coordinator, undo, "Rack 1: 13x13\nRack 2: 7x7")
+    asyncio.run(hass.services.async_call(DOMAIN, "show_overview", {}))
+    run_later(hass)
+    assert estimate(hass)["amps"] <= 14.0
+    assert levels(hass, "Rack 1") < 100
+
+
+def test_a_removed_rack_is_forgotten():
+    from cellar_tracker.rack_power import _power
+
+    hass, coordinator = make()
+    undo = async_setup_rack_power(hass, coordinator)
+    _reload(hass, coordinator, undo, "Rack 2: 7x7")
+    assert set(_power(hass).racks) == {"rack 2"}
+    assert set(_power(hass).retained) == {"rack 2"}
+
+
+def test_an_ordinary_reload_keeps_the_reservation():
+    hass, coordinator = make()
+    undo = async_setup_rack_power(hass, coordinator)
+    before = levels(hass, "Rack 1")
+    asyncio.run(hass.services.async_call(DOMAIN, "turn_off_racks", {}))
+    _reload(hass, coordinator, undo, "Rack 1: 14x13\nRack 2: 7x7")
+    # The lit picture may still be on the boards: reserved through the reload.
+    assert levels(hass, "Rack 1") == before

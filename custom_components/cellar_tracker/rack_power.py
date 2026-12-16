@@ -14,9 +14,10 @@ When the way from what the racks show now to the new levels could pass the
 budget, row by row, the levels go in two steps: first only down, and two
 seconds later the rest, worked out again from whatever is asked for then.
 New levels can reach a board before its new picture does, so a step is
-costed on both the new picture and the one the board may still hold: turning
-a bright rack off keeps its levels until the dark picture has had its two
-seconds. A
+costed on the new picture and every one sent since the racks last settled:
+turning a bright rack off keeps its levels until the dark picture has had its
+two seconds, and a request in between starts those two seconds again rather
+than releasing the bright picture early. A
 newer change replaces a second step still waiting. Two seconds is a
 schedule, not an acknowledgement: the integration cannot see whether a
 board took the first step (a board that is offline did not), so this is
@@ -37,7 +38,15 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .lighting import LightingOptions
-from .power import RackLoad, Rows, effective_levels, held_rows, load_rows, transition_levels
+from .power import (
+    RackLoad,
+    Rows,
+    effective_levels,
+    held_rows,
+    load_rows,
+    shown_alike,
+    transition_levels,
+)
 from .rack_lights import (
     SIGNAL_RACK_LIGHTS,
     lighting,
@@ -68,9 +77,9 @@ class _Sent:
 class _Power:
     coordinator: Any = None
     racks: dict[str, _Sent] = field(default_factory=dict)
-    # The pictures and locators as of the last rebalance: what a board may
-    # still hold when new levels reach it first.
-    retained: dict[str, RackLoad] = field(default_factory=dict)
+    # By rack, every picture and locator sent since the racks last settled:
+    # any of them may still be on a board when new levels reach it first.
+    retained: dict[str, list[RackLoad]] = field(default_factory=dict)
     cancel_step: Callable[[], None] | None = None
     busy: bool = False
 
@@ -155,9 +164,43 @@ def rebalance(hass: HomeAssistant) -> None:
         state.busy = False
 
 
+def _prune(state: _Power, coordinator: Any) -> None:
+    """Forget racks that are gone, and estimates made for another shape of rack.
+
+    Kept across an ordinary reload: the boards did not reload with it.
+    """
+    racks = {location_key(rack.location): rack for rack in getattr(coordinator, "racks", ())}
+    for key in [key for key in state.racks if key not in racks]:
+        del state.racks[key]
+    for key in [key for key in state.retained if key not in racks]:
+        del state.retained[key]
+    for key, sent in state.racks.items():
+        if sent.rows is not None and len(sent.rows) != racks[key].rows:
+            sent.rows = None
+    for key, kept in state.retained.items():
+        kept[:] = [load for load in kept if load.rack == racks[key]]
+
+
+def _retain(state: _Power, loads: dict[str, RackLoad]) -> bool:
+    """Add what is asked for now to what the boards may show; True while unsettled."""
+    unsettled = False
+    for key, load in loads.items():
+        kept = state.retained.setdefault(key, [])
+        kept[:] = [old for old in kept if shown_alike(old) != shown_alike(load)] + [load]
+        unsettled = unsettled or len(kept) > 1
+    return unsettled
+
+
+def _settled(state: _Power) -> None:
+    """The settling time passed: the boards show what was asked for last."""
+    for kept in state.retained.values():
+        del kept[:-1]
+
+
 def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
     options = _options(coordinator)
     ambient = options.ambient_rgb
+    _prune(state, coordinator)
     loads = _loads(hass, coordinator)
     target = effective_levels(loads, ambient, options.budget_a)
     sent = {key: state.racks.setdefault(key, _Sent()) for key in loads}
@@ -175,6 +218,7 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
         retained=state.retained,
     )
     held = held_rows(loads, state.retained, step, ambient)
+    unsettled = _retain(state, loads)
     changed = False
     for key, load in loads.items():
         record = sent[key]
@@ -189,15 +233,17 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any) -> None:
         record.rows = (
             held[key] if load.fixed is None else load_rows(load, record.level, ambient)
         )
-    state.retained = dict(loads)
     if state.cancel_step is not None:
         state.cancel_step()
         state.cancel_step = None
-    if step != target:
+    # A newer request does not end the settling: it starts it again, with
+    # every picture sent meanwhile still reserved.
+    if step != target or unsettled:
 
         @callback
         def second_step(_now: object) -> None:
             state.cancel_step = None
+            _settled(state)
             rebalance(hass)
 
         state.cancel_step = async_call_later(hass, SETTLE_SECONDS, second_step)
@@ -233,6 +279,7 @@ def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[]
     """Follow every change to the racks for this coordinator; returns the undo."""
     state = _power(hass)
     state.coordinator = coordinator
+    _prune(state, coordinator)
     set_change_hook(hass, rebalance)
     remove_listener: Callable[[], None] | None = None
     add_listener = getattr(coordinator, "async_add_listener", None)

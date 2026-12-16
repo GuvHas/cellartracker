@@ -128,7 +128,11 @@ def envelope(old: Mapping[str, Rows], new: Mapping[str, Rows]) -> float:
     out = 0.0
     for key, rows in new.items():
         before = old.get(key)
-        out += sum(rows) if before is None else sum(reserve(before, rows))
+        # Rows for another shape of rack are not what the boards show now.
+        if before is None or len(before) != len(rows):
+            out += sum(rows)
+        else:
+            out += sum(reserve(before, rows))
     return out
 
 
@@ -174,19 +178,28 @@ def _rows_at(
 
 def held_rows(
     loads: Mapping[str, RackLoad],
-    retained: Mapping[str, RackLoad] | None,
+    retained: Mapping[str, Sequence[RackLoad]] | None,
     levels: Mapping[str, int],
     ambient: Sequence[int],
 ) -> dict[str, Rows]:
-    """Each rack's rows at ``levels``, on its new picture or the one it may still hold."""
+    """Each rack's rows at ``levels``, on its new picture or any it may still hold.
+
+    A retained picture for another shape of rack (the rack line changed) is
+    not one the boards can show now, and is left out.
+    """
     out = {}
     for key, load in loads.items():
         rows = load_rows(load, levels[key], ambient)
-        old = None if retained is None else retained.get(key)
-        if old is not None and old != load:
-            rows = reserve(rows, load_rows(old, levels[key], ambient))
+        for old in () if retained is None else retained.get(key, ()):
+            if old.rack == load.rack and shown_alike(old) != shown_alike(load):
+                rows = reserve(rows, load_rows(old, levels[key], ambient))
         out[key] = rows
     return out
+
+
+def shown_alike(load: RackLoad) -> tuple[object, ...]:
+    """What a board shows of a load, whatever level it was asked for."""
+    return (load.rack, load.grid, load.locator, load.locator_level)
 
 
 def _largest_factor(fits: Callable[[float], bool], steps: int = 20) -> float:
@@ -226,14 +239,15 @@ def transition_levels(
     shown: Mapping[str, Rows],
     ambient: Sequence[int],
     budget_a: float,
-    retained: Mapping[str, RackLoad] | None = None,
+    retained: Mapping[str, Sequence[RackLoad]] | None = None,
 ) -> dict[str, int]:
     """The levels to send now on the way from ``shown`` to ``target``.
 
     ``sent`` is each rack's level as last sent, ``shown`` what its rows were
-    estimated to draw then. ``retained`` is the picture and locator the boards
-    may still hold: new levels can reach a board before its new picture does,
-    so every step is costed on both, row by row (``held_rows``).
+    estimated to draw then. ``retained`` are, by rack, the pictures and
+    locators the boards may still hold: new levels can reach a board before
+    its new picture does, so every step is costed on all of them and the new
+    one, row by row (``held_rows``).
 
     ``target`` itself when the way there stays within budget row by row.
     Otherwise a first step: every rack at no more than it shows now or its
