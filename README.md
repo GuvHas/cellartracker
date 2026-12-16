@@ -994,7 +994,12 @@ reservation while it lasts. Every automatic paint goes through this: explicit pa
 rest of its hold), and a sync's new grid. The grid sensor's `picture` and `locator` attributes are
 what the budget has let the boards have, and the automation's sync repaint and a reconnecting
 board's recovery paint those, never a picture still waiting. Turning the LEDs off is never held
-back: a dark picture only lowers the draw, so it always goes at once.
+back: a dark picture only lowers the draw, so it always goes at once. The grid sensor's `revision`
+is the last request the boards were sent, so the automation never drops a paint the budget let
+through because a newer request is still waiting. When a located bin's hold runs out, the levels
+are worked out again then, so the other racks get their brightness back without waiting for
+another change; and locating the same bin twice is two locates, never a paint that assumes the
+first one arrived.
 
 The budget cannot go below what the racks draw at 1 % in their brightest state (1.9 A for a 14 x 13 rack
 and a 7 x 7 rack; the options form says the figure for yours). The options refuse a lower budget, and an

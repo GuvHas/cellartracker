@@ -30,7 +30,7 @@ import cellar_tracker.services as services
 from cellar_tracker import async_setup
 from cellar_tracker.const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_PAINT
 from cellar_tracker.lighting import LightingOptions
-from cellar_tracker.power import locator_rows, picture_rows, reserve, shown_rows
+from cellar_tracker.power import effective_levels, locator_rows, picture_rows, reserve, shown_rows
 from cellar_tracker.rack_lights import manual, rack_attributes, revision
 from cellar_tracker.rack_power import async_setup_rack_power, levels_attribute, rebalance
 from cellar_tracker.rack_settings import async_load_lighting
@@ -91,6 +91,7 @@ class Cellar:
             clock = types.SimpleNamespace(utcnow=lambda: self.now)
             monkeypatch.setattr(services, "dt_util", clock)
             monkeypatch.setattr(rack_power, "dt_util", clock)
+            monkeypatch.setattr(rack_power, "async_call_later", self._call_later)
         self.budget = budget_a * 1000
         self.idle_off = idle_off
         self.coordinator = FakeCoordinator(racks="Rack 1: 14x13\nRack 2: 7x7", idle_off=idle_off)
@@ -115,6 +116,26 @@ class Cellar:
         self.take()
         self.settle()
 
+    def _call_later(self, hass, delay, action):
+        """async_call_later, remembering when the timer is due."""
+        timer = [delay, action, False, self.now + timedelta(seconds=delay)]
+        hass.later.append(timer)
+
+        def cancel():
+            timer[2] = True
+
+        return cancel
+
+    def _due(self, timer) -> datetime:
+        return timer[3] if len(timer) > 3 else self.now + timedelta(seconds=timer[0])
+
+    def _run_out(self) -> None:
+        """Holds that ran out by now end on the boards by themselves."""
+        for board in self.boards.values():
+            if board.last[1] is not None and board.until is not None and board.until <= self.now:
+                board.picture(board.last[0], None, board.last[2:])
+                board.until = None
+
     @property
     def racks(self):
         return self.coordinator.racks
@@ -138,8 +159,10 @@ class Cellar:
             if board is None:
                 continue
             pair = self.pair(data["location"])
-            # The rack's automation drops an event a newer request made stale.
-            if data.get("revision") != revision(self.hass, data["location"]):
+            # The rack's automation drops an event the grid sensor's revision
+            # has moved past (a newer request the boards were sent).
+            rack = next(r for r in self.racks if r.location == data["location"])
+            if data.get("revision") != self.attrs(rack)["revision"]:
                 continue
             if kind == EVENT_RACK_PAINT:
                 # A new style under a running locator keeps the locator.
@@ -192,10 +215,7 @@ class Cellar:
     def wait(self, seconds: int) -> None:
         """Time passes without a timer: holds run out on the boards."""
         self.now += timedelta(seconds=seconds)
-        for board in self.boards.values():
-            if board.last[1] is not None and board.until is not None and board.until <= self.now:
-                board.picture(board.last[0], None, board.last[2:])
-                board.until = None
+        self._run_out()
         self.check(("wait", seconds))
 
     def reached(self) -> None:
@@ -206,6 +226,18 @@ class Cellar:
         if least > self.budget:
             # Not even 1 % fits: only a dark request has to have landed.
             loads = {k: v for k, v in loads.items() if set(v.grid or ".") == {"."}}
+        else:
+            # And at the brightness the budget allows now, not a step on
+            # the way (a located bin that ran out no longer holds it down).
+            budget_a = rack_power.estimate(self.hass)["budget"]
+            target = effective_levels(loads, ambient, budget_a)
+            for key, load in loads.items():
+                if not manual(self.hass, load.rack.location):
+                    assert self.pair(load.rack.location)[0] == target[key], (
+                        load.rack.location,
+                        self.pair(load.rack.location),
+                        target[key],
+                    )
         for load in loads.values():
             if manual(self.hass, load.rack.location) or load.grid is None:
                 continue
@@ -224,27 +256,31 @@ class Cellar:
     def settle(self) -> None:
         """Time passes: the integration's timers run one at a time, soonest
         first, each at least two seconds after the last change, so before
-        each every board shows what it got last."""
+        each every board shows what it got last. The clock moves to each
+        timer, so holds run out on the way."""
         rounds = 0
-        while pending := sorted(
-            (t for t in self.hass.later if not t[2]), key=lambda timer: timer[0]
-        ):
+        while pending := sorted((t for t in self.hass.later if not t[2]), key=self._due):
             rounds += 1
             assert rounds < 40, "the integration keeps retrying"
             timer = pending[0]
             self.hass.later.remove(timer)
+            self.now = max(self.now, self._due(timer))
+            self._run_out()
             for board in self.boards.values():
                 board.settle()
-            timer[1](NOW)
+            timer[1](self.now)
             self.take()
             self.check(("timer", timer[0]))
         for board in self.boards.values():
             board.settle()
 
-    def do(self, service: str, data: dict | None = None) -> None:
+    def do(self, service: str, data: dict | None = None, *, take: bool = True) -> None:
+        """A service call; ``take=False`` leaves its events queued, as when
+        several requests come before the automation runs."""
         asyncio.run(self.hass.services.async_call(DOMAIN, service, data or {}))
-        self.take()
-        self.check((service, data))
+        if take:
+            self.take()
+            self.check((service, data))
 
 
 def test_a_white_locator_on_a_dark_rack_waits_for_the_other_to_dim(monkeypatch):
@@ -262,7 +298,7 @@ def test_a_white_locator_on_a_dark_rack_waits_for_the_other_to_dim(monkeypatch):
 
 
 def _locate_rack_1(c):
-    c.do("locate_bottle", {"location": "Rack 1", "bin": "A1", "seconds": 120})
+    c.do("locate_bottle", {"location": "Rack 1", "bin": "A1", "seconds": 0})
 
 
 def test_a_sync_while_an_overview_waits_sends_nothing_around_the_budget(monkeypatch):
@@ -316,10 +352,77 @@ def test_a_new_style_keeps_a_locator_that_waits(monkeypatch):
     assert set(board.last[0]) <= {"W", "."}
 
 
+# --- Gustav's review of ff63de0 ----------------------------------------------
+
+
+def test_brightness_comes_back_when_a_located_bin_runs_out(monkeypatch):
+    """P2: a white locator on a dark rack 2 dims rack 1; when its hold runs out,
+    with nothing else happening, rack 1 gets its brightness back."""
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("turn_off_racks", {"location": "Rack 2"})
+    c.settle()
+    before = c.pair("Rack 1")[0]
+    c.do("locate_bottle", {"location": "Rack 2", "bin": "A1", "seconds": 120, "colour": WHITE})
+    c.settle()
+    assert c.now >= NOW + timedelta(seconds=120), "nothing ran when the hold ran out"
+    assert c.boards["Rack 2"].last[1] is None
+    assert c.pair("Rack 1")[0] == before
+    c.reached()
+
+
+def test_brightness_dips_while_a_white_locator_holds(monkeypatch):
+    """The case above is only a test if the locator dims rack 1 at all."""
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("turn_off_racks", {"location": "Rack 2"})
+    c.settle()
+    before = c.pair("Rack 1")[0]
+    c.do("locate_bottle", {"location": "Rack 2", "bin": "A1", "seconds": 0, "colour": WHITE})
+    c.settle()
+    assert c.pair("Rack 1")[0] < before
+
+
+@pytest.mark.parametrize("seconds", [0, 120])
+def test_the_same_bin_located_twice_before_the_automation_runs(seconds, monkeypatch):
+    """P2: two identical locates queued before the automation runs: the
+    first is stale by the time it runs, so the second must be a locate too,
+    not a paint that keeps a locator the board never got."""
+    c = Cellar(monkeypatch=monkeypatch)
+    data = {"location": "Rack 1", "bin": "A1", "seconds": seconds}
+    c.do("locate_bottle", data, take=False)
+    c.do("locate_bottle", data, take=False)
+    c.take()
+    assert c.boards["Rack 1"].last[1] == (0, 0)
+    if not seconds:
+        c.settle()
+        c.reached()
+
+
+def test_the_grid_sensor_revision_is_the_last_request_sent(monkeypatch):
+    """Found by the queued requests: the automation dropped a paint the
+    budget had sent because a newer request, still waiting for room, had
+    moved the revision on, so the board kept a locator the budget no longer
+    counted. The grid sensor's revision is now the last request sent."""
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("turn_off_racks")
+    c.settle()
+    rack = c.racks[0]
+    sent = c.attrs(rack)["revision"]
+    # No room for any new picture, for now.
+    step = rack_power.step_levels
+    monkeypatch.setattr(rack_power, "step_levels", lambda *a, **k: (step(*a, **k)[0], set()))
+    c.do("show_overview", {"location": "Rack 1"})
+    assert revision(c.hass, "Rack 1") > sent
+    assert c.attrs(rack)["revision"] == sent
+    monkeypatch.setattr(rack_power, "step_levels", step)
+    c.settle()
+    assert c.attrs(rack)["revision"] == revision(c.hass, "Rack 1")
+    c.reached()
+
+
 def _operation(rng: random.Random, c: Cellar) -> tuple[str, dict]:
     rack = rng.choice(["Rack 1", "Rack 2"])
     cells = {"Rack 1": (14, 13), "Rack 2": (7, 7)}[rack]
-    kind = rng.randrange(13)
+    kind = rng.randrange(14)
     if kind == 0:
         return "set_rack_lighting", {
             "location": rack,
@@ -354,14 +457,38 @@ def _operation(rng: random.Random, c: Cellar) -> tuple[str, dict]:
         return "reconnect", {"location": rack}
     if kind == 9:
         return "wait", {"seconds": rng.choice([3, 10, 40])}
+    if kind == 10:
+        return "burst", {}
     return "settle", {}
+
+
+def _burst(c: Cellar, rng: random.Random) -> None:
+    """Two or three requests before the automation runs any of their events
+    (a repeated locate among them now and then)."""
+    calls = []
+    while len(calls) < rng.randint(2, 3):
+        service, data = _operation(rng, c)
+        if service in ("settle", "sync", "reconnect", "wait", "burst"):
+            continue
+        calls.append((service, data))
+        if service == "locate_bottle" and rng.random() < 0.5:
+            calls.append((service, data))
+    for service, data in calls:
+        c.do(service, data, take=False)
+    c.take()
+    c.check(("burst", calls))
 
 
 def _run(c: Cellar, rng: random.Random, steps: int) -> None:
     for _ in range(steps):
         service, data = _operation(rng, c)
-        if service == "settle":
+        if service == "burst":
+            _burst(c, rng)
+        elif service == "settle":
+            # Each time the racks settle, not only at the end: a later
+            # request would hide one that never arrived.
             c.settle()
+            c.reached()
         elif service == "sync":
             c.sync(rng, data["changed"])
         elif service == "reconnect":

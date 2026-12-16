@@ -169,6 +169,18 @@ def test_the_estimate_sensor():
     assert sensor.extra_state_attributes["manual_racks"] == []
 
 
+def test_the_estimate_sensor_shows_a_budget_raised_to_the_least_the_racks_draw():
+    """Gustav, ff63de0: README promises budget and budget_configured."""
+    from cellar_tracker.sensor import RackCurrentSensor
+
+    hass, coordinator = make(budget=1.0)
+    sensor = RackCurrentSensor(coordinator, {}, "a")
+    sensor.hass = hass
+    attrs = sensor.extra_state_attributes
+    assert attrs["budget_configured"] == 1.0
+    assert attrs["budget"] == estimate(hass)["budget"] > 1.0
+
+
 def test_lights_off_does_not_raise_the_levels_before_the_dark_picture_lands():
     """Codex, PR #58: set_levels can reach a board before the dark picture."""
     hass, _ = make()

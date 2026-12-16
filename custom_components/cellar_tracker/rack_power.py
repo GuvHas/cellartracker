@@ -95,6 +95,8 @@ class _Power:
     # Something asked for is waiting for room in the budget.
     hold: bool = False
     cancel_step: Callable[[], None] | None = None
+    # Rebalances when the next locator's hold runs out.
+    cancel_expiry: Callable[[], None] | None = None
     busy: bool = False
     # The estimate the sensors were last told about.
     published: float | None = None
@@ -147,7 +149,7 @@ class Picture:
 
 
 def _locator_key(found: Locator | None) -> tuple[object, ...] | None:
-    return None if found is None else (found.bin, found.colour, found.until)
+    return None if found is None else (found.bin, found.colour, found.until, found.revision)
 
 
 def _budget_a(coordinator: Any) -> float:
@@ -161,9 +163,7 @@ def _budget_a(coordinator: Any) -> float:
     return max(options.budget_a, least_budget_a(racks, options.ambient_rgb))
 
 
-def _loads(
-    hass: HomeAssistant, coordinator: Any
-) -> tuple[dict[str, RackLoad], dict[str, Picture]]:
+def _loads(hass: HomeAssistant, coordinator: Any) -> tuple[dict[str, RackLoad], dict[str, Picture]]:
     data = getattr(coordinator, "data", None)
     states = {} if data is None else data.get("racks") or {}
     now = dt_util.utcnow()
@@ -267,6 +267,8 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
             else (target_level[key], load.locator_level, ambient)
         )
     needs: list[str] = []
+    # A hold ran out: the board changed by itself, so the racks settle again.
+    ran_out = False
     pictures: dict[str, RackLoad] = {}
     for key, load in loads.items():
         asked = requests[key]
@@ -288,13 +290,16 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
             given = replace(given, locator=None)
             state.admitted[key] = given
             display.send_picture(replace(display.last, locator=None))
+            ran_out = True
         if load.fixed is not None or asked.grid is None or not _differs(given, asked):
             continue
         needs.append(key)
         if picture_of(display.last) != picture_of(load):
             pictures[key] = load
     step, allowed = step_levels(state.displays, loads, target, pictures, budget_a)
-    progress = False
+    if settled and set(pictures) - allowed and all(step[key] == sent[key].levels for key in loads):
+        step, allowed = step_levels(state.displays, loads, target, pictures, budget_a, lowest=True)
+    progress = ran_out
     for key in loads:
         record = sent[key]
         if step[key] != record.levels:
@@ -302,29 +307,61 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
             record.revision += 1
             state.displays[key].send_levels(step[key])
             progress = True
-    if progress:
-        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
     waiting = False
+    events: list[tuple[str, dict[str, Any]]] = []
     for key in needs:
         if key in pictures and key not in allowed:
             waiting = True
             continue
-        event_type, data = _event(loads[key].rack.location, state.admitted[key], requests[key], now)
+        events.append(_event(loads[key].rack.location, state.admitted[key], requests[key], now))
         state.displays[key].send_picture(loads[key])
         state.admitted[key] = requests[key]
-        hass.bus.async_fire(event_type, data)
         progress = True
+    if progress:
+        # The grid sensors first: an event's run checks their revision.
+        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
+    for event_type, data in events:
+        hass.bus.async_fire(event_type, data)
     state.hold = waiting
     unsettled = (
-        step != target
-        or waiting
-        or any(display.unsettled for display in state.displays.values())
+        step != target or waiting or any(display.unsettled for display in state.displays.values())
     )
     # Just settled and nothing could move: the budget has no room for what
     # is asked (it is below what the racks draw). Wait for the next change
     # rather than retrying every two seconds.
     _schedule_settle(hass, state, unsettled=unsettled and (progress or not settled))
+    _schedule_expiry(hass, state, requests, now)
     _publish(hass, state)
+
+
+def _schedule_expiry(
+    hass: HomeAssistant, state: _Power, requests: dict[str, Picture], now: datetime
+) -> None:
+    """Work the levels out again when the next locator's hold runs out.
+
+    Nothing else may happen then, and a locator can hold the other racks
+    down: they get their brightness back without waiting for another change.
+    Replaced on every rebalance, so a new or ended locator moves it.
+    """
+    if state.cancel_expiry is not None:
+        state.cancel_expiry()
+        state.cancel_expiry = None
+    ends = [
+        asked.locator.until
+        for asked in requests.values()
+        if asked.locator is not None
+        and asked.locator.until is not None
+        and asked.locator.until > now
+    ]
+    if not ends:
+        return
+
+    @callback
+    def ran_out(_now: object) -> None:
+        state.cancel_expiry = None
+        rebalance(hass)
+
+    state.cancel_expiry = async_call_later(hass, (min(ends) - now).total_seconds(), ran_out)
 
 
 def _last_locator(hass: HomeAssistant, location: str) -> Locator | None:
@@ -449,9 +486,10 @@ def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[]
     def undo() -> None:
         if remove_listener is not None:
             remove_listener()
-        if state.cancel_step is not None:
-            state.cancel_step()
-            state.cancel_step = None
+        for cancel in (state.cancel_step, state.cancel_expiry):
+            if cancel is not None:
+                cancel()
+        state.cancel_step = state.cancel_expiry = None
         if state.coordinator is coordinator:
             state.coordinator = None
             set_change_hook(hass, None)

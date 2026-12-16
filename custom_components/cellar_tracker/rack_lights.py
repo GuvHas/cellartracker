@@ -70,6 +70,9 @@ class Locator:
     # The colour asked for; (0, 0, 0) is the board's own. Kept so a board
     # that reconnects gets the locator back as it was.
     colour: tuple[int, int, int] = (0, 0, 0)
+    # The request that lit it: locating the same bin again is a new locate,
+    # which a board must be sent even if bin, colour and hold match.
+    revision: int = 0
 
 
 @dataclass
@@ -220,10 +223,13 @@ def set_locator(
 ) -> int:
     """Record a locate on this rack and return its new revision."""
     rack = _rack(hass, location)
-    rack.locator = Locator(
-        bin_id, None if seconds <= 0 else now + timedelta(seconds=seconds), colour
-    )
     rack.revision += 1
+    rack.locator = Locator(
+        bin_id,
+        None if seconds <= 0 else now + timedelta(seconds=seconds),
+        colour,
+        rack.revision,
+    )
     _changed(hass)
     return rack.revision
 
@@ -343,7 +349,9 @@ def rack_attributes(
     what the boards were last allowed to be sent, which may still be waiting
     for room in the budget behind what was asked: a sync repaints that
     picture and a board that reconnects gets both back, so nothing reaches a
-    board around the budget.
+    board around the budget. ``revision`` goes with them: the last request
+    the boards were sent, so a run for it is not dropped because a newer
+    request is still waiting for room.
     """
     # Imported here: the budget reads this module's state.
     from .rack_power import admitted, levels_attribute
@@ -354,7 +362,9 @@ def rack_attributes(
         None if overview is None else picture(hass, rack.location, overview, rack.cells, idle_off)
     )
     given = admitted(hass, rack.location)
+    sent_revision = revision(hass, rack.location)
     if given is not None:
+        sent_revision = given.revision
         requested = given.grid
         current = given.locator
         if current is not None and current.until is not None and current.until <= now:
@@ -373,5 +383,5 @@ def rack_attributes(
             "colour": list(current.colour),
         },
         "manual": manual(hass, rack.location),
-        "revision": revision(hass, rack.location),
+        "revision": sent_revision,
     }

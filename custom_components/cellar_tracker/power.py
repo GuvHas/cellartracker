@@ -296,6 +296,8 @@ def step_levels(
     target: Mapping[str, Levels],
     pictures: Mapping[str, RackLoad],
     budget_a: float,
+    *,
+    lowest: bool = False,
 ) -> tuple[dict[str, Levels], set[str]]:
     """The levels to send now on the way to ``target``, and which of the new
     ``pictures`` (by rack, sent right after the levels) may go with them.
@@ -310,6 +312,11 @@ def step_levels(
     A picture that adds nothing to its rack's reserved rows at those levels
     (an all-dark one, say) always goes: it can only lower what the boards
     draw, so Lights off works whatever the budget.
+
+    ``lowest``: the racks settled and a picture still waits although the
+    levels fit, because the levels the boards show now (a locator's, say)
+    leave it no room. Go to the lowest levels, with what fits there: once
+    those have settled the picture can go at them, and the rest follows.
     """
     budget = budget_a * 1000
 
@@ -343,8 +350,11 @@ def step_levels(
     levels: dict[str, Levels] = at(0.0)
     admitted: set[str] = set()
     for subset in subsets:
-        if cost(target, subset) <= budget:
+        if not lowest and cost(target, subset) <= budget:
             levels, admitted = dict(target), subset
+            break
+        if lowest and cost(at(0.0), subset) <= budget:
+            levels, admitted = at(0.0), subset
             break
         if cost(at(0.0), subset) <= budget:
 

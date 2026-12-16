@@ -592,6 +592,7 @@ class RackCurrentSensor(CoordinatorEntity[WineCellarData], SensorEntity):
         shown = estimate(hass)
         return {
             "budget": shown["budget"],
+            "budget_configured": shown["budget_configured"],
             "estimate_complete": shown["complete"],
             "manual_racks": shown["manual_racks"],
             "limited_racks": shown["limited_racks"],
