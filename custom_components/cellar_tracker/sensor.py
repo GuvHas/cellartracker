@@ -23,6 +23,7 @@ from homeassistant.util import dt as dt_util
 from .cellar_data import CellarData, CellarTrackerConfigEntry, RackState, WineCellarData
 from .const import CONF_CURRENCY, DEFAULT_CURRENCY, DOMAIN, normalize_currency
 from .rack_lights import SIGNAL_RACK_LIGHTS, locator, rack_attributes
+from .rack_power import estimate
 from .rack_status import LIGHTING_STATES, lighting_status
 from .racks import Rack
 
@@ -76,6 +77,15 @@ SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
         icon="mdi:led-strip-variant",
         device_class=SensorDeviceClass.ENUM,
         options=LIGHTING_STATES,
+    ),
+    SensorEntityDescription(
+        key="rack_current",
+        translation_key="rack_current",
+        icon="mdi:current-dc",
+        native_unit_of_measurement="A",
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="last_synchronised",
@@ -154,6 +164,8 @@ async def async_setup_entry(
         sensors.append(RackGridSensor(coordinator, device_info, entry.entry_id, rack))
         sensors.append(RackOffRackSensor(coordinator, device_info, entry.entry_id, rack))
         sensors.append(RackLightingSensor(coordinator, device_info, entry.entry_id, rack))
+    if coordinator.racks:
+        sensors.append(RackCurrentSensor(coordinator, device_info, entry.entry_id))
 
     async_add_entities(sensors)
 
@@ -426,7 +438,15 @@ class RackOffRackSensor(_RackSensor):
 
 
 # The rack's requested lighting, on its lighting sensor.
-_LIGHTING_SETTINGS = ("preset", "style", "brightness", "locator_brightness", "ambient_rgb")
+_LIGHTING_SETTINGS = (
+    "preset",
+    "style",
+    "brightness",
+    "effective_brightness",
+    "power_limited",
+    "locator_brightness",
+    "ambient_rgb",
+)
 
 
 class RackLightingSensor(_RackSensor):
@@ -533,4 +553,46 @@ class RackLightingSensor(_RackSensor):
         return {
             key: status[key]
             for key in ("location", *_LIGHTING_SETTINGS, "lit_bins", "bin", "until", "bottles")
+        }
+
+
+class RackCurrentSensor(CoordinatorEntity[WineCellarData], SensorEntity):
+    """What every LED rack together is estimated to draw, in amps.
+
+    The same estimate the shared power budget works with (power.py): from
+    the pictures and levels the racks were sent, not a measurement. Under
+    Manual control a rack's rows set by hand are unknown, so the estimate
+    says it is incomplete and names the racks.
+    """
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: WineCellarData, device_info: DeviceInfo, entry_id: str) -> None:
+        super().__init__(coordinator)
+        self.entity_description = DESCRIPTIONS_BY_KEY["rack_current"]
+        self._attr_unique_id = f"{entry_id}_rack_current"
+        self._attr_device_info = device_info
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_RACK_LIGHTS, self.async_write_ha_state)
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        hass: HomeAssistant | None = self.hass
+        return None if hass is None else estimate(hass)["amps"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        hass: HomeAssistant | None = self.hass
+        if hass is None:
+            return {}
+        shown = estimate(hass)
+        return {
+            "budget": shown["budget"],
+            "estimate_complete": shown["complete"],
+            "manual_racks": shown["manual_racks"],
+            "limited_racks": shown["limited_racks"],
         }

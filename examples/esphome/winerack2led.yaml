@@ -680,6 +680,90 @@ api:
               - script.stop: hold_locator
               - script.execute: render
 
+    # light_rack and replace_rack with the levels the picture is to be shown
+    # at, in one call: nothing else can come between the picture and its
+    # levels, and a call refused for either changes neither, so a board is
+    # never left with a new picture at an old or default brightness. What
+    # the paint blueprint sends from 0.0.47; the plain actions stay for
+    # automations of your own.
+    - action: light_rack_levels
+      variables:
+        grid: string
+        level: int
+        locate_level: int
+        ambient_r: int
+        ambient_g: int
+        ambient_b: int
+      then:
+        - if:
+            condition:
+              lambda: |-
+                ${state_ok}
+                ${accept_grid}
+                ${take_picture}
+                ${accept_levels}
+                if (!accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b)) {
+                  ESP_LOGW("winerack", "light_rack_levels: levels %d/%d %% or colour %d,%d,%d refused",
+                           level, locate_level, ambient_r, ambient_g, ambient_b);
+                  return false;
+                }
+                const int verdict = take_picture(grid, false, id(cell_state), &id(locate_cell),
+                                                 &id(manual_control));
+                if (verdict == kGridWrongLength)
+                  ESP_LOGW("winerack", "light_rack_levels: grid has %u cells, expected %d",
+                           (unsigned) grid.length(), ${rack_cells});
+                else if (verdict == kGridUnknownState)
+                  ESP_LOGW("winerack", "light_rack_levels: grid holds an unknown state");
+                if (verdict != kGridOk) return false;
+                id(overview_level) = level;
+                id(locate_level) = locate_level;
+                id(ambient_r) = ambient_r;
+                id(ambient_g) = ambient_g;
+                id(ambient_b) = ambient_b;
+                return true;
+            then:
+              - script.execute: render
+
+
+    - action: replace_rack_levels
+      variables:
+        grid: string
+        level: int
+        locate_level: int
+        ambient_r: int
+        ambient_g: int
+        ambient_b: int
+      then:
+        - if:
+            condition:
+              lambda: |-
+                ${state_ok}
+                ${accept_grid}
+                ${take_picture}
+                ${accept_levels}
+                if (!accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b)) {
+                  ESP_LOGW("winerack", "replace_rack_levels: levels %d/%d %% or colour %d,%d,%d refused",
+                           level, locate_level, ambient_r, ambient_g, ambient_b);
+                  return false;
+                }
+                const int verdict = take_picture(grid, true, id(cell_state), &id(locate_cell),
+                                                 &id(manual_control));
+                if (verdict == kGridWrongLength)
+                  ESP_LOGW("winerack", "replace_rack_levels: grid has %u cells, expected %d",
+                           (unsigned) grid.length(), ${rack_cells});
+                else if (verdict == kGridUnknownState)
+                  ESP_LOGW("winerack", "replace_rack_levels: grid holds an unknown state");
+                if (verdict != kGridOk) return false;
+                id(overview_level) = level;
+                id(locate_level) = locate_level;
+                id(ambient_r) = ambient_r;
+                id(ambient_g) = ambient_g;
+                id(ambient_b) = ambient_b;
+                return true;
+            then:
+              - script.stop: hold_locator
+              - script.execute: render
+
     - action: light_row
       variables:
         row: string

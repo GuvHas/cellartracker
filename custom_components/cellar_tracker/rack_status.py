@@ -58,17 +58,26 @@ def lighting_status(
     ``preset``, ``style``, ``brightness``, ``locator_brightness`` and
     ``ambient_rgb`` are the rack's requested lighting, kept under Manual
     control too and applied when it goes back to Automatic.
+    ``effective_brightness`` is what the boards are sent within the power
+    budget, ``power_limited`` whether that is less than asked.
     """
     now = dt_util.utcnow() if now is None else now
     options = LightingOptions() if options is None else options
     state = lighting_state(hass, rack, idle_off, now)
     settings = lighting(hass, rack.location)
+    # Imported here: the budget reads the rack state this module reads.
+    from .rack_power import levels as effective, levels_revision
+
     status: dict[str, Any] = {
         "location": rack.location,
         "state": state,
         "preset": preset_of(settings, options.levels),
         "style": settings.style,
         "brightness": settings.brightness,
+        "effective_brightness": effective(hass, rack.location),
+        "power_limited": state != "manual"
+        and effective(hass, rack.location) < settings.brightness,
+        "levels_revision": levels_revision(hass, rack.location),
         "locator_brightness": settings.locator_brightness,
         "ambient_rgb": list(options.ambient_rgb),
         "lit_bins": None,

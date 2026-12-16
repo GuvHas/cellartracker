@@ -1308,6 +1308,8 @@ def test_every_board_takes_the_same_actions_with_the_same_variables():
         "clear_all",
         "set_manual_control",
         "set_levels",
+        "light_rack_levels",
+        "replace_rack_levels",
     }
     for name, surface in surfaces.items():
         assert surface == first, name
@@ -1318,6 +1320,10 @@ def test_every_board_takes_the_same_actions_with_the_same_variables():
         "ambient_r": "int",
         "ambient_g": "int",
         "ambient_b": "int",
+    }
+    assert first["light_rack_levels"] == first["replace_rack_levels"] == {
+        "grid": "string",
+        **first["set_levels"],
     }
     assert first["light_rack"] == first["replace_rack"] == {"grid": "string"}
 
@@ -1334,7 +1340,15 @@ def test_the_picture_actions_are_one_text_on_every_board():
     log message names the rack's last row, and rack 2's light_bin refuses a bin
     the rack does not have, where rack 1's halves let the half that does not
     hold it go dark.)"""
-    for action in ("light_rack", "replace_rack", "clear_all", "set_manual_control", "set_levels"):
+    for action in (
+        "light_rack",
+        "replace_rack",
+        "clear_all",
+        "set_manual_control",
+        "set_levels",
+        "light_rack_levels",
+        "replace_rack_levels",
+    ):
         texts = {name: yaml.safe_dump(_actions(node)[action]) for name, node in NODES.items()}
         assert len(set(texts.values())) == 1, action
 
@@ -1388,6 +1402,35 @@ def test_set_levels_rescales_what_the_board_shows_and_nothing_else():
         assert "hold_locator" not in flat, name
         assert "manual_control" not in flat, name
         assert "cell_state" not in flat, name
+
+
+@pytest.mark.parametrize(
+    ("action", "plain", "replace"),
+    [("light_rack_levels", "light_rack", False), ("replace_rack_levels", "replace_rack", True)],
+)
+def test_a_picture_and_its_levels_are_taken_together_or_not_at_all(action, plain, replace):
+    """One call, so no other call or render can come between them: the
+    levels are checked first, the picture next, and only then are both
+    kept. A refused call leaves the board as it was - never the new picture
+    at the old or the default brightness."""
+    for name, node in NODES.items():
+        body = " ".join(_node_action_lambda(node, action).split())
+        levels = body.index(
+            "if (!accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b))"
+        )
+        picture = body.index(f"take_picture(grid, {'true' if replace else 'false'},")
+        refused = body.index("if (verdict != kGridOk) return false;")
+        kept = body.index("id(overview_level) = level;")
+        assert levels < picture < refused < kept, name
+        for line in (
+            "id(locate_level) = locate_level;",
+            "id(ambient_r) = ambient_r;",
+            "id(ambient_g) = ambient_g;",
+            "id(ambient_b) = ambient_b;",
+        ):
+            assert body.index(line) > refused, (name, line)
+        then = yaml.safe_dump(_actions(node)[action]["then"][0]["if"]["then"])
+        assert then == yaml.safe_dump(_actions(node)[plain]["then"][0]["if"]["then"]), name
 
 
 def test_the_pulse_state_starts_over_after_every_boot():

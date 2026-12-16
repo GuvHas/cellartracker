@@ -289,9 +289,13 @@ def test_the_overview_is_warm_white_on_every_real_bin_in_ambient():
 
 
 def test_the_levels_say_what_the_boards_should_scale_by():
+    from cellar_tracker.rack_power import async_setup_rack_power
+
     hass, coordinator = make(ambient_rgb=(200, 90, 10))
+    async_setup_rack_power(hass, coordinator)
     call(hass, {"location": "Cellar", "brightness": 30, "locator_brightness": 70})
-    assert attributes(hass, coordinator)["levels"] == {
+    levels = attributes(hass, coordinator)["levels"]
+    assert {k: levels[k] for k in ("overview", "locate", "ambient")} == {
         "overview": 30,
         "locate": 70,
         "ambient": [200, 90, 10],
@@ -491,7 +495,18 @@ def test_the_presets_are_a_collapsed_section_of_the_options():
         "preset_level_presentation",
         "preset_level_full",
         "ambient_rgb",
+        "power_budget",
     }
+
+
+def test_the_budget_is_saved_and_read_back():
+    from cellar_tracker.lighting import options_from_entry
+
+    result = submit_presets(presets_flow(), {"power_budget": 12.5})
+    assert result["type"] == "create_entry"
+    assert options_from_entry(result["data"]).budget_a == 12.5
+    assert options_from_entry({}).budget_a == 14.0
+    assert options_from_entry({"power_budget": 40}).budget_a == 14.0
 
 
 def test_the_presets_are_saved_flat_and_read_back():
@@ -566,6 +581,7 @@ def test_the_options_text_explains_the_presets():
             "preset_level_presentation",
             "preset_level_full",
             "ambient_rgb",
+            "power_budget",
         }
         assert {"duplicate_preset_level", "ambient_black", "ambient_range",
                 "preset_level_range"} <= set(options["error"])

@@ -151,6 +151,10 @@ def test_the_coordinator_lives_on_the_entry(hass):
         "cellar_tracker_rack_lighting_loaded",
         "cellar_tracker_rack_lighting_store",
         "cellar_tracker_rack_lights_racks",
+        # The power budget follows the loaded entry, and lets go of it on
+        # unload (tests/test_rack_power.py).
+        "cellar_tracker_rack_power",
+        "cellar_tracker_rack_lights_change_hook",
     }, "nothing else should accumulate in hass.data any more"
     assert entry.runtime_data not in hass.data.values()
 

@@ -37,7 +37,7 @@ overview otherwise, which is how they behaved before there was a choice.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -83,7 +83,23 @@ def _rack(hass: HomeAssistant, location: str) -> _RackLights:
     return racks.setdefault(location_key(location), _RackLights())
 
 
+_CHANGE_HOOK = f"{DOMAIN}_rack_lights_change_hook"
+
+
+def set_change_hook(hass: HomeAssistant, hook: Callable[[HomeAssistant], None] | None) -> None:
+    """Something to run, at once, whenever anything here changes.
+
+    The power budget (rack_power.py): it works the effective levels out again
+    before the change is announced, so an event fired right after it - a
+    paint, a locate - already finds the new levels on the grid sensor.
+    """
+    hass.data[_CHANGE_HOOK] = hook
+
+
 def _changed(hass: HomeAssistant) -> None:
+    hook = hass.data.get(_CHANGE_HOOK)
+    if hook is not None:
+        hook(hass)
     async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
 
 
@@ -260,20 +276,18 @@ def rack_attributes(
 
     ``grid`` is the drinking-window grid, the sensor's state; ``overview`` is
     what the rack shows when nothing else is asked for, in its style.
-    ``levels`` is what the boards scale the picture and the locator by, and
-    the colour of an Ambient bin.
+    ``levels`` is what the boards scale the picture and the locator by, the
+    colour of an Ambient bin, and their own revision: the effective levels,
+    within the power budget (rack_power.py).
     """
-    options = LightingOptions() if options is None else options
+    # Imported here: the budget reads this module's state.
+    from .rack_power import levels_attribute
+
     current = locator(hass, rack.location, now)
     overview = None if grid is None else styled_overview(hass, rack, grid)
-    settings = lighting(hass, rack.location)
     return {
         "overview": overview,
-        "levels": {
-            "overview": settings.brightness,
-            "locate": settings.locator_brightness,
-            "ambient": list(options.ambient_rgb),
-        },
+        "levels": levels_attribute(hass, rack.location),
         "showing": showing(hass, idle_off),
         "highlight_grid": highlight_grid(hass, rack.location),
         "picture": None

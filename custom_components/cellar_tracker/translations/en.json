@@ -55,10 +55,12 @@
               "preset_level_normal": "Normal (%)",
               "preset_level_presentation": "Presentation (%)",
               "preset_level_full": "Full (%)",
-              "ambient_rgb": "Ambient colour"
+              "ambient_rgb": "Ambient colour",
+              "power_budget": "Power budget for all racks (A)"
             },
             "data_description": {
-              "ambient_rgb": "At full brightness. A bright white on every bin draws far more current than the drinking-window colours: the default warm white keeps the racks within their power limits."
+              "ambient_rgb": "At full brightness. A bright white on every bin draws far more current than the drinking-window colours: the default warm white keeps the racks within their power limits.",
+              "power_budget": "What every LED rack together may draw, by the integration's estimate. Racks that would draw more are dimmed together by the same factor; the dashboard shows the brightness asked for and what they get. 14 A leaves headroom on a 16 A supply. An estimate: the boards' own current limit and the fuses still protect the wiring."
             }
           }
         }
@@ -143,6 +145,29 @@
           },
           "ambient_rgb": {
             "name": "Ambient colour"
+          },
+          "effective_brightness": {
+            "name": "Effective brightness"
+          },
+          "power_limited": {
+            "name": "Held back by the power budget"
+          }
+        }
+      },
+      "rack_current": {
+        "name": "LED racks estimated current",
+        "state_attributes": {
+          "budget": {
+            "name": "Power budget"
+          },
+          "estimate_complete": {
+            "name": "Estimate complete"
+          },
+          "manual_racks": {
+            "name": "Racks under manual control"
+          },
+          "limited_racks": {
+            "name": "Racks held back by the budget"
           }
         }
       }

@@ -40,6 +40,11 @@ MAX_LEVEL = 100
 # Option keys: one level per preset, and Ambient's colour.
 CONF_PRESET_LEVEL = "preset_level_{}"
 CONF_AMBIENT_RGB = "ambient_rgb"
+# Amps every LED rack together may draw, by the integration's estimate.
+CONF_POWER_BUDGET = "power_budget"
+DEFAULT_POWER_BUDGET = 14.0
+MIN_POWER_BUDGET = 1.0
+MAX_POWER_BUDGET = 16.0
 
 
 def preset_style(preset: str) -> str:
@@ -62,6 +67,7 @@ class LightingOptions:
 
     levels: Mapping[str, int] = field(default_factory=lambda: dict(DEFAULT_PRESET_LEVELS))
     ambient_rgb: tuple[int, int, int] = DEFAULT_AMBIENT_RGB
+    budget_a: float = DEFAULT_POWER_BUDGET
 
     def level(self, preset: str) -> int:
         """The preset's level, the default where the options leave it out."""
@@ -80,13 +86,19 @@ def options_from_entry(options: Mapping[str, Any]) -> LightingOptions:
     }
     ambient = options.get(CONF_AMBIENT_RGB, DEFAULT_AMBIENT_RGB)
     try:
+        budget = float(options.get(CONF_POWER_BUDGET, DEFAULT_POWER_BUDGET))
+    except (TypeError, ValueError):
+        budget = DEFAULT_POWER_BUDGET
+    if not MIN_POWER_BUDGET <= budget <= MAX_POWER_BUDGET:
+        budget = DEFAULT_POWER_BUDGET
+    try:
         levels = {preset: int(level) for preset, level in levels.items()}
         rgb = tuple(int(c) for c in ambient)
     except (TypeError, ValueError):
-        return LightingOptions()
+        return LightingOptions(budget_a=budget)
     if options_errors(levels, rgb) or len(rgb) != 3:
-        return LightingOptions()
-    return LightingOptions(levels, (rgb[0], rgb[1], rgb[2]))
+        return LightingOptions(budget_a=budget)
+    return LightingOptions(levels, (rgb[0], rgb[1], rgb[2]), budget)
 
 
 def preset_of(settings: LightingSettings, levels: Mapping[str, int]) -> str:

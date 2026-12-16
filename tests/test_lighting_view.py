@@ -83,6 +83,9 @@ FULL = {
     "preset": "full",
     "style": "colours",
     "brightness": 100,
+    "effective_brightness": 100,
+    "power_limited": False,
+    "levels_revision": 0,
     "locator_brightness": 100,
     "ambient_rgb": [255, 140, 40],
 }

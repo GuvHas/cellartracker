@@ -39,8 +39,12 @@ from .const import (
 )
 from .lighting import (
     CONF_AMBIENT_RGB,
+    CONF_POWER_BUDGET,
     CONF_PRESET_LEVEL,
     DEFAULT_AMBIENT_RGB,
+    DEFAULT_POWER_BUDGET,
+    MAX_POWER_BUDGET,
+    MIN_POWER_BUDGET,
     DEFAULT_PRESET_LEVELS,
     MAX_LEVEL,
     MIN_LEVEL,
@@ -173,6 +177,7 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
             for key, preset in zip(_PRESET_KEYS, PRESETS, strict=True)
         }
         saved[CONF_AMBIENT_RGB] = list(options.get(CONF_AMBIENT_RGB, DEFAULT_AMBIENT_RGB))
+        saved[CONF_POWER_BUDGET] = options.get(CONF_POWER_BUDGET, DEFAULT_POWER_BUDGET)
         return saved
 
     def _presets_schema(self, shown: dict[str, Any]) -> vol.Schema:
@@ -191,6 +196,17 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
         fields[vol.Optional(CONF_AMBIENT_RGB, default=shown[CONF_AMBIENT_RGB])] = (
             ColorRGBSelector()
         )
+        fields[vol.Optional(CONF_POWER_BUDGET, default=shown[CONF_POWER_BUDGET])] = (
+            NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_POWER_BUDGET,
+                    max=MAX_POWER_BUDGET,
+                    step=0.5,
+                    unit_of_measurement="A",
+                    mode=NumberSelectorMode.BOX,
+                )
+            )
+        )
         return vol.Schema(fields)
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -208,7 +224,11 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
             # groups them.
             presets.update(user_input.pop(SECTION_LIGHTING_PRESETS, None) or {})
             presets = {
-                key: [int(c) for c in value] if key == CONF_AMBIENT_RGB else int(value)
+                key: [int(c) for c in value]
+                if key == CONF_AMBIENT_RGB
+                else float(value)
+                if key == CONF_POWER_BUDGET
+                else int(value)
                 for key, value in presets.items()
             }
             preset_errors = options_errors(
