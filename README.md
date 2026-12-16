@@ -1007,8 +1007,10 @@ older, lower setting is treated as that minimum (the estimate sensor shows both 
 `budget_configured`), so a request never waits for a budget it can never get. Two seconds
 is a schedule, not an acknowledgement: a board that was offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
 `estimate_complete: false` and the `manual_racks` while a rack is under Manual control, whose
-hand-set rows are unknown. Such a rack keeps reserved everything its boards may show when the
-switch goes on, at the level they have, and the other racks share what is left. Turning the
+hand-set rows are unknown. Such a rack keeps reserved every picture and level its boards may show
+when the switch goes on, including brightness changes still on their way (the automation sends a
+rack under Manual control no levels, and each of rack 1's boards may or may not have got the
+last ones), until a picture is sent to it again; the other racks share what is left. Turning the
 switch on reaches the boards at once and drops a paint or locate sent before it and not yet run;
 turning it off ends Manual control on the boards at once too, even when the new picture still waits
 for room, and a Manual event still on its way then sends nothing. It is an estimate: the fuses,

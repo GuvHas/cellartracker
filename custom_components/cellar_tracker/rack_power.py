@@ -343,11 +343,16 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
         # boards may show now (several pictures, after Manual control
         # dropped one on its way) and the new picture cannot share the
         # budget during the change. Go through dark, which only lowers the
-        # draw and always goes; from dark the new picture only adds.
+        # draw and always goes; from dark the new picture only adds. Also for
+        # a rack already sent dark whose boards may still show several
+        # things since Manual control: a dark picture, with its levels,
+        # leaves them one thing to show.
         for key in needs:
             load = loads[key]
             dark = "." * load.rack.cells
-            if key not in pictures or key in allowed or state.admitted[key].grid == dark:
+            if key not in pictures or key in allowed:
+                continue
+            if state.admitted[key].grid == dark and not state.displays[key].held:
                 continue
             blank = Picture(dark, None, requests[key].revision)
             events.append(_event(load.rack.location, state.admitted[key], blank, now))

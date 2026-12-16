@@ -239,9 +239,10 @@ class Display:
     boards had time to take everything (``settled``), it shows the last.
 
     ``held``: the rack went under Manual control, which drops what was sent
-    before it and not yet run, so the last picture may never have landed.
-    Until a picture is sent again every picture it may show stays reserved,
-    at the levels it has.
+    before it and not yet run (pictures and levels), so neither the last
+    picture nor the last levels may have landed, on either of rack 1's
+    boards. Until a picture is sent again every picture-and-level it may
+    show stays reserved.
     """
 
     last: RackLoad
@@ -275,17 +276,21 @@ class Display:
         self.last = load
 
     def settled(self) -> None:
-        shown = [load for load, _ in self.states.values()] if self.held else [self.last]
-        self.states = {(picture_of(load), self.levels): (load, self.levels) for load in shown}
         self.in_flight = set()
+        if self.held:
+            # Under Manual control the automation sends a rack no levels, and
+            # each of rack 1's boards may have got the last ones or not: every
+            # picture-and-level it may show stays reserved, until a picture
+            # (which carries its levels) is sent again.
+            return
+        self.states = {(picture_of(self.last), self.levels): (self.last, self.levels)}
 
     @property
     def unsettled(self) -> bool:
+        # A held rack keeping several states has nothing left to settle.
         if self.in_flight:
             return True
-        if self.held:
-            return any(levels != self.levels for _, levels in self.states.values())
-        return len(self.states) > 1
+        return not self.held and len(self.states) > 1
 
     def rows(self) -> Rows:
         return reserve(*(shown_rows(load, levels) for load, levels in self.states.values()))

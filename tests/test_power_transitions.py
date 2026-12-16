@@ -60,6 +60,11 @@ class Board:
     # Under Manual control: set_manual_control(true) arrived, and no
     # replace_rack or light_bin has ended it since.
     manual: bool = False
+    # Went under Manual control with levels perhaps on their way: the
+    # automation sends no set_levels to a rack under it, and rack 1's two
+    # boards may each have got them or not. Every picture and level it may
+    # show stays possible until a picture (with its levels) arrives.
+    held: bool = False
 
     def levels(self, pair: tuple[int, int]) -> None:
         self.shown |= {(grid, cell, *pair) for grid, cell, _l, _k in self.shown}
@@ -70,9 +75,11 @@ class Board:
     def picture(self, grid: str, cell: tuple[int, int] | None, pair: tuple[int, int]) -> None:
         self.shown |= {(grid, cell, *levels) for levels in self.in_flight | {pair}}
         self.last = (grid, cell, *pair)
+        self.held = False
 
     def settle(self) -> None:
-        self.shown = {self.last}
+        if not self.held:
+            self.shown = {self.last}
         self.in_flight = set()
 
     def worst(self, rack, ambient) -> tuple[float, ...]:
@@ -155,7 +162,12 @@ class Cellar:
         """
         for rack in self.racks:
             board = self.boards[rack.location]
-            if board.last is not None and board.last[2:] != self.pair(rack.location):
+            # The automation sends no set_levels to a rack under Manual control.
+            if (
+                board.last is not None
+                and board.last[2:] != self.pair(rack.location)
+                and not board.manual
+            ):
                 board.levels(self.pair(rack.location))
         for kind, data in self.hass.bus.events:
             board = self.boards.get(data.get("location"))
@@ -171,6 +183,7 @@ class Cellar:
                 # Sent only while the switch still says so.
                 if self.attrs(rack)["manual"] == data["manual"]:
                     board.manual = data["manual"]
+                    board.held = board.held or board.manual
                 continue
             if kind == EVENT_RACK_PAINT:
                 # A new style under a running locator keeps the locator.
@@ -503,6 +516,61 @@ def test_manual_and_a_locate_queued_together(first, monkeypatch):
         assert board.last[1] is None
 
 
+# --- Gustav's review of 88691b3 ----------------------------------------------
+
+
+def _dim_rack_1_then_manual(c: Cellar) -> None:
+    """Rack 1 asked 45 % and put under Manual control before the automation
+    ran: its boards may keep 59 %, or one of them may have got 45 %."""
+    c.do("set_rack_lighting", {"location": "Rack 1", "brightness": 45}, take=False)
+    c.set_manual("Rack 1", True, take=False)
+    c.take()
+    c.check("manual during dimming")
+
+
+def test_manual_before_dimming_lands_keeps_the_old_brightness_reserved(monkeypatch):
+    c = Cellar(monkeypatch=monkeypatch)
+    _dim_rack_1_then_manual(c)
+    assert c.boards["Rack 1"].manual
+    c.settle()
+    c.do("set_rack_lighting", {"location": "Rack 2", "brightness": 100})
+    c.settle()
+    c.reached()
+
+
+def test_the_reservation_survives_many_settles_without_retrying(monkeypatch):
+    c = Cellar(monkeypatch=monkeypatch)
+    _dim_rack_1_then_manual(c)
+    for brightness in (100, 30, 100, 80):
+        c.do("set_rack_lighting", {"location": "Rack 2", "brightness": brightness})
+        c.settle()
+        c.reached()
+    assert not [t for t in c.hass.later if not t[2]], "still retrying"
+
+
+def test_manual_during_a_brightness_increase_does_not_loop(monkeypatch):
+    c = Cellar(monkeypatch=monkeypatch)
+    c.do("set_rack_lighting", {"location": "Rack 2", "brightness": 10})
+    c.settle()
+    c.do("set_rack_lighting", {"location": "Rack 2", "brightness": 100}, take=False)
+    c.set_manual("Rack 1", True, take=False)
+    c.take()
+    c.settle()
+    c.reached()
+
+
+def test_back_to_automatic_releases_the_reservation(monkeypatch):
+    c = Cellar(monkeypatch=monkeypatch)
+    _dim_rack_1_then_manual(c)
+    c.settle()
+    c.do("set_rack_lighting", {"location": "Rack 2", "brightness": 100})
+    c.settle()
+    c.set_manual("Rack 1", False)
+    c.settle()
+    c.reached()  # each rack at the brightness the budget allows now
+    assert len(rack_power._power(c.hass).displays["rack 1"].states) == 1
+
+
 def _operation(rng: random.Random, c: Cellar) -> tuple[str, dict]:
     rack = rng.choice(["Rack 1", "Rack 2"])
     cells = {"Rack 1": (14, 13), "Rack 2": (7, 7)}[rack]
@@ -606,3 +674,14 @@ def test_random_operations_near_the_least_the_racks_draw(seed, budget_a, monkeyp
     if a rack line grew since; just above it most of the time is spent
     waiting for room."""
     _run(Cellar(budget_a=budget_a, monkeypatch=monkeypatch), random.Random(seed), 60)
+
+
+@pytest.mark.parametrize(
+    ("budget_a", "seed"),
+    [(3.0, 1008), (3.0, 1025), (2.0, 1047), (1.5, 1046)],
+)
+def test_random_runs_that_once_failed(budget_a, seed, monkeypatch):
+    """Longer runs the wider randomized search found: Manual control holding
+    the budget, a retry loop near the minimum, a rack that had to go through
+    dark to let go of what it might show since Manual control."""
+    _run(Cellar(budget_a=budget_a, monkeypatch=monkeypatch), random.Random(seed), 100)
