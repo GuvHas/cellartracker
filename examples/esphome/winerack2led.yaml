@@ -704,7 +704,8 @@ api:
                 ${accept_levels}
                 if (!accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b)) {
                   ESP_LOGW("winerack", "light_rack_levels: levels %d/%d %% or colour %d,%d,%d refused",
-                           level, locate_level, ambient_r, ambient_g, ambient_b);
+                           (int) level, (int) locate_level, (int) ambient_r,
+                           (int) ambient_g, (int) ambient_b);
                   return false;
                 }
                 const int verdict = take_picture(grid, false, id(cell_state), &id(locate_cell),
@@ -716,10 +717,10 @@ api:
                   ESP_LOGW("winerack", "light_rack_levels: grid holds an unknown state");
                 if (verdict != kGridOk) return false;
                 id(overview_level) = level;
-                id(locate_level) = locate_level;
-                id(ambient_r) = ambient_r;
-                id(ambient_g) = ambient_g;
-                id(ambient_b) = ambient_b;
+                id(locator_pct) = locate_level;
+                id(ambient_red) = ambient_r;
+                id(ambient_green) = ambient_g;
+                id(ambient_blue) = ambient_b;
                 return true;
             then:
               - script.execute: render
@@ -743,7 +744,8 @@ api:
                 ${accept_levels}
                 if (!accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b)) {
                   ESP_LOGW("winerack", "replace_rack_levels: levels %d/%d %% or colour %d,%d,%d refused",
-                           level, locate_level, ambient_r, ambient_g, ambient_b);
+                           (int) level, (int) locate_level, (int) ambient_r,
+                           (int) ambient_g, (int) ambient_b);
                   return false;
                 }
                 const int verdict = take_picture(grid, true, id(cell_state), &id(locate_cell),
@@ -755,10 +757,10 @@ api:
                   ESP_LOGW("winerack", "replace_rack_levels: grid holds an unknown state");
                 if (verdict != kGridOk) return false;
                 id(overview_level) = level;
-                id(locate_level) = locate_level;
-                id(ambient_r) = ambient_r;
-                id(ambient_g) = ambient_g;
-                id(ambient_b) = ambient_b;
+                id(locator_pct) = locate_level;
+                id(ambient_red) = ambient_r;
+                id(ambient_green) = ambient_g;
+                id(ambient_blue) = ambient_b;
                 return true;
             then:
               - script.stop: hold_locator
@@ -887,15 +889,16 @@ api:
                 if (accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b))
                   return true;
                 ESP_LOGW("winerack", "set_levels: levels %d/%d %% or colour %d,%d,%d refused",
-                         level, locate_level, ambient_r, ambient_g, ambient_b);
+                         (int) level, (int) locate_level, (int) ambient_r,
+                         (int) ambient_g, (int) ambient_b);
                 return false;
             then:
               - lambda: |-
                   id(overview_level) = level;
-                  id(locate_level) = locate_level;
-                  id(ambient_r) = ambient_r;
-                  id(ambient_g) = ambient_g;
-                  id(ambient_b) = ambient_b;
+                  id(locator_pct) = locate_level;
+                  id(ambient_red) = ambient_r;
+                  id(ambient_green) = ambient_g;
+                  id(ambient_blue) = ambient_b;
               - script.execute: render
 
 ota:
@@ -1096,19 +1099,19 @@ globals:
     type: int
     restore_value: false
     initial_value: '100'
-  - id: locate_level
+  - id: locator_pct
     type: int
     restore_value: false
     initial_value: '100'
-  - id: ambient_r
+  - id: ambient_red
     type: int
     restore_value: false
     initial_value: '${colour_ambient_r}'
-  - id: ambient_g
+  - id: ambient_green
     type: int
     restore_value: false
     initial_value: '${colour_ambient_g}'
-  - id: ambient_b
+  - id: ambient_blue
     type: int
     restore_value: false
     initial_value: '${colour_ambient_b}'
@@ -1202,8 +1205,8 @@ script:
           if (!leave_strands) {
             compose_cells(id(cell_state), id(locate_cell),
                           Color(id(locate_r), id(locate_g), id(locate_b)), id(ota_active),
-                          id(overview_level), id(locate_level),
-                          Color(id(ambient_r), id(ambient_g), id(ambient_b)), id(cell_rgb));
+                          id(overview_level), id(locator_pct),
+                          Color(id(ambient_red), id(ambient_green), id(ambient_blue)), id(cell_rgb));
           }
           // The bin the strands' effects breathe; see paint_pulse.
           id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active),

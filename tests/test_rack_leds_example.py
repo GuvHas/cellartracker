@@ -1399,10 +1399,10 @@ def test_set_levels_rescales_what_the_board_shows_and_nothing_else():
         stored = " ".join(then[0]["if"]["then"][0]["lambda"].split())
         for line in (
             "id(overview_level) = level;",
-            "id(locate_level) = locate_level;",
-            "id(ambient_r) = ambient_r;",
-            "id(ambient_g) = ambient_g;",
-            "id(ambient_b) = ambient_b;",
+            "id(locator_pct) = locate_level;",
+            "id(ambient_red) = ambient_r;",
+            "id(ambient_green) = ambient_g;",
+            "id(ambient_blue) = ambient_b;",
         ):
             assert line in stored, (name, line)
         assert {"script.execute": "render"} in then[0]["if"]["then"], name
@@ -1430,10 +1430,10 @@ def test_a_picture_and_its_levels_are_taken_together_or_not_at_all(action, plain
         kept = body.index("id(overview_level) = level;")
         assert levels < picture < refused < kept, name
         for line in (
-            "id(locate_level) = locate_level;",
-            "id(ambient_r) = ambient_r;",
-            "id(ambient_g) = ambient_g;",
-            "id(ambient_b) = ambient_b;",
+            "id(locator_pct) = locate_level;",
+            "id(ambient_red) = ambient_r;",
+            "id(ambient_green) = ambient_g;",
+            "id(ambient_blue) = ambient_b;",
         ):
             assert body.index(line) > refused, (name, line)
         then = yaml.safe_dump(_actions(node)[action]["then"][0]["if"]["then"])
@@ -1452,6 +1452,24 @@ def test_every_picture_the_blueprints_send_carries_its_levels():
             # the run took at its start.
             assert all("state_attr(grid_sensor, 'levels')" in str(call["data"][k])
                        for k in ("level", "locate_level", "ambient_r")), call
+
+
+def test_no_action_variable_hides_a_global():
+    """ESPHome turns id(x) into x->value(); an action variable named like a
+    global shadows it inside that action's lambdas, and the build fails."""
+    for name, node in NODES.items():
+        globals_ = {g["id"] for g in node["globals"]}
+        for action in node["api"]["actions"]:
+            clash = globals_ & set(action.get("variables", {}))
+            assert not clash, (name, action["action"], clash)
+
+
+def test_the_level_logs_print_plain_ints():
+    """Action int variables are int32_t on the ESP32: %d needs a cast."""
+    for name, node in NODES.items():
+        for action in ("set_levels", "light_rack_levels", "replace_rack_levels"):
+            body = " ".join(_node_action_lambda(node, action).split())
+            assert "(int) level, (int) locate_level, (int) ambient_r," in body, (name, action)
 
 
 def test_the_pulse_state_starts_over_after_every_boot():
@@ -1480,12 +1498,14 @@ def test_levels_start_at_full_after_every_boot():
     for name, node in NODES.items():
         globals_ = {g["id"]: g for g in node["globals"]}
         subs = node["substitutions"]
-        for level in ("overview_level", "locate_level"):
+        for level in ("overview_level", "locator_pct"):
             assert globals_[level]["restore_value"] is False, name
             assert globals_[level]["initial_value"] == "100", name
-        for channel, value in zip("rgb", ("255", "140", "40"), strict=True):
+        for channel, colour, value in zip(
+            "rgb", ("red", "green", "blue"), ("255", "140", "40"), strict=True
+        ):
             assert subs[f"colour_ambient_{channel}"] == value, name
-            ambient = globals_[f"ambient_{channel}"]
+            ambient = globals_[f"ambient_{colour}"]
             assert ambient["initial_value"] == f"${{colour_ambient_{channel}}}", name
             assert ambient["restore_value"] is False, name
 
@@ -1504,8 +1524,8 @@ def test_render_feeds_the_tested_functions_the_boards_real_state():
     # The levels and ambient colour set_levels leaves are what the picture is
     # composed at.
     assert (
-        "id(ota_active), id(overview_level), id(locate_level),"
-        " Color(id(ambient_r), id(ambient_g), id(ambient_b)), id(cell_rgb));"
+        "id(ota_active), id(overview_level), id(locator_pct),"
+        " Color(id(ambient_red), id(ambient_green), id(ambient_blue)), id(cell_rgb));"
     ) in flat
     for wired in (
         "strand_effect(id(pulse_cell), ${node_first_row} + s)",
