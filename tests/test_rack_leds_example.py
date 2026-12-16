@@ -35,7 +35,7 @@ import pytest
 import yaml
 
 from cellar_tracker.cellar_data import _drink_window_counts
-from cellar_tracker.racks import STATES, bottles_off_rack, parse_racks, rack_grid
+from cellar_tracker.racks import AMBIENT, STATES, bottles_off_rack, parse_racks, rack_grid
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXAMPLES = REPO_ROOT / "examples"
@@ -842,18 +842,18 @@ def _node_actions(node: dict) -> dict[str, set[str]]:
     }
 
 
-def _calls(node: object) -> list[dict]:
+def _calls(node: object, domain: str = "esphome.") -> list[dict]:
     """Every ESPHome action call in a blueprint, wherever it is nested."""
     found = []
     if isinstance(node, dict):
         target = node.get("action")
-        if isinstance(target, str) and target.startswith("esphome."):
+        if isinstance(target, str) and target.startswith(domain):
             found.append(node)
         for value in node.values():
-            found.extend(_calls(value))
+            found.extend(_calls(value, domain))
     elif isinstance(node, list):
         for item in node:
-            found.extend(_calls(item))
+            found.extend(_calls(item, domain))
     return found
 
 
@@ -880,7 +880,13 @@ def _blueprint_calls() -> list[dict]:
 def test_the_blueprints_call_the_nodes():
     """The rest of this section proves nothing if it finds no calls."""
     names = {_action(c) for c in _blueprint_calls()}
-    assert names == {"light_rack", "replace_rack", "light_bin", "clear_all", "set_manual_control"}
+    assert names == {
+        "light_rack_levels",
+        "replace_rack_levels",
+        "set_levels",
+        "light_bin",
+        "set_manual_control",
+    }
 
 
 def test_every_call_goes_to_every_board_on_the_rack():
@@ -932,12 +938,19 @@ def test_every_field_the_blueprints_send_is_a_variable_the_node_takes():
             assert set(data or {}) == _node_actions(node)[_action(call)], call["action"]
 
 
-def test_the_locator_sends_exactly_the_variables_light_bin_takes():
-    """It builds its payload once and hands the same dict to every board."""
-    locate = _controls_choose()["choose"][0]["sequence"]
-    payload = locate[0]["variables"]["payload"]
-    for node in NODES.values():
-        assert set(payload) == _node_actions(node)["light_bin"]
+def test_the_controls_script_sends_nothing_to_the_boards():
+    """Gustav's review of PR #58: an overview the script sent itself reached
+    the boards at levels worked out for the picture the integration thought
+    they showed. Every command now asks the integration, for this rack."""
+    assert _calls(CONTROLS) == []
+    calls = _calls(CONTROLS, "")
+    assert {call["action"] for call in calls} == {
+        "cellar_tracker.locate_bottle",
+        "cellar_tracker.show_overview",
+        "cellar_tracker.turn_off_racks",
+    }
+    for call in calls:
+        assert call["data"]["location"] == "{{ state_attr(grid_sensor, 'location') }}"
 
 
 def test_the_blueprints_name_the_example_boards():
@@ -948,14 +961,22 @@ def test_the_blueprints_name_the_example_boards():
         assert set(re.findall(r"winerack\w+", text)) == set(NODES)
 
 
+# The controls script's node names, from before 0.0.47: kept so scripts made
+# with them still load, optional, and read by nothing.
+UNUSED_INPUTS = {"wine_rack_controls.yaml": {"nodes"}}
+
+
 def test_every_input_a_blueprint_declares_is_used_and_vice_versa():
     """An unused input is a question the user answers for nothing; an
     !input with no declaration fails to import."""
     for path in BLUEPRINT_FILES:
         text = path.read_text()
-        declared = set(_load(path)["blueprint"]["input"])
+        inputs = _load(path)["blueprint"]["input"]
+        unused = UNUSED_INPUTS.get(path.name, set())
         used = set(re.findall(r"!input (\w+)", text))
-        assert declared == used, path.name
+        assert set(inputs) - unused == used, path.name
+        for name in unused:
+            assert name not in used and "default" in inputs[name], name
 
 
 def test_the_blueprints_read_the_integrations_own_sensors():
@@ -991,9 +1012,9 @@ def test_every_state_the_integration_emits_is_a_state_the_nodes_draw():
 
     The grid sensors index racks.STATES with a rank; the nodes switch on the
     same characters. Adding a state to one side without the other paints an
-    occupied bin as empty.
+    occupied bin as empty. Ambient's W is emitted too, by the overview picture.
     """
-    emitted = set(STATES) - {"."}
+    emitted = (set(STATES) - {"."}) | {AMBIENT}
     for node in NODES.values():
         drawn = set(re.findall(r"case '([A-Z])':", node["substitutions"]["colour_of"]))
         assert emitted == drawn, "the integration and a node disagree about the states"
@@ -1108,9 +1129,11 @@ def test_each_command_does_what_its_label_says():
     assert {o["value"] for o in options} == {"locate", "overview", "off"}
     locate, off = _controls_choose()["choose"]
     assert "'locate'" in locate["conditions"]
-    assert [_action(c) for c in _calls(locate)] == ["light_bin"]
+    assert [c["action"] for c in _calls(locate, "")] == ["cellar_tracker.locate_bottle"]
     assert "'off'" in off["conditions"]
-    assert [_action(c) for c in _calls(off)] == ["clear_all"]
+    assert [c["action"] for c in _calls(off, "")] == ["cellar_tracker.turn_off_racks"]
+    overview = _controls_choose()["default"]
+    assert [c["action"] for c in _calls(overview, "")] == ["cellar_tracker.show_overview"]
 
 
 def test_the_paint_automation_answers_the_dashboards_events():
@@ -1134,11 +1157,16 @@ def test_each_rack_answers_only_events_for_its_own_location():
 
 
 def test_the_showing_attribute_changing_is_not_a_reason_to_repaint():
-    """It changes with every dashboard request; only the grid and the sync
-    themselves are."""
-    by_id = {t["id"]: t for t in PAINT["triggers"] if t["trigger"] == "state"}
-    assert "to" in by_id["grid"] and by_id["grid"]["to"] is None
-    assert "to" in by_id["synced"] and by_id["synced"]["to"] is None
+    """It changes with every dashboard request; only the grid, the levels
+    and the sync themselves are. A new style (the overview attribute) comes
+    as the integration's paint event, through the power budget."""
+    state = [t for t in PAINT["triggers"] if t["trigger"] == "state"]
+    grid = [t for t in state if t["id"] == "grid" and "attribute" not in t]
+    (synced,) = [t for t in state if t["id"] == "synced"]
+    assert len(grid) == 1 and "to" in grid[0] and grid[0]["to"] is None
+    assert "to" in synced and synced["to"] is None
+    watched = {t["attribute"] for t in state if "attribute" in t}
+    assert watched == {"levels"}
 
 
 def test_the_showing_values_the_blueprint_checks_are_the_integrations():
@@ -1187,7 +1215,7 @@ def test_the_node_names_are_one_box():
 
 
 def test_node_names_are_read_however_they_are_typed():
-    for blueprint in (PAINT, CONTROLS):
+    for blueprint in (PAINT,):
         for typed in (
             "winerack1aled, winerack1bled",
             "winerack1aled,winerack1bled",
@@ -1201,7 +1229,7 @@ def test_node_names_are_read_however_they_are_typed():
 
 def test_automations_saved_with_a_list_of_names_keep_working():
     """Made before the box was one, they hold a list."""
-    for blueprint in (PAINT, CONTROLS):
+    for blueprint in (PAINT,):
         assert _node_names(blueprint, ["winerack1aled", " winerack1b-led"]) == [
             "winerack1aled",
             "winerack1b_led",
@@ -1303,10 +1331,24 @@ def test_every_board_takes_the_same_actions_with_the_same_variables():
         "light_bin",
         "clear_all",
         "set_manual_control",
+        "set_levels",
+        "light_rack_levels",
+        "replace_rack_levels",
     }
     for name, surface in surfaces.items():
         assert surface == first, name
     assert first["set_manual_control"] == {"manual": "bool"}
+    assert first["set_levels"] == {
+        "level": "int",
+        "locate_level": "int",
+        "ambient_r": "int",
+        "ambient_g": "int",
+        "ambient_b": "int",
+    }
+    assert first["light_rack_levels"] == first["replace_rack_levels"] == {
+        "grid": "string",
+        **first["set_levels"],
+    }
     assert first["light_rack"] == first["replace_rack"] == {"grid": "string"}
 
 
@@ -1322,7 +1364,15 @@ def test_the_picture_actions_are_one_text_on_every_board():
     log message names the rack's last row, and rack 2's light_bin refuses a bin
     the rack does not have, where rack 1's halves let the half that does not
     hold it go dark.)"""
-    for action in ("light_rack", "replace_rack", "clear_all", "set_manual_control"):
+    for action in (
+        "light_rack",
+        "replace_rack",
+        "clear_all",
+        "set_manual_control",
+        "set_levels",
+        "light_rack_levels",
+        "replace_rack_levels",
+    ):
         texts = {name: yaml.safe_dump(_actions(node)[action]) for name, node in NODES.items()}
         assert len(set(texts.values())) == 1, action
 
@@ -1354,6 +1404,91 @@ def test_a_request_made_on_purpose_ends_manual_control_on_the_board():
         assert "take_picture(grid, false," in background, name
 
 
+def test_set_levels_rescales_what_the_board_shows_and_nothing_else():
+    """Checked whole by accept_levels (run in tests/cpp), then stored and
+    redrawn: no new picture, the locator keeps its hold, and Manual control
+    is not ended - brightness set under it waits for Automatic."""
+    for name, node in NODES.items():
+        then = _actions(node)["set_levels"]["then"]
+        flat = yaml.safe_dump(then)
+        check = then[0]["if"]["condition"]["lambda"]
+        assert "accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b)" in check, name
+        stored = " ".join(then[0]["if"]["then"][0]["lambda"].split())
+        for line in (
+            "id(overview_level) = level;",
+            "id(locator_pct) = locate_level;",
+            "id(ambient_red) = ambient_r;",
+            "id(ambient_green) = ambient_g;",
+            "id(ambient_blue) = ambient_b;",
+        ):
+            assert line in stored, (name, line)
+        assert {"script.execute": "render"} in then[0]["if"]["then"], name
+        assert "hold_locator" not in flat, name
+        assert "manual_control" not in flat, name
+        assert "cell_state" not in flat, name
+
+
+@pytest.mark.parametrize(
+    ("action", "plain", "replace"),
+    [("light_rack_levels", "light_rack", False), ("replace_rack_levels", "replace_rack", True)],
+)
+def test_a_picture_and_its_levels_are_taken_together_or_not_at_all(action, plain, replace):
+    """One call, so no other call or render can come between them: the
+    levels are checked first, the picture next, and only then are both
+    kept. A refused call leaves the board as it was - never the new picture
+    at the old or the default brightness."""
+    for name, node in NODES.items():
+        body = " ".join(_node_action_lambda(node, action).split())
+        levels = body.index(
+            "if (!accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b))"
+        )
+        picture = body.index(f"take_picture(grid, {'true' if replace else 'false'},")
+        refused = body.index("if (verdict != kGridOk) return false;")
+        kept = body.index("id(overview_level) = level;")
+        assert levels < picture < refused < kept, name
+        for line in (
+            "id(locator_pct) = locate_level;",
+            "id(ambient_red) = ambient_r;",
+            "id(ambient_green) = ambient_g;",
+            "id(ambient_blue) = ambient_b;",
+        ):
+            assert body.index(line) > refused, (name, line)
+        then = yaml.safe_dump(_actions(node)[action]["then"][0]["if"]["then"])
+        assert then == yaml.safe_dump(_actions(node)[plain]["then"][0]["if"]["then"]), name
+
+
+def test_every_picture_the_blueprints_send_carries_its_levels():
+    """The plain light_rack and replace_rack would show a new picture at
+    whatever level the board had; the blueprints never send them."""
+    for call in _blueprint_calls():
+        action = _action(call)
+        if action in ("light_rack_levels", "replace_rack_levels", "set_levels"):
+            fields = set(call.get("data", {}))
+            assert {"level", "locate_level", "ambient_r", "ambient_g", "ambient_b"} <= fields
+            # Read when the call is made, from the grid sensor: never a value
+            # the run took at its start.
+            assert all("state_attr(grid_sensor, 'levels')" in str(call["data"][k])
+                       for k in ("level", "locate_level", "ambient_r")), call
+
+
+def test_no_action_variable_hides_a_global():
+    """ESPHome turns id(x) into x->value(); an action variable named like a
+    global shadows it inside that action's lambdas, and the build fails."""
+    for name, node in NODES.items():
+        globals_ = {g["id"] for g in node["globals"]}
+        for action in node["api"]["actions"]:
+            clash = globals_ & set(action.get("variables", {}))
+            assert not clash, (name, action["action"], clash)
+
+
+def test_the_level_logs_print_plain_ints():
+    """Action int variables are int32_t on the ESP32: %d needs a cast."""
+    for name, node in NODES.items():
+        for action in ("set_levels", "light_rack_levels", "replace_rack_levels"):
+            body = " ".join(_node_action_lambda(node, action).split())
+            assert "(int) level, (int) locate_level, (int) ambient_r," in body, (name, action)
+
+
 def test_the_pulse_state_starts_over_after_every_boot():
     """A board that reboots comes back dark; Home Assistant sends light_bin
     again, which starts the pulse afresh."""
@@ -1374,14 +1509,41 @@ def test_manual_control_starts_off_after_every_boot():
         assert flag["initial_value"] == "false", name
 
 
+def test_levels_start_at_full_after_every_boot():
+    """Like manual control: Home Assistant sends a board that comes back its
+    levels, so a board that rebooted shows 100 % until then, as before 0.0.47."""
+    for name, node in NODES.items():
+        globals_ = {g["id"]: g for g in node["globals"]}
+        subs = node["substitutions"]
+        for level in ("overview_level", "locator_pct"):
+            assert globals_[level]["restore_value"] is False, name
+            assert globals_[level]["initial_value"] == "100", name
+        for channel, colour, value in zip(
+            "rgb", ("red", "green", "blue"), ("255", "140", "40"), strict=True
+        ):
+            assert subs[f"colour_ambient_{channel}"] == value, name
+            ambient = globals_[f"ambient_{colour}"]
+            assert ambient["initial_value"] == f"${{colour_ambient_{channel}}}", name
+            assert ambient["restore_value"] is False, name
+
+
 def test_render_feeds_the_tested_functions_the_boards_real_state():
     """The glue between the tested C++ and ESPHome: which globals and which
     light properties go in, and full brightness when a strand is taken back."""
     render = next(s for s in NODE1A["script"] if s["id"] == "render")["then"][0]["lambda"]
     assert "hands_off(id(manual_control), id(ota_active))" in render
     assert "if (!leave_strands) {" in render
-    breathes = "id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active));"
-    assert breathes in render
+    flat = " ".join(render.split())
+    assert (
+        "id(pulse_cell) = pulse_target(id(locate_cell), leave_strands, id(ota_active),"
+        " (uint32_t) ${locate_pulse_ms});"
+    ) in flat
+    # The levels and ambient colour set_levels leaves are what the picture is
+    # composed at.
+    assert (
+        "id(ota_active), id(overview_level), id(locator_pct),"
+        " Color(id(ambient_red), id(ambient_green), id(ambient_blue)), id(cell_rgb));"
+    ) in flat
     for wired in (
         "strand_effect(id(pulse_cell), ${node_first_row} + s)",
         'call.set_effect(wanted == kEffectLocate ? "Locate" : "Rack");',

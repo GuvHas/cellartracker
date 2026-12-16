@@ -10,6 +10,11 @@ blueprint:
     CellarTracker dashboard's bottle drawer and run the script with "Light one
     bin": that bin lights on its own, the rest of the rack goes dark, and the
     overview comes back when the hold runs out.
+
+
+    Each command goes through the integration, for this rack only, so the
+    rack's brightness stays within the power budget: the rack's "paint a wine
+    rack" automation must be set up, as it does the painting.
   domain: script
   author: GuvHas
   homeassistant:
@@ -25,13 +30,14 @@ blueprint:
             - integration: cellar_tracker
               domain: sensor
     nodes:
-      name: ESPHome node names
+      name: ESPHome node names (no longer used)
       description: >-
-        The ESPHome name of every board on this rack, as in the board's YAML
-        (device_name), separated by commas: "winerack1aled, winerack1bled"
-        for the example rack 1, "winerack2led" for rack 2. A locator goes to
-        every board, so the one holding the bin lights it and the others go
-        dark.
+        Not used since 0.0.47: the script asks the integration, which paints
+        the rack through its "paint a wine rack" automation and that
+        automation's node names (winerack1aled, winerack1bled for the example
+        rack 1, winerack2led for rack 2). Kept so scripts made before go on
+        working; leave it as it is or empty.
+      default: ""
       selector:
         text:
 
@@ -79,15 +85,6 @@ fields:
 
 variables:
   grid_sensor: !input grid_sensor
-  nodes: !input nodes
-  # ESPHome registers a node's actions as esphome.<name>_<action>, with any
-  # dash in the name turned into an underscore.
-  # The names are typed into one box, separated by commas or spaces. A list
-  # is accepted too, as automations made before the box was one still hold.
-  node_names: >-
-    {% set typed = nodes if nodes is string else (nodes | join(',')) %}
-    {{ (typed | replace(',', ' ')).split() | map('lower')
-       | map('replace', '-', '_') | list }}
 
 sequence:
   # A rack under Manual control is yours: this script does not paint over the
@@ -100,45 +97,29 @@ sequence:
       - stop: >-
           {{ state_attr(grid_sensor, 'location') }} is under Manual control; turn its
           Manual control switch off first
+  # The integration does the rest, for this rack only: it works the rack's
+  # brightness out within the power budget for the new picture, then paints
+  # it through the rack's "paint a wine rack" automation. The script sends
+  # nothing to the boards itself, so the budget always knows what they show.
   - choose:
       - conditions: "{{ (command | default('locate')) == 'locate' }}"
         sequence:
-          - variables:
+          - action: cellar_tracker.locate_bottle
+            data:
+              location: "{{ state_attr(grid_sensor, 'location') }}"
+              bin: "{{ bin | default('') | trim }}"
+              seconds: "{{ seconds | default(120) | int(120) }}"
               # [0, 0, 0] tells the board to use its own locator colour.
-              rgb: "{{ colour if colour is defined and colour else [0, 0, 0] }}"
-              payload:
-                bin_id: "{{ bin | default('') | trim }}"
-                r: "{{ rgb[0] | int(0) }}"
-                g: "{{ rgb[1] | int(0) }}"
-                b: "{{ rgb[2] | int(0) }}"
-                seconds: "{{ seconds | default(120) | int(120) }}"
-          - repeat:
-              for_each: "{{ node_names }}"
-              sequence:
-                - action: "esphome.{{ repeat.item }}_light_bin"
-                  continue_on_error: true
-                  data: "{{ payload }}"
+              colour: "{{ (colour if colour is defined and colour else [0, 0, 0]) | list }}"
 
       - conditions: "{{ command == 'off' }}"
         sequence:
-          # The overview comes back on the next sync, or run "Show the cellar
-          # overview".
-          - repeat:
-              for_each: "{{ node_names }}"
-              sequence:
-                - action: "esphome.{{ repeat.item }}_clear_all"
-                  continue_on_error: true
-                  data: {}
+          - action: cellar_tracker.turn_off_racks
+            data:
+              location: "{{ state_attr(grid_sensor, 'location') }}"
 
-    # Show the cellar overview. replace_rack also ends a running locator,
-    # which light_rack alone would leave on top: one call per board.
+    # Show the cellar overview, in the rack's style (Ambient included).
     default:
-      - condition: template
-        value_template: "{{ states(grid_sensor) not in ['unknown', 'unavailable', ''] }}"
-      - repeat:
-          for_each: "{{ node_names }}"
-          sequence:
-            - action: "esphome.{{ repeat.item }}_replace_rack"
-              continue_on_error: true
-              data:
-                grid: "{{ states(grid_sensor) }}"
+      - action: cellar_tracker.show_overview
+        data:
+          location: "{{ state_attr(grid_sensor, 'location') }}"

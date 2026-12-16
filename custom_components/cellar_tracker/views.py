@@ -204,6 +204,7 @@ class CellarTrackerLightingView(_CellarTrackerView):
                         None if state is None else state["grid"],
                         None if data is None else data["bottles"],
                         coordinator.racks_idle_off,
+                        options=coordinator.lighting_options,
                     ),
                     "manual_switch": registry.async_get_entity_id(
                         "switch", DOMAIN, f"{entry_id}_rack_manual_control_{slug}"

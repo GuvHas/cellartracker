@@ -79,6 +79,18 @@ def test_it_is_registered_and_needs_a_login():
     assert view.url == "/api/cellartracker/lighting"
 
 
+FULL = {
+    "preset": "full",
+    "style": "colours",
+    "brightness": 100,
+    "effective_brightness": 100,
+    "power_limited": False,
+    "levels_revision": 0,
+    "locator_brightness": 100,
+    "ambient_rgb": [255, 140, 40],
+}
+
+
 def test_each_rack_says_what_it_is_showing():
     _, _, view = make()
     response, payload = get(view)
@@ -87,6 +99,7 @@ def test_each_rack_says_what_it_is_showing():
     assert payload["racks"][0] == {
         "location": "Rack 1",
         "state": "overview",
+        **FULL,
         "lit_bins": 1,
         "bin": None,
         "until": None,

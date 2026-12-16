@@ -62,6 +62,7 @@ from .const import (
     MIN_SCAN_INTERVAL,
     normalize_currency,
 )
+from .lighting import LightingOptions, options_from_entry
 from .racks import ROW_LETTERS, Rack, off_rack_bottles, parse_bin, parse_racks, rack_grid
 
 _LOGGER = logging.getLogger(__name__)
@@ -382,6 +383,7 @@ class WineCellarData(DataUpdateCoordinator[CellarData]):
         )
         self._racks = _configured_racks(entry)
         self._racks_idle_off = int(entry.options.get(CONF_RACKS_IDLE_OFF, DEFAULT_RACKS_IDLE_OFF))
+        self._lighting_options = options_from_entry(entry.options)
 
         # Kept so a rate-limit backoff knows what to restore, and so it never
         # polls sooner than the user asked for.
@@ -479,6 +481,11 @@ class WineCellarData(DataUpdateCoordinator[CellarData]):
     def racks_idle_off(self) -> int:
         """Seconds after the latest request before the racks go dark; 0 never."""
         return self._racks_idle_off
+
+    @property
+    def lighting_options(self) -> LightingOptions:
+        """Each lighting preset's level, and Ambient's colour."""
+        return self._lighting_options
 
     @property
     def inventory_body(self) -> bytes:

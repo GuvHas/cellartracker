@@ -11,6 +11,8 @@ from homeassistant.helpers.typing import ConfigType
 from .cellar_data import CellarTrackerConfigEntry, WineCellarData, async_remove_cache
 from .const import DASHBOARD_FILENAME, DASHBOARD_URL, DOMAIN, PLATFORMS
 from .firmware import async_setup_firmware_check
+from .rack_power import async_setup_rack_power
+from .rack_settings import async_load_lighting
 from .services import async_put_racks_out, async_setup_services
 from .views import (
     CellarTrackerDashboardView,
@@ -83,6 +85,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: CellarTrackerConfigEntry
     # through hass.config_entries, since they are registered once for the
     # component and never hold an entry of their own.
     entry.runtime_data = coordinator
+
+    # Before any entity or paint, so the first picture and the first states
+    # already have each rack's brightness and style.
+    await async_load_lighting(hass)
+    # The effective levels, within the power budget, before the first paint.
+    entry.async_on_unload(async_setup_rack_power(hass, coordinator))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(update_listener))

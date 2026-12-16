@@ -902,8 +902,8 @@ TEST_SUITE("light_row input") {
     CHECK(row1a(nullptr) == -1);
   }
 
-  TEST_CASE("the states are the six the boards draw, either case") {
-    for (char ch : std::string(".NARUPnarup")) {
+  TEST_CASE("the states are the seven the boards draw, either case") {
+    for (char ch : std::string(".NARUPWnarupw")) {
       CAPTURE(ch);
       CHECK(state1a(ch));
     }
@@ -987,3 +987,60 @@ TEST_SUITE("firmware update sensor publishing") {
 }
 
 }  // namespace ota_publish
+
+// ---------------------------------------------------------------------------
+// set_levels: the levels and Ambient's colour, checked whole before any of
+// them is stored.
+// ---------------------------------------------------------------------------
+namespace levels_input {
+
+bool accept1a(int level, int locate_level, int r, int g, int b) {
+#include "rack1a/accept_levels.inc"
+  return accept_levels(level, locate_level, r, g, b);
+}
+bool accept2(int level, int locate_level, int r, int g, int b) {
+#include "rack2/accept_levels.inc"
+  return accept_levels(level, locate_level, r, g, b);
+}
+
+TEST_SUITE("set_levels input") {
+  TEST_CASE("levels from 1 to 100 % and any lit colour are taken") {
+    for (int level : {1, 2, 50, 99, 100}) {
+      CAPTURE(level);
+      CHECK(accept1a(level, 100, 255, 140, 40));
+      CHECK(accept1a(100, level, 255, 140, 40));
+    }
+    CHECK(accept1a(10, 100, 1, 0, 0));
+    CHECK(accept1a(10, 100, 0, 0, 255));
+    CHECK(accept1a(10, 100, 255, 255, 255));
+  }
+
+  TEST_CASE("a level of 0 or above 100 is refused: off is not a level") {
+    for (int level : {-1, 0, 101, 255, 1000}) {
+      CAPTURE(level);
+      CHECK_FALSE(accept1a(level, 100, 255, 140, 40));
+      CHECK_FALSE(accept1a(100, level, 255, 140, 40));
+    }
+  }
+
+  TEST_CASE("a channel outside 0-255 is refused") {
+    CHECK_FALSE(accept1a(50, 50, 256, 0, 0));
+    CHECK_FALSE(accept1a(50, 50, 0, -1, 10));
+    CHECK_FALSE(accept1a(50, 50, 10, 10, 300));
+  }
+
+  TEST_CASE("a black Ambient is refused: the rack would look off") {
+    CHECK_FALSE(accept1a(50, 50, 0, 0, 0));
+  }
+
+  TEST_CASE("both racks read the levels alike") {
+    for (int level : {-1, 0, 1, 100, 101})
+      for (int channel : {-1, 0, 1, 255, 256}) {
+        CHECK(accept1a(level, level, channel, 0, 0) == accept2(level, level, channel, 0, 0));
+        CHECK(accept1a(50, 50, channel, channel, channel) ==
+              accept2(50, 50, channel, channel, channel));
+      }
+  }
+}
+
+}  // namespace levels_input

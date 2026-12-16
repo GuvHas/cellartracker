@@ -85,8 +85,8 @@ and error semantics; its own `requests`-based transport sets no timeout and is n
 
 ## What gets created
 
-Adding the integration creates **one device per account** with **five entities**, plus two more
-for each rack you list under [LED racks](#lighting-the-rack). It does not
+Adding the integration creates **one device per account** with **five entities**, plus seven more
+for each rack you list under [LED racks](#lighting-the-rack) and one for all of them together. It does not
 create an entity per bottle — see [Bottle-level data](#bottle-level-data) for why, and for how to
 reach that data.
 
@@ -100,9 +100,15 @@ reach that data.
 | *&lt;rack&gt;* grid | `..RRA.N…` | — | — | — |
 | *&lt;rack&gt;* bottles off the rack | `0` | `bottles` | — | `measurement` |
 | *&lt;rack&gt;* lighting | `locate` | — | `enum` | — |
+| *&lt;rack&gt;* manual control (switch) | `off` | — | — | — |
+| *&lt;rack&gt;* brightness (number) | `50` | `%` | — | — |
+| *&lt;rack&gt;* locator brightness (number) | `100` | `%` | — | — |
+| *&lt;rack&gt;* lighting preset (select) | `normal` | — | — | — |
+| LED racks estimated current | `6.4` | `A` | — | diagnostic |
 
-The three rack sensors exist only for racks configured under **LED racks**, so a cellar without
-LEDs gets exactly the first five. The grid sensor also carries the rack's `location`, `rows` and
+The rack entities exist only for racks configured under **LED racks**, so a cellar without
+LEDs gets exactly the first five. Brightness, locator brightness and the preset are described in
+[Brightness and presets](#brightness-and-presets). The grid sensor also carries the rack's `location`, `rows` and
 `columns` as attributes; *bottles off the rack* carries a `bottles` attribute listing them (wine,
 vintage and bin, at most 25, with `not_listed` counting the rest), kept out of the recorder.
 *Lighting* says what the rack's LEDs were last asked to show; see
@@ -396,6 +402,15 @@ gives way to the overview by itself after ten minutes, or the racks go dark if t
 [set to turn off by themselves](#driving-the-led-racks). **Opening or reloading the page never
 changes the racks**: it only reads them. See [Lighting the rack](#lighting-the-rack).
 
+**Brightness**, folded away under the rack status, sets the racks'
+[brightness and presets](#brightness-and-presets): a segmented **Both racks | Rack 1 | Rack 2**
+choice (remembered), a button per preset, a **Brightness** slider and a **Locator brightness**
+slider. When the racks differ it says *Mixed* with the range, such as *Mixed · 25–100 %*; moving a
+slider then sets every rack to that value. While the power budget holds a rack back, an amber line
+under the slider says what it gets, such as *Effective 62 % · Power budget active*. A slider sends
+once it rests for 0.4 s and when you let go, never the same value twice, and a refresh of the rack
+status never moves it under your finger. Opening the panel changes nothing.
+
 **The rack map** is the page's second view: **List | Map** beside the sort. It draws each LED rack
 as the grid of bins it is, every bin in the colour of its most urgent bottle, the same colour its
 LEDs show. The bin lit on the rack has a gold double ring that breathes with the boards' two-second
@@ -534,10 +549,11 @@ by its CellarTracker location, and that rack's *paint a wine rack* automation do
 
 | Action | Does | Event |
 |---|---|---|
-| `cellar_tracker.locate_bottle` | `location`, `bin`, optional `seconds` (default 120): lights that bin on its own | `cellartracker_rack_locate` |
+| `cellar_tracker.locate_bottle` | `location`, `bin`, optional `seconds` (default 120) and `colour` (`[r, g, b]`; unset or `[0, 0, 0]` is the board's own): lights that bin on its own | `cellartracker_rack_locate` |
 | `cellar_tracker.highlight_bottles` | `bottles` (a list of `unique_bottle_id`), optional `seconds` (default 600, `0` until the overview is asked for): lights only those bottles' bins, on every rack | `cellartracker_rack_paint` |
-| `cellar_tracker.show_overview` | puts every rack back to the full overview; with `only_if_dark: true`, only when nothing is lit (for a door or motion sensor) | `cellartracker_rack_paint` |
-| `cellar_tracker.turn_off_racks` | puts every rack out and keeps it dark until something asks for it again; ends a highlight, a located bin and a pending return to the overview | `cellartracker_rack_paint` (an all-dark grid) |
+| `cellar_tracker.show_overview` | puts every rack back to the full overview; with `only_if_dark: true`, only when nothing is lit (for a door or motion sensor); with `location`, only that rack | `cellartracker_rack_paint` |
+| `cellar_tracker.turn_off_racks` | puts every rack out and keeps it dark until something asks for it again; ends a highlight, a located bin and a pending return to the overview; with `location`, only that rack: the others keep what they show, and a highlight running out on them leaves it dark | `cellartracker_rack_paint` (an all-dark grid) |
+| `cellar_tracker.set_rack_lighting` | optional `location` (every rack without it), and any of `preset` (`night`, `ambient`, `normal`, `presentation`, `full`), `brightness` and `locator_brightness` (1-100 %): see [Brightness and presets](#brightness-and-presets) | none: the grid sensor's `levels` and `overview` change |
 
 `locate_bottle` refuses a location that is not one of the LED racks, rather than firing an event
 nothing will answer. A highlight darkens a rack none of the chosen bottles are on.
@@ -550,7 +566,9 @@ differences: they stay dark through a reload of the integration (also when you h
 the idle option; a bin located since is put out with them), and they stay dark without the idle
 option until something asks for them.
 `show_overview` with `only_if_dark: true` never ends a bottle being located, even on racks that
-were turned off.
+were turned off. It goes by each rack's own state, so racks turned off one by one count as dark,
+and like every door or motion request it leaves a rack under Manual control alone, also with a
+`location`.
 
 #### What a rack is showing
 
@@ -564,7 +582,9 @@ Each rack's **lighting** sensor (*Wine Rack 1 lighting*) is one state for a dash
 | `overview` | the full cellar is showing |
 | `off` | the racks were turned off, or went dark by themselves |
 
-Its attributes, kept out of the recorder: `lit_bins`, how many bins the rack is asked to light
+Its attributes say how the rack is lit: `preset` (or `custom`), `style` (`colours` or `ambient`),
+`brightness` (asked for), `effective_brightness` (what the boards get within the power budget),
+`power_limited`, `locator_brightness` and `ambient_rgb`. These, kept out of the recorder: `lit_bins`, how many bins the rack is asked to light
 (`1` during a locate, empty under Manual control or before the first sync); and during a locate,
 `bin`, `until` (when the hold ends, empty when it lasts until something else changes the rack) and
 `bottles` (each one's `wine` and `vintage`). The state changes back by itself the moment a hold
@@ -841,13 +861,20 @@ rack controls*, with these inputs:
 | Input | Rack 1 | Rack 2 |
 |---|---|---|
 | Rack grid sensor | *Wine Rack 1 grid* | *Wine Rack 2 grid* |
-| ESPHome node names | `winerack1aled, winerack1bled` | `winerack2led` |
+| ESPHome node names (automation only) | `winerack1aled, winerack1bled` | `winerack2led` |
 | Last synchronised sensor (automation only) | CellarTracker's *Last synchronised* | the same |
 | One light from each board, in the same order as the node names (automation only) | *Wine Rack 1A Row A*, *Wine Rack 1B Row H* | *Wine Rack 2 Row A* |
 
 The pickers only offer CellarTracker's own sensors, so there is no entity ID to type. Node names
 are the `device_name` in each board's YAML, typed into the one box and separated by commas; a dash
-in one is fine. Home Assistant refuses to save with *Missing input nodes* while that box is empty.
+in one is fine. Home Assistant refuses to save the automation with *Missing input nodes* while
+that box is empty.
+
+The controls script sends nothing to the boards itself: since 0.0.47 each command asks the
+integration (`locate_bottle`, `show_overview` or `turn_off_racks` with the rack's `location`), which
+works the rack's brightness out within the [power budget](#brightness-and-presets) and paints through
+the rack's automation. So the automation must exist for the script to light anything. Its old *ESPHome
+node names* input is no longer read; scripts made with it keep working.
 
 For racks that light up when you walk in and go dark when you leave, set **Turn the racks off
 after** in the integration's options (see [Driving the LED racks](#driving-the-led-racks)), then
@@ -910,6 +937,85 @@ one again, restarts the breath at full brightness; a background refresh does not
 update the rack is dark as before. Only the row holding the bin redraws fast (its strand switches
 to the **Locate** effect, 50 frames a second); every other row keeps the **Rack** effect.
 
+### Brightness and presets
+
+Each rack has a **brightness** and a **locator brightness** (1-100 %), and a **lighting preset**
+that sets brightness and style together:
+
+| Preset | Brightness (default) | Shows |
+|---|---|---|
+| Night | 10 % | the drinking-window colours |
+| Ambient | 25 % | every bin in one warm white, `255, 140, 40` |
+| Normal | 50 % | the drinking-window colours |
+| Presentation | 80 % | the drinking-window colours |
+| Full | 100 % | the drinking-window colours |
+
+Change them from the dashboard's **Brightness** panel, the *&lt;rack&gt; brightness*, *locator
+brightness* and *lighting preset* entities, or `cellar_tracker.set_rack_lighting`; all three change
+the same setting. Moving the brightness off a preset's level shows the preset as **Custom** and
+keeps the style: Ambient at 40 % is still warm white. The levels, Ambient's colour and the power
+budget are in the integration's options under **Lighting presets**; two colour presets cannot
+share a level, and Ambient cannot be black (use Lights off).
+
+- **The boards scale what they show.** A new brightness is sent on its own (`set_levels`), so
+  nothing is repainted: a located bin keeps its hold and its breathing, and there is no flash.
+  Every picture is sent together with its levels in one call (`light_rack_levels`,
+  `replace_rack_levels`), so a board never shows a new picture at an old brightness. A lit channel
+  never rounds to dark: at 1 % an occupied bin is still lit.
+- **The locator has its own brightness**, 100 % by default, so a dimmed rack still points clearly
+  at a bottle.
+- **Searches and chips keep their colours.** In Ambient the overview is warm white, but a
+  highlight still shows the drinking-window colours, at the rack's brightness.
+- **Under Manual control** a new brightness is kept and applied when the rack goes back to
+  Automatic; it does not end Manual control.
+- **The settings survive a restart** and a disabled entity: the integration keeps them in its own
+  storage and has them back before the first paint. A board that reboots starts at 100 % until
+  Home Assistant repaints it with its levels.
+
+**The shared power budget.** All the racks share one supply, so the integration estimates what
+every rack draws, row by row, from the picture it sent and the level: 1 mA standing per LED and
+20 mA per colour channel at full, the same figures as the boards' own
+[current limit](examples/HARDWARE.md#current-limit). When the total would pass the budget (14 A by
+default, 87.5 % of the XLG-200-12's 16 A), every automatic rack is dimmed by the same factor. For
+example Full on rack 1 (17.7 A) with Ambient on rack 2 (2.7 A) becomes 66 % and 16 % (13.8 A).
+The dashboard then shows *Effective 66 % · Power budget active* under the slider, and the lighting
+sensor `power_limited`. A located bin reserves the picture it goes back to, because the board
+brings that picture back by itself when the hold ends.
+
+Changes go to the boards one call at a time, in any order, so until the racks settle (two seconds
+after the last change) a rack may show any picture it was sent since it last settled with any
+level sent since. The integration keeps all of them and costs every step against the worst mix of
+both racks, row by row: levels go first only down and the rest two seconds later; a new picture or
+locator that would not fit yet goes with a lower locator brightness, or waits for the other rack to
+dim (a newer request replaces one still waiting). A request in between starts the two seconds
+again rather than releasing what the boards may still show, and the estimated current shows that
+reservation while it lasts. Every automatic paint goes through this: explicit paints, a new style
+(Ambient picked or left, which keeps a running or waiting locator with its bin, colour and the
+rest of its hold), and a sync's new grid. The grid sensor's `picture` and `locator` attributes are
+what the budget has let the boards have, and the automation's sync repaint and a reconnecting
+board's recovery paint those, never a picture still waiting. Turning the LEDs off is never held
+back: a dark picture only lowers the draw, so it always goes at once. The grid sensor's `revision`
+is the last request the boards were sent, so the automation never drops a paint the budget let
+through because a newer request is still waiting. When a located bin's hold runs out, the levels
+are worked out again then, so the other racks get their brightness back without waiting for
+another change; and locating the same bin twice is two locates, never a paint that assumes the
+first one arrived.
+
+The budget cannot go below what the racks draw at 1 % in their brightest state (1.9 A for a 14 x 13 rack
+and a 7 x 7 rack; the options form says the figure for yours). The options refuse a lower budget, and an
+older, lower setting is treated as that minimum (the estimate sensor shows both `budget` and
+`budget_configured`), so a request never waits for a budget it can never get. Two seconds
+is a schedule, not an acknowledgement: a board that was offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
+`estimate_complete: false` and the `manual_racks` while a rack is under Manual control, whose
+hand-set rows are unknown. Such a rack keeps reserved every picture and level its boards may show
+when the switch goes on, including brightness changes still on their way (the automation sends a
+rack under Manual control no levels, and each of rack 1's boards may or may not have got the
+last ones), until a picture is sent to it again; the other racks share what is left. Turning the
+switch on reaches the boards at once and drops a paint or locate sent before it and not yet run;
+turning it off ends Manual control on the boards at once too, even when the new picture still waits
+for room, and a Manual event still on its way then sends nothing. It is an estimate: the fuses,
+the boards' current limits and measuring a strand remain the protection.
+
 ### Manual control
 
 Each rack has one **Manual control** switch (*Wine Rack 1 manual control*, *Wine Rack 2 manual
@@ -925,8 +1031,8 @@ row colours or brightness by hand in Home Assistant:
 | A dashboard search, chip, locate, overview or `turn_off_racks` | **Returns the rack to Automatic**, then shows what you asked for. |
 
 Turning the switch off repaints the rack with the picture it should be showing now (the overview,
-a search highlight still on screen, or dark if the racks were turned off), at full brightness, so
-a row you dimmed or recoloured by hand is reset. The switch's `changed_by` attribute says what
+a search highlight still on screen, or dark if the racks were turned off), at the rack's
+brightness, so a row you dimmed or recoloured by hand is reset. The switch's `changed_by` attribute says what
 last moved it (`switched by hand`, `dashboard search`, `dashboard locate`, `dashboard overview`,
 `dashboard lights off`),
 and the integration logs every return to Automatic, so a rack that went back to its colours
@@ -1121,7 +1227,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.42
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.47
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.

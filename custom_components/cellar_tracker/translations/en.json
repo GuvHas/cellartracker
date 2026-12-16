@@ -44,11 +44,35 @@
         "data_description": {
           "racks": "Only for wine racks with LED strips. One rack per line: the CellarTracker location, a colon, then rows x columns, and optionally the bins the rack does not have. For example 'Wine Rack 1: 13x13 without A5-H9' or 'Wine Rack 2: 7x7'. Each rack gets a grid sensor for its LED controller.",
           "racks_idle_off": "Only for LED racks. When set, the racks are dark until the dashboard or a door/motion automation asks for something, and go dark again this many seconds after the latest request. 0 keeps the overview lit all the time."
+        },
+        "sections": {
+          "lighting_presets": {
+            "name": "Lighting presets",
+            "description": "The brightness each preset sets on an LED rack, and the colour of Ambient. Ambient lights every bin in this colour; the other presets show the drinking-window colours. Two colour presets cannot share a level, so a rack's preset can always be told from its brightness.",
+            "data": {
+              "preset_level_night": "Night (%)",
+              "preset_level_ambient": "Ambient (%)",
+              "preset_level_normal": "Normal (%)",
+              "preset_level_presentation": "Presentation (%)",
+              "preset_level_full": "Full (%)",
+              "ambient_rgb": "Ambient colour",
+              "power_budget": "Power budget for all racks (A)"
+            },
+            "data_description": {
+              "ambient_rgb": "At full brightness. A bright white on every bin draws far more current than the drinking-window colours: the default warm white keeps the racks within their power limits.",
+              "power_budget": "What every LED rack together may draw, by the integration's estimate. Racks that would draw more are dimmed together by the same factor; the dashboard shows the brightness asked for and what they get. 14 A leaves headroom on a 16 A supply. An estimate: the boards' own current limit and the fuses still protect the wiring."
+            }
+          }
         }
       }
     },
     "error": {
-      "invalid_racks": "{racks_problem}"
+      "invalid_racks": "{racks_problem}",
+      "duplicate_preset_level": "Two lighting presets have the same level. Give Night, Normal, Presentation and Full different levels.",
+      "preset_level_range": "A lighting preset's level must be between 1 and 100 %.",
+      "ambient_range": "Each channel of the Ambient colour must be between 0 and 255.",
+      "ambient_black": "The Ambient colour cannot be black: the racks would look off. Use Lights off for that.",
+      "power_budget_too_low": "The power budget must be at least {least_budget} A for these racks: below that they can draw more than the budget even at 1 %."
     }
   },
   "entity": {
@@ -95,6 +119,56 @@
           },
           "bottles": {
             "name": "Bottles in the bin"
+          },
+          "preset": {
+            "name": "Preset",
+            "state": {
+              "night": "Night",
+              "ambient": "Ambient",
+              "normal": "Normal",
+              "presentation": "Presentation",
+              "full": "Full",
+              "custom": "Custom"
+            }
+          },
+          "style": {
+            "name": "Style",
+            "state": {
+              "colours": "Drinking-window colours",
+              "ambient": "Ambient"
+            }
+          },
+          "brightness": {
+            "name": "Brightness"
+          },
+          "locator_brightness": {
+            "name": "Locator brightness"
+          },
+          "ambient_rgb": {
+            "name": "Ambient colour"
+          },
+          "effective_brightness": {
+            "name": "Effective brightness"
+          },
+          "power_limited": {
+            "name": "Held back by the power budget"
+          }
+        }
+      },
+      "rack_current": {
+        "name": "LED racks estimated current",
+        "state_attributes": {
+          "budget": {
+            "name": "Power budget"
+          },
+          "estimate_complete": {
+            "name": "Estimate complete"
+          },
+          "manual_racks": {
+            "name": "Racks under manual control"
+          },
+          "limited_racks": {
+            "name": "Racks held back by the budget"
           }
         }
       }
@@ -109,6 +183,27 @@
           "location": {
             "name": "Location"
           }
+        }
+      }
+    },
+    "number": {
+      "rack_brightness": {
+        "name": "{rack} brightness"
+      },
+      "rack_locator_brightness": {
+        "name": "{rack} locator brightness"
+      }
+    },
+    "select": {
+      "rack_lighting_preset": {
+        "name": "{rack} lighting preset",
+        "state": {
+          "night": "Night",
+          "ambient": "Ambient",
+          "normal": "Normal",
+          "presentation": "Presentation",
+          "full": "Full",
+          "custom": "Custom"
         }
       }
     }
@@ -147,6 +242,10 @@
         "seconds": {
           "name": "Hold for",
           "description": "How long to keep the bin lit before the overview comes back. 0 keeps it until something else changes the rack. Ignored when the racks are set to turn off by themselves: the bin stays lit until they do."
+        },
+        "colour": {
+          "name": "Colour",
+          "description": "The locator colour. Leave it unset for the board's own, which is chosen not to be mistaken for any of the status colours."
         }
       }
     },
@@ -166,17 +265,49 @@
     },
     "show_overview": {
       "name": "Show the overview on the racks",
-      "description": "Puts every LED rack back to the full cellar overview, ending a highlight or a located bin.",
+      "description": "Puts every LED rack, or the one named, back to the cellar overview, ending a highlight or a located bin.",
       "fields": {
         "only_if_dark": {
           "name": "Only if the racks are dark",
           "description": "For a door or motion sensor: show the overview only when nothing is lit, and otherwise keep what is showing lit a while longer."
+        },
+        "location": {
+          "name": "Rack",
+          "description": "Only this LED rack, as named in the options. Leave it empty for every rack."
         }
       }
     },
     "turn_off_racks": {
       "name": "Turn the racks off",
-      "description": "Puts every LED rack out and keeps it dark until something asks for it again, ending a highlight or a located bin. Takes a rack under Manual control back to Automatic first. A door or motion sensor's 'only if the racks are dark' overview lights them again."
+      "description": "Puts every LED rack, or the one named, out and keeps it dark until something asks for it again, ending a highlight or a located bin. Takes a rack under Manual control back to Automatic first. A door or motion sensor's 'only if the racks are dark' overview lights them again.",
+      "fields": {
+        "location": {
+          "name": "Rack",
+          "description": "Only this LED rack, as named in the options. Leave it empty for every rack."
+        }
+      }
+    },
+    "set_rack_lighting": {
+      "name": "Set rack lighting",
+      "description": "Sets an LED rack's lighting preset, brightness or locator brightness, or every rack's when no location is given. The racks change at once, without repainting and without ending a located bin. A rack under Manual control keeps the new setting and uses it when it goes back to Automatic.",
+      "fields": {
+        "location": {
+          "name": "Location",
+          "description": "The rack's CellarTracker location, as in the LED racks option. Leave empty for every rack."
+        },
+        "preset": {
+          "name": "Preset",
+          "description": "Night, Ambient, Normal, Presentation or Full. Sets the brightness and the style: Ambient lights every bin warm white, the others show the drinking-window colours. The levels are in the integration's options."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "The rack's brightness in percent, 1-100. Given with a preset, it wins over the preset's level."
+        },
+        "locator_brightness": {
+          "name": "Locator brightness",
+          "description": "The brightness of a located bin in percent, 1-100, whatever the rack's own brightness."
+        }
+      }
     }
   },
   "exceptions": {
@@ -185,12 +316,32 @@
     },
     "not_on_a_rack": {
       "message": "There is no LED rack for bin {bin} in {location}. Add the location under the integration's LED racks option."
+    },
+    "no_such_rack": {
+      "message": "There is no LED rack called {location}. Use a location from the integration's LED racks option."
+    },
+    "lighting_refused": {
+      "message": "The rack lighting was not changed: {reason}."
+    },
+    "custom_is_not_a_preset": {
+      "message": "Custom is shown when the brightness matches no preset; pick a preset or set the brightness instead."
     }
   },
   "issues": {
     "firmware_outdated": {
       "title": "Re-flash {name}",
       "description": "The rack controller **{name}** runs the cellartracker {installed} configuration, but this release expects {expected}. Update its configuration in the ESPHome Device Builder to the {expected} example (or move its `packages:` tag to {expected}), then press Install. This notice goes away once the board reconnects with the new firmware."
+    }
+  },
+  "selector": {
+    "rack_lighting_preset": {
+      "options": {
+        "night": "Night",
+        "ambient": "Ambient",
+        "normal": "Normal",
+        "presentation": "Presentation",
+        "full": "Full"
+      }
     }
   }
 }

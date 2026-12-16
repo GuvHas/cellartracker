@@ -40,6 +40,8 @@ foreach(RACK 1a 1b 2)
     ${OUT_DIR}/state_ok.inc
     ${OUT_DIR}/ota_label_to_publish.inc
     ${OUT_DIR}/colour_of.inc
+    ${OUT_DIR}/scale_colour.inc
+    ${OUT_DIR}/accept_levels.inc
     ${OUT_DIR}/compose_cells.inc
     ${OUT_DIR}/row_lit.inc
     ${OUT_DIR}/strand_command.inc

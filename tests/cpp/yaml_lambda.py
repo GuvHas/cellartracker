@@ -35,6 +35,8 @@ CPP_BLOCKS = (
     "state_ok",
     "ota_label_to_publish",
     "colour_of",
+    "scale_colour",
+    "accept_levels",
     "compose_cells",
     "row_lit",
     "strand_command",

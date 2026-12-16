@@ -379,6 +379,15 @@ approach 23 A. Until the strips are measured, treat the
 limit as a guardrail for each board's feed, not as proof the supply cannot be overloaded; the
 supply's own current limit is still what catches that case.
 
+**The integration's shared budget (0.0.47).** For the racks' own pictures, at the brightness set
+from the dashboard or a preset, the integration now adds the three boards up: it estimates each
+row from the picture and level it sent (the same 1 mA standing and 20 mA a channel) and dims every
+automatic rack by one common factor to stay within **Power budget for all racks** (14 A by
+default). See the README, "Brightness and presets". It cannot see rows set by hand under Manual
+control, it cannot confirm a board took a lower level (a board that was offline did not), and it
+is an estimate like the strand limit; the fuses, the strand limits and the supply's own limit stay
+the protection.
+
 To settle it, measure as below with full red, green, blue, white and amber, then work out the
 three boards' worst case from the per-pixel figures. If it is above 16 A, either accept it as a
 state reachable only by hand, or lower the limits. Lowering them is costly: 21 strands at 760 mA

@@ -5,7 +5,7 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "cellar_tracker"
-PLATFORMS = ["sensor", "switch"]
+PLATFORMS = ["number", "select", "sensor", "switch"]
 
 # The dashboard page ships inside the integration directory so that a HACS
 # download installs it - HACS copies custom_components/cellar_tracker and
@@ -156,4 +156,4 @@ PROJECT_NAME = "guvhas.cellartracker"
 # `esphome: project: version:`, only in a release whose notes say to re-flash;
 # a release that leaves the boards alone keeps it, so nobody is told to
 # re-flash for nothing. tests/test_firmware_check.py holds the three together.
-FIRMWARE_VERSION = "0.0.42"
+FIRMWARE_VERSION = "0.0.47"

@@ -33,6 +33,10 @@ from typing import Any
 STATES = ".NARUP"
 EMPTY, NO_WINDOW, AGING, READY, THIS_YEAR, PAST = range(len(STATES))
 
+# A bin lit in the Ambient preset's warm white, whatever it holds. Not a rank:
+# it never comes out of the drinking windows, only out of ambient_grid.
+AMBIENT = "W"
+
 # Home Assistant truncates a state longer than 255 characters.
 MAX_CELLS = 255
 ROW_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -61,6 +65,15 @@ class Rack:
     def has(self, cell: tuple[int, int]) -> bool:
         row, col = cell
         return 0 <= row < self.rows and 0 <= col < self.cols and cell not in self.missing
+
+
+def ambient_grid(rack: Rack) -> str:
+    """The Ambient overview: every real bin lit, empty ones too; gaps dark."""
+    return "".join(
+        AMBIENT if rack.has((row, col)) else STATES[EMPTY]
+        for row in range(rack.rows)
+        for col in range(rack.cols)
+    )
 
 
 # A row letter, then digits, with spaces, tabs, dashes and underscores allowed

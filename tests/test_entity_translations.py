@@ -50,6 +50,8 @@ EXPECTED_KEYS = {
     "rack_grid",
     "rack_off_rack",
     "rack_lighting",
+    # Once for every rack together; tests/test_rack_power.py covers it.
+    "rack_current",
 }
 
 

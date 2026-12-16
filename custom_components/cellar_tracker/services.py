@@ -50,17 +50,26 @@ from .const import (
     EVENT_RACK_MANUAL,
     EVENT_RACK_PAINT,
 )
+from .lighting import PRESETS, apply_change
 from .rack_lights import (
+    Showing,
+    lighting,
     locator,
     manual,
     off_on_request,
+    own_showing,
     picture,
+    rack_showing,
     revision,
     set_locator,
     set_manual,
+    set_rack_showing,
     set_showing,
     showing,
+    styled_overview,
 )
+from .rack_power import send_event
+from .rack_settings import async_store_lighting
 from .racks import ROW_LETTERS, Rack, location_key, parse_bin, rack_grid
 
 if TYPE_CHECKING:
@@ -81,12 +90,17 @@ SERVICE_LOCATE_BOTTLE = "locate_bottle"
 SERVICE_HIGHLIGHT_BOTTLES = "highlight_bottles"
 SERVICE_SHOW_OVERVIEW = "show_overview"
 SERVICE_TURN_OFF_RACKS = "turn_off_racks"
+SERVICE_SET_RACK_LIGHTING = "set_rack_lighting"
 
 ATTR_BIN = "bin"
 ATTR_LOCATION = "location"
 ATTR_BOTTLES = "bottles"
 ATTR_SECONDS = "seconds"
 ATTR_ONLY_IF_DARK = "only_if_dark"
+ATTR_PRESET = "preset"
+ATTR_BRIGHTNESS = "brightness"
+ATTR_LOCATOR_BRIGHTNESS = "locator_brightness"
+ATTR_COLOUR = "colour"
 
 # Where the pending "put the overview back" timer of a highlight lives, so a
 # new highlight or an explicit overview replaces it rather than racing it.
@@ -112,12 +126,30 @@ GET_WINE_BY_BIN_SCHEMA = vol.Schema(
 )
 
 
+_CHANNEL = vol.All(vol.Coerce(int), vol.Range(min=0, max=255))
+_PERCENT = vol.All(vol.Coerce(int), vol.Range(min=1, max=100))
+
+# Custom is what a rack shows off a preset, not something to pick.
+SET_RACK_LIGHTING_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_LOCATION): cv.string,
+        vol.Optional(ATTR_PRESET): vol.In(PRESETS),
+        vol.Optional(ATTR_BRIGHTNESS): _PERCENT,
+        vol.Optional(ATTR_LOCATOR_BRIGHTNESS): _PERCENT,
+    }
+)
+
+
 LOCATE_BOTTLE_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_LOCATION): cv.string,
         vol.Required(ATTR_BIN): _BIN_TEXT,
         vol.Optional(ATTR_SECONDS, default=DEFAULT_LOCATE_SECONDS): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=3600)
+        ),
+        # [0, 0, 0], the default, is the board's own locator colour.
+        vol.Optional(ATTR_COLOUR, default=[0, 0, 0]): vol.All(
+            vol.ExactSequence([_CHANNEL, _CHANNEL, _CHANNEL]), list
         ),
     }
 )
@@ -140,9 +172,15 @@ HIGHLIGHT_BOTTLES_SCHEMA = vol.Schema(
 
 # only_if_dark is for a door contact or a motion sensor: light the cellar for
 # whoever walked in, but never over something the dashboard is showing.
-SHOW_OVERVIEW_SCHEMA = vol.Schema({vol.Optional(ATTR_ONLY_IF_DARK, default=False): cv.boolean})
+# A location asks for that rack alone: the controls script's commands.
+SHOW_OVERVIEW_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ONLY_IF_DARK, default=False): cv.boolean,
+        vol.Optional(ATTR_LOCATION): cv.string,
+    }
+)
 
-TURN_OFF_RACKS_SCHEMA = vol.Schema({})
+TURN_OFF_RACKS_SCHEMA = vol.Schema({vol.Optional(ATTR_LOCATION): cv.string})
 
 
 def _loaded_coordinators(hass: HomeAssistant) -> list[WineCellarData]:
@@ -222,7 +260,8 @@ def _schedule_restore(hass: HomeAssistant, coordinator: WineCellarData, seconds:
         if coordinator.racks_idle_off:
             _paint_off(hass, coordinator)
         else:
-            _paint_overview(hass, coordinator)
+            # A rack turned off on its own since stays off.
+            _paint_overview(hass, coordinator, keep_off=True)
 
     hass.data[_RESTORE_TIMER] = _PendingRestore(
         async_call_later(hass, seconds, restore), time.monotonic() + seconds, coordinator
@@ -256,23 +295,93 @@ def _keep_restore_off_a_locator(hass: HomeAssistant, hold: int) -> None:
         _schedule_restore(hass, pending.coordinator, hold)
 
 
-def _overview_grid(coordinator: WineCellarData, rack: Rack) -> str | None:
-    """The rack's grid as its sensor shows it, or None before the first sync."""
+def _overview_grid(hass: HomeAssistant, coordinator: WineCellarData, rack: Rack) -> str | None:
+    """The rack's overview in its style, or None before the first sync.
+
+    The drinking-window grid the sensor shows, or Ambient's warm white on
+    every real bin.
+    """
     data = coordinator.data
     states = {} if data is None else data.get("racks") or {}
     state = states.get(rack.location)
-    return None if state is None else state["grid"]
+    return None if state is None else styled_overview(hass, rack, state["grid"])
 
 
-def _fire_paint(hass: HomeAssistant, location: str, grid: str, highlight: bool) -> None:
-    """Ask a rack's automation to replace its picture, at its current revision."""
-    hass.bus.async_fire(
+async def async_change_rack_lighting(
+    hass: HomeAssistant,
+    coordinator: WineCellarData,
+    racks: list[Rack],
+    *,
+    preset: str | None = None,
+    brightness: int | None = None,
+    locator_brightness: int | None = None,
+) -> None:
+    """Change the racks' brightness or preset, and keep it for the next start.
+
+    No revision changes: the boards scale what they show when the grid
+    sensor's ``levels`` change. A new style changes the picture of a rack
+    showing the overview (a locator on top of it included), which is sent as
+    a paint that keeps the locator, through the power budget like any other.
+    A rack under Manual control keeps it, and gets the new levels when it
+    goes back to Automatic. Raises ServiceValidationError for a request that
+    is refused, before any rack changes.
+    """
+    levels = coordinator.lighting_options.levels
+    try:
+        changes = {
+            rack.location: apply_change(
+                lighting(hass, rack.location),
+                levels,
+                preset=preset,
+                brightness=brightness,
+                locator_brightness=locator_brightness,
+            )
+            for rack in racks
+        }
+    except ValueError as err:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="lighting_refused",
+            translation_placeholders={"reason": str(err)},
+        ) from err
+    idle_off = coordinator.racks_idle_off
+
+    def pictures() -> dict[str, str]:
+        out = {}
+        for rack in _automatic_racks(hass, coordinator):
+            grid = _overview_grid(hass, coordinator, rack)
+            if grid is not None:
+                out[rack.location] = picture(hass, rack.location, grid, rack.cells, idle_off)
+        return out
+
+    before = pictures()
+    await async_store_lighting(hass, changes)
+    for location, grid in pictures().items():
+        if before.get(location) not in (None, grid):
+            _fire_paint(hass, location, grid, False, keep_locator=True)
+
+
+def _fire_paint(
+    hass: HomeAssistant, location: str, grid: str, highlight: bool, *, keep_locator: bool = False
+) -> None:
+    """Ask a rack's automation to replace its picture, at its current revision.
+
+    ``keep_locator``: the same request in another style, under a locator that
+    keeps running (light_rack rather than replace_rack).
+
+    Through the power budget, which holds it back while the other racks
+    still have to dim for it.
+    """
+    send_event(
+        hass,
+        location,
         EVENT_RACK_PAINT,
         {
             "location": location,
             "grid": grid,
             "highlight": highlight,
             "revision": revision(hass, location),
+            "keep_locator": keep_locator,
         },
     )
 
@@ -291,24 +400,37 @@ def _automatic_racks(hass: HomeAssistant, coordinator: WineCellarData) -> list[R
 
 
 def _paint_overview(
-    hass: HomeAssistant, coordinator: WineCellarData, *, asked_by: str | None = None
+    hass: HomeAssistant,
+    coordinator: WineCellarData,
+    *,
+    asked_by: str | None = None,
+    keep_off: bool = False,
 ) -> None:
     """Ask the racks to show the cellar as the grid sensors do.
 
     ``asked_by`` names a request made on purpose, which takes every rack back
     from Manual control first; without it, racks under Manual are left alone.
+    ``keep_off`` leaves dark a rack turned off on its own: the overview coming
+    back by itself (a highlight's time running out, a reload) does not undo
+    that request.
     """
     if asked_by is not None:
         for rack in coordinator.racks:
             _back_to_automatic(hass, rack, asked_by)
+    kept = (
+        [rack.location for rack in coordinator.racks if own_showing(hass, rack.location) == "off"]
+        if keep_off
+        else []
+    )
     painted = [
         (rack, grid)
         for rack in _automatic_racks(hass, coordinator)
-        if (grid := _overview_grid(coordinator, rack)) is not None
+        if rack.location not in kept
+        and (grid := _overview_grid(hass, coordinator, rack)) is not None
     ]
     # Recorded first: a rack's automation compares each event's revision with
     # the sensor's, which must already be the new one when the event lands.
-    set_showing(hass, "overview", painted=[rack.location for rack, _ in painted])
+    set_showing(hass, "overview", painted=[rack.location for rack, _ in painted], keep=kept)
     for rack, grid in painted:
         _fire_paint(hass, rack.location, grid, False)
 
@@ -342,6 +464,46 @@ def _paint_off(
         _fire_paint(hass, rack.location, "." * rack.cells, False)
 
 
+def _named_rack(coordinator: WineCellarData, asked: str) -> Rack:
+    """The rack a request names, however its case or spacing differs."""
+    rack = next(
+        (r for r in coordinator.racks if location_key(r.location) == location_key(asked)), None
+    )
+    if rack is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="no_such_rack",
+            translation_placeholders={"location": asked or "-"},
+        )
+    return rack
+
+
+def _paint_one_rack(
+    hass: HomeAssistant,
+    coordinator: WineCellarData,
+    rack: Rack,
+    value: Showing,
+    asked_by: str | None,
+) -> None:
+    """One rack's overview or lights off.
+
+    ``asked_by`` names a request made on purpose, which takes the rack back
+    from Manual control first; without it (a door or motion sensor) a rack
+    under Manual control is left alone. Recorded before the event, like every
+    paint: the power budget works the rack's levels out for the new picture
+    before the automation reads them.
+    """
+    if asked_by is not None:
+        _back_to_automatic(hass, rack, asked_by)
+    elif manual(hass, rack.location):
+        return
+    grid = "." * rack.cells if value == "off" else _overview_grid(hass, coordinator, rack)
+    if grid is None:
+        return
+    set_rack_showing(hass, rack.location, value)
+    _fire_paint(hass, rack.location, grid, False)
+
+
 def async_put_racks_out(hass: HomeAssistant, coordinator: WineCellarData) -> None:
     """Start dark, for racks set to go dark by themselves.
 
@@ -368,7 +530,7 @@ def async_put_racks_out(hass: HomeAssistant, coordinator: WineCellarData) -> Non
             _paint_off(hass, coordinator)
     elif showing(hass, 0) != "overview":
         _cancel_restore(hass)
-        _paint_overview(hass, coordinator)
+        _paint_overview(hass, coordinator, keep_off=True)
 
 
 def async_set_manual_control(
@@ -389,14 +551,14 @@ def async_set_manual_control(
             {"location": rack.location, "manual": True, "revision": revision(hass, rack.location)},
         )
         return
-    grid = _overview_grid(coordinator, rack)
+    grid = _overview_grid(hass, coordinator, rack)
     if grid is not None:
         idle_off = coordinator.racks_idle_off
         _fire_paint(
             hass,
             rack.location,
             picture(hass, rack.location, grid, rack.cells, idle_off),
-            showing(hass, idle_off) == "highlight",
+            rack_showing(hass, rack.location, idle_off) == "highlight",
         )
 
 
@@ -458,6 +620,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
                 translation_key="not_on_a_rack",
                 translation_placeholders={"location": asked, "bin": bin_name},
             )
+        colour: list[int] = list(call.data[ATTR_COLOUR])
         hold: int = call.data[ATTR_SECONDS]
         if coordinator.racks_idle_off:
             # The board holds the bin until the racks go dark, which puts it
@@ -474,18 +637,26 @@ def async_setup_services(hass: HomeAssistant) -> None:
             "location": location,
             "bin": canonical,
             "seconds": hold,
-            "revision": set_locator(hass, rack.location, canonical, hold, dt_util.utcnow()),
+            "revision": set_locator(
+                hass,
+                rack.location,
+                canonical,
+                hold,
+                dt_util.utcnow(),
+                (colour[0], colour[1], colour[2]),
+            ),
+            "colour": colour,
         }
         # The event carries the picture that goes under the locator. A rack
         # leaving Manual control was sent no background repaints, and the new
         # revision makes any paint not yet delivered (a search a moment ago)
         # stale, so a board cannot be trusted to hold it already.
-        grid = _overview_grid(coordinator, rack)
+        grid = _overview_grid(hass, coordinator, rack)
         if grid is not None:
             located["picture"] = picture(
                 hass, rack.location, grid, rack.cells, coordinator.racks_idle_off
             )
-        hass.bus.async_fire(EVENT_RACK_LOCATE, located)
+        send_event(hass, rack.location, EVENT_RACK_LOCATE, located)
 
     async def handle_highlight_bottles(call: ServiceCall) -> None:
         coordinator = _require_loaded(hass)[0]
@@ -514,13 +685,36 @@ def async_setup_services(hass: HomeAssistant) -> None:
 
     async def handle_show_overview(call: ServiceCall) -> None:
         coordinator = _require_loaded(hass)[0]
+        if ATTR_LOCATION in call.data:
+            rack = _named_rack(coordinator, call.data[ATTR_LOCATION].strip())
+            now = dt_util.utcnow()
+            idle_off = coordinator.racks_idle_off
+            if call.data[ATTR_ONLY_IF_DARK] and (
+                rack_showing(hass, rack.location, idle_off) != "off"
+                or locator(hass, rack.location, now) is not None
+            ):
+                _keep_lit(hass, coordinator)
+                return
+            _paint_one_rack(
+                hass,
+                coordinator,
+                rack,
+                "overview",
+                None if call.data[ATTR_ONLY_IF_DARK] else BY_OVERVIEW,
+            )
+            _keep_lit(hass, coordinator)
+            return
         if call.data[ATTR_ONLY_IF_DARK]:
             now = dt_util.utcnow()
             # A bin located on dark racks counts: someone is looking for it.
-            lit = (
-                showing(hass, coordinator.racks_idle_off) != "off"
-                or hass.data.get(_RESTORE_TIMER) is not None
-                or any(locator(hass, rack.location, now) for rack in coordinator.racks)
+            idle_off = coordinator.racks_idle_off
+            # Each automatic rack's own state: racks turned off one by one
+            # are dark although every rack was last asked for the overview,
+            # and the idle timer still counting down for them is no sign of
+            # anything lit (it is cancelled below).
+            racks = _automatic_racks(hass, coordinator)
+            lit = any(rack_showing(hass, r.location, idle_off) != "off" for r in racks) or any(
+                locator(hass, rack.location, now) for rack in coordinator.racks
             )
             if lit:
                 # Someone is still there: keep what is showing a while longer.
@@ -542,10 +736,45 @@ def async_setup_services(hass: HomeAssistant) -> None:
         # bring the overview back, and with the racks set to go dark by
         # themselves there is nothing left to count down. The state is the
         # same "off" the idle timer leaves, so a door sensor lights them again.
+        if ATTR_LOCATION in call.data:
+            # One rack: the others keep what they show, a pending restore
+            # included.
+            rack = _named_rack(coordinator, call.data[ATTR_LOCATION].strip())
+            _paint_one_rack(hass, coordinator, rack, "off", BY_LIGHTS_OFF)
+            return
         _cancel_restore(hass)
         _paint_off(hass, coordinator, asked_by=BY_LIGHTS_OFF)
 
+    async def handle_set_rack_lighting(call: ServiceCall) -> None:
+        coordinator = _require_loaded(hass)[0]
+        asked = (call.data.get(ATTR_LOCATION) or "").strip()
+        racks = [
+            rack
+            for rack in coordinator.racks
+            if not asked or location_key(rack.location) == location_key(asked)
+        ]
+        if not racks:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="no_such_rack",
+                translation_placeholders={"location": asked or "-"},
+            )
+        await async_change_rack_lighting(
+            hass,
+            coordinator,
+            racks,
+            preset=call.data.get(ATTR_PRESET),
+            brightness=call.data.get(ATTR_BRIGHTNESS),
+            locator_brightness=call.data.get(ATTR_LOCATOR_BRIGHTNESS),
+        )
+
     hass.services.async_register(DOMAIN, SERVICE_REFRESH, handle_refresh, schema=REFRESH_SCHEMA)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_RACK_LIGHTING,
+        handle_set_rack_lighting,
+        schema=SET_RACK_LIGHTING_SCHEMA,
+    )
     hass.services.async_register(
         DOMAIN, SERVICE_LOCATE_BOTTLE, handle_locate_bottle, schema=LOCATE_BOTTLE_SCHEMA
     )

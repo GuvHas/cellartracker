@@ -118,6 +118,62 @@
         padding: 6px 0;
     }
     .rack-status + .rack-status { border-top: 1px solid var(--divider); }
+    #brightness { border-top: 1px solid var(--divider); padding: 4px 0 8px; }
+    #brightness summary {
+        min-height: 44px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+        font-weight: 600;
+    }
+    #brightness summary::-webkit-details-marker { display: none; }
+    #brightness summary::after {
+        content: '';
+        margin-left: auto;
+        width: 8px;
+        height: 8px;
+        border-right: 2px solid var(--text-secondary);
+        border-bottom: 2px solid var(--text-secondary);
+        transform: rotate(45deg);
+    }
+    #brightness[open] summary::after { transform: rotate(225deg); }
+    #brightness-summary { font-weight: 400; color: var(--text-secondary); }
+    #brightness-target { margin-bottom: 8px; }
+    #brightness-target:empty { display: none; }
+    #brightness-presets {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+        gap: 6px;
+        margin-bottom: 8px;
+    }
+    .preset {
+        min-height: 44px;
+        border: 1px solid var(--divider);
+        border-radius: var(--radius);
+        background-color: var(--card-bg);
+        color: var(--text-primary);
+        font-size: 0.875rem;
+        cursor: pointer;
+    }
+    .preset[aria-pressed="true"] {
+        background-color: var(--accent-color);
+        color: var(--accent-contrast);
+        border-color: var(--accent-color);
+        font-weight: 600;
+    }
+    .level {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.875rem;
+        margin-top: 4px;
+    }
+    #brightness-effective {
+        font-size: 0.8125rem;
+        color: var(--status-amber);
+        margin: -6px 0 4px;
+    }
+    #brightness input[type="range"] { width: 100%; min-height: 44px; accent-color: var(--accent-color); }
     .status-dot {
         flex: 0 0 10px;
         width: 10px;
@@ -674,6 +730,24 @@
 
 <section id="rack-status-card" aria-label="What the racks are showing" hidden>
     <div id="rack-status" role="status" aria-live="polite"></div>
+    <!-- Folded away until wanted: brightness is set now and then, and the
+         list is what the page is for. Nothing here is sent until tapped. -->
+    <details id="brightness" hidden>
+        <summary>Brightness <span id="brightness-summary"></span></summary>
+        <div id="brightness-target" class="segmented" role="group" aria-label="Which racks"></div>
+        <div id="brightness-presets" role="group" aria-label="Lighting preset"></div>
+        <label class="level" for="brightness-level">
+            <span>Brightness</span> <output id="brightness-level-value"></output>
+        </label>
+        <input type="range" id="brightness-level" min="1" max="100" step="1" value="100">
+        <!-- Only while the shared power budget holds a rack below what was
+             asked: what it gets instead. -->
+        <div id="brightness-effective" hidden></div>
+        <label class="level" for="locator-level">
+            <span>Locator brightness</span> <output id="locator-level-value"></output>
+        </label>
+        <input type="range" id="locator-level" min="1" max="100" step="1" value="100">
+    </details>
 </section>
 
 <div id="controls">
@@ -1592,12 +1666,205 @@
         return row;
     }
 
+    // ------------------------------------------------------------------
+    // Brightness: presets and two sliders, for every rack or one
+    // ------------------------------------------------------------------
+    const LIGHTING_PRESETS = [
+        ['night', 'Night'], ['ambient', 'Ambient'], ['normal', 'Normal'],
+        ['presentation', 'Presentation'], ['full', 'Full'],
+    ];
+    const PRESET_NAMES = { custom: 'Custom', mixed: 'Mixed' };
+    LIGHTING_PRESETS.forEach(([key, name]) => { PRESET_NAMES[key] = name; });
+    const BRIGHTNESS_RACK_KEY = 'cellartracker_brightness_rack';
+    // A slider being dragged sends once it has rested this long, and on
+    // release; never every step on the way.
+    const BRIGHTNESS_DEBOUNCE_MS = 400;
+    // '' is every rack.
+    let brightnessRack = remembered(BRIGHTNESS_RACK_KEY) || '';
+    // The slider under the finger, if any, and what this drag already sent.
+    const levelDrag = { field: null, sent: null, timer: null };
+
+    // The racks a change goes to: every rack, or the one chosen while it
+    // is still configured.
+    function brightnessTargets(locations, chosen) {
+        return chosen && locations.indexOf(chosen) !== -1 ? [chosen] : locations.slice();
+    }
+
+    // What the panel shows for those racks: the preset they share, or
+    // Mixed, each level as the range it spans across them (the sliders sit
+    // at the first rack's), and what the power budget lets them have.
+    // null when the integration says nothing about brightness (before 0.0.47).
+    function brightnessShown(racks, targets) {
+        const chosen = (racks || []).filter((rack) => targets.indexOf(rack.location) !== -1
+            && rack.brightness != null);
+        if (chosen.length === 0) return null;
+        const span = (key) => {
+            const values = chosen.map((rack) => Number(rack[key]));
+            return [Math.min(...values), Math.max(...values)];
+        };
+        const same = (key) => chosen.every((rack) => rack[key] === chosen[0][key]);
+        const effective = chosen.map((rack) => Number(rack.effective_brightness != null
+            ? rack.effective_brightness : rack.brightness));
+        return {
+            preset: same('preset') ? chosen[0].preset : 'mixed',
+            brightness: chosen[0].brightness,
+            brightnessRange: span('brightness'),
+            locator: chosen[0].locator_brightness,
+            locatorRange: span('locator_brightness'),
+            effectiveRange: [Math.min(...effective), Math.max(...effective)],
+            limited: chosen.some((rack) => rack.power_limited === true),
+        };
+    }
+
+    function percentRange(range) {
+        return range[0] === range[1] ? range[0] + ' %' : range[0] + '–' + range[1] + ' %';
+    }
+
+    // The action for a change: one call without a location for every rack.
+    function brightnessRequest(locations, targets, change) {
+        const data = Object.assign({}, change);
+        if (targets.length !== locations.length) data.location = targets[0];
+        return { service: 'set_rack_lighting', data };
+    }
+
+    function sendBrightness(change) {
+        const request = brightnessRequest(ledRacks, brightnessTargets(ledRacks, brightnessRack),
+            change);
+        return callService(request.service, request.data).then((ok) => {
+            if (!ok) feedback(null, 'Could not change the brightness');
+            return ok;
+        });
+    }
+
+    const LEVEL_FIELDS = {
+        brightness: { slider: 'brightness-level', text: 'brightness-level-value',
+            key: 'brightness' },
+        locator: { slider: 'locator-level', text: 'locator-level-value',
+            key: 'locator_brightness' },
+    };
+
+    // `range` is the levels across the racks, when they differ.
+    function showLevel(field, value, range) {
+        const text = document.getElementById(LEVEL_FIELDS[field].text);
+        if (!text) return;
+        text.textContent = range && range[0] !== range[1]
+            ? 'Mixed · ' + percentRange(range)
+            : Math.round(Number(value)) + ' %';
+    }
+
+    function sendLevel(field, value) {
+        const level = Math.round(Number(value));
+        if (!(level >= 1 && level <= 100) || levelDrag.sent === level) return;
+        levelDrag.sent = level;
+        sendBrightness({ [LEVEL_FIELDS[field].key]: level });
+    }
+
+    // A step of a drag. The first drops any read already on its way, whose
+    // answer predates the drag, and every one holds off the poll; the slider
+    // is left alone by reads until the release.
+    function levelInput(field, value) {
+        if (levelDrag.field !== field) {
+            levelDrag.field = field;
+            levelDrag.sent = null;
+        }
+        lightingGeneration += 1;
+        clearTimeout(lightingPoll);
+        clearTimeout(levelDrag.timer);
+        showLevel(field, value, null);
+        levelDrag.timer = quietTimeout(() => sendLevel(field, value), BRIGHTNESS_DEBOUNCE_MS);
+    }
+
+    // The release: the final value, unless the pause already sent it, then
+    // the racks are read again so the panel shows what they took.
+    function levelRelease(field, value) {
+        clearTimeout(levelDrag.timer);
+        if (levelDrag.field !== field) levelDrag.sent = null;
+        sendLevel(field, value);
+        levelDrag.field = null;
+        levelDrag.sent = null;
+        lightingSoon();
+    }
+
+    function renderBrightness() {
+        const panel = document.getElementById('brightness');
+        if (!panel) return;
+        const racks = ledRacks.length === 0 ? [] : rackLighting || [];
+        const targets = brightnessTargets(ledRacks, brightnessRack);
+        const shown = brightnessShown(racks, targets);
+        panel.hidden = shown == null;
+        if (shown == null) return;
+
+        const target = document.getElementById('brightness-target');
+        if (target) {
+            const choices = ledRacks.length > 1 ? [['', 'Both racks']] : [];
+            if (ledRacks.length > 2) choices[0][1] = 'All racks';
+            if (ledRacks.length > 1) ledRacks.forEach((rack) => choices.push([rack, rack]));
+            // Built once and then only marked, so a poll does not take the
+            // focus off a button someone is on.
+            const labels = choices.map(([, label]) => label).join('\n');
+            if (target.getAttribute('data-labels') !== labels) {
+                target.setAttribute('data-labels', labels);
+                target.replaceChildren(...choices.map(([value, label]) => {
+                    const button = element('button', null, label);
+                    button.type = 'button';
+                    button.setAttribute('data-rack', value);
+                    button.addEventListener('click', () => {
+                        brightnessRack = value;
+                        remember(BRIGHTNESS_RACK_KEY, value);
+                        renderBrightness();
+                    });
+                    return button;
+                }));
+            }
+            Array.from(target.children).forEach((button) => {
+                const value = button.getAttribute('data-rack');
+                const on = value === '' ? targets.length === ledRacks.length
+                    : targets.length === 1 && targets[0] === value;
+                button.setAttribute('aria-pressed', on ? 'true' : 'false');
+            });
+        }
+
+        const presets = document.getElementById('brightness-presets');
+        if (presets) {
+            if (presets.children.length !== LIGHTING_PRESETS.length) {
+                presets.replaceChildren(...LIGHTING_PRESETS.map(([key, name]) => {
+                    const button = element('button', 'preset', name);
+                    button.type = 'button';
+                    button.setAttribute('data-preset', key);
+                    button.addEventListener('click', () => sendBrightness({ preset: key }));
+                    return button;
+                }));
+            }
+            Array.from(presets.children).forEach((button) => button.setAttribute('aria-pressed',
+                shown.preset === button.getAttribute('data-preset') ? 'true' : 'false'));
+        }
+        const summary = document.getElementById('brightness-summary');
+        if (summary) summary.textContent = PRESET_NAMES[shown.preset] || 'Custom';
+
+        [['brightness', shown.brightness, shown.brightnessRange],
+            ['locator', shown.locator, shown.locatorRange]].forEach(([field, value, range]) => {
+            // Under the finger: the finger wins until it lets go.
+            if (levelDrag.field === field) return;
+            const slider = document.getElementById(LEVEL_FIELDS[field].slider);
+            if (slider) slider.value = String(value);
+            showLevel(field, value, range);
+        });
+        const effective = document.getElementById('brightness-effective');
+        if (effective) {
+            effective.hidden = !shown.limited;
+            effective.textContent = shown.limited
+                ? 'Effective ' + percentRange(shown.effectiveRange) + ' · Power budget active'
+                : '';
+        }
+    }
+
     function renderLighting() {
         const card = document.getElementById('rack-status-card');
         const list = document.getElementById('rack-status');
         const racks = ledRacks.length === 0 ? [] : rackLighting || [];
         if (list) list.replaceChildren(...racks.map(buildStatusRow));
         if (card) card.hidden = racks.length === 0;
+        renderBrightness();
         // A running locator counts down on screen, and the panel is read
         // again the moment it should have ended.
         clearTimeout(lightingTick);
@@ -2081,6 +2348,13 @@
             off.addEventListener('click', () => rackButton(off, 'turn_off_racks',
                 'Racks turned off'));
         }
+
+        Object.keys(LEVEL_FIELDS).forEach((field) => {
+            const slider = document.getElementById(LEVEL_FIELDS[field].slider);
+            if (!slider) return;
+            slider.addEventListener('input', () => levelInput(field, slider.value));
+            slider.addEventListener('change', () => levelRelease(field, slider.value));
+        });
 
         const listButton = document.getElementById('view-list');
         if (listButton) listButton.addEventListener('click', () => showView('list'));

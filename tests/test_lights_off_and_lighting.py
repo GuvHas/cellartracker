@@ -57,6 +57,18 @@ BOTTLES = [
 NOW = datetime(2026, 12, 15, 18, 0, tzinfo=UTC)
 
 
+# The rack's requested lighting, at its defaults (tests/test_rack_brightness.py).
+FULL = {
+    "preset": "full",
+    "style": "colours",
+    "brightness": 100,
+    "effective_brightness": 100,
+    "power_limited": False,
+    "locator_brightness": 100,
+    "ambient_rgb": [255, 140, 40],
+}
+
+
 @pytest.fixture(autouse=True)
 def clock(monkeypatch):
     """A clock the tests move by hand, read by the services and the sensor."""
@@ -218,6 +230,7 @@ def test_the_overview_counts_the_bins_it_lights():
     sensor = lighting(hass, coordinator)
     assert sensor.native_value == "overview"
     assert sensor.extra_state_attributes == {
+        **FULL,
         "location": "Cellar",
         "lit_bins": 2,
         "bin": None,
@@ -249,6 +262,7 @@ def test_a_locate_names_the_bin_until_when_and_what_is_in_it():
     call(hass, "locate_bottle", {"location": "Cellar", "bin": "b2", "seconds": 300})
     assert cellar.native_value == "locate"
     assert cellar.extra_state_attributes == {
+        **FULL,
         "location": "Cellar",
         "lit_bins": 1,
         "bin": "B2",

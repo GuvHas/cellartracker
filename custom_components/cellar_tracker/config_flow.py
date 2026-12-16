@@ -13,7 +13,15 @@ from cellartracker.errors import AuthenticationError, CannotConnect
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_SCAN_INTERVAL, CONF_USERNAME
 from homeassistant.core import callback
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig
+from homeassistant.data_entry_flow import section
+from homeassistant.helpers.selector import (
+    ColorRGBSelector,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+)
 
 from .cellar_data import async_fetch_inventory_payload
 from .const import (
@@ -29,7 +37,27 @@ from .const import (
     MIN_SCAN_INTERVAL,
     normalize_currency,
 )
+from .lighting import (
+    CONF_AMBIENT_RGB,
+    CONF_POWER_BUDGET,
+    CONF_PRESET_LEVEL,
+    DEFAULT_AMBIENT_RGB,
+    DEFAULT_POWER_BUDGET,
+    DEFAULT_PRESET_LEVELS,
+    MAX_LEVEL,
+    MAX_POWER_BUDGET,
+    MIN_LEVEL,
+    MIN_POWER_BUDGET,
+    PRESETS,
+    options_errors,
+)
+from .power import least_budget_a
 from .racks import parse_racks
+
+# The options form's collapsed section for each lighting preset's level and
+# Ambient's colour. Saved flat in the entry's options, beside the racks.
+SECTION_LIGHTING_PRESETS = "lighting_presets"
+_PRESET_KEYS = [CONF_PRESET_LEVEL.format(preset) for preset in PRESETS]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,16 +170,86 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
             )
         )
 
+    def _saved_presets(self) -> dict[str, Any]:
+        """The Lighting presets as saved, with defaults for any left out."""
+        options = self.config_entry.options
+        saved: dict[str, Any] = {
+            key: options.get(key, DEFAULT_PRESET_LEVELS[preset])
+            for key, preset in zip(_PRESET_KEYS, PRESETS, strict=True)
+        }
+        saved[CONF_AMBIENT_RGB] = list(options.get(CONF_AMBIENT_RGB, DEFAULT_AMBIENT_RGB))
+        saved[CONF_POWER_BUDGET] = options.get(CONF_POWER_BUDGET, DEFAULT_POWER_BUDGET)
+        return saved
+
+    def _presets_schema(self, shown: dict[str, Any]) -> vol.Schema:
+        level = NumberSelector(
+            NumberSelectorConfig(
+                min=MIN_LEVEL,
+                max=MAX_LEVEL,
+                step=1,
+                unit_of_measurement="%",
+                mode=NumberSelectorMode.SLIDER,
+            )
+        )
+        fields: dict[Any, Any] = {
+            vol.Optional(key, default=shown[key]): level for key in _PRESET_KEYS
+        }
+        fields[vol.Optional(CONF_AMBIENT_RGB, default=shown[CONF_AMBIENT_RGB])] = (
+            ColorRGBSelector()
+        )
+        fields[vol.Optional(CONF_POWER_BUDGET, default=shown[CONF_POWER_BUDGET])] = (
+            NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_POWER_BUDGET,
+                    max=MAX_POWER_BUDGET,
+                    step=0.5,
+                    unit_of_measurement="A",
+                    mode=NumberSelectorMode.BOX,
+                )
+            )
+        )
+        return vol.Schema(fields)
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
         """Manage the options."""
         errors: dict[str, str] = {}
         racks_problem = ""
+        least_budget = ""
+        racks = []
+        presets = self._saved_presets()
         if user_input is not None:
             try:
-                parse_racks(user_input.get(CONF_RACKS))
+                racks = parse_racks(user_input.get(CONF_RACKS))
             except ValueError as err:
                 errors[CONF_RACKS] = "invalid_racks"
                 racks_problem = str(err)
+            # Flattened into the options: the section is only how the form
+            # groups them.
+            presets.update(user_input.pop(SECTION_LIGHTING_PRESETS, None) or {})
+            presets = {
+                key: [int(c) for c in value]
+                if key == CONF_AMBIENT_RGB
+                else float(value)
+                if key == CONF_POWER_BUDGET
+                else int(value)
+                for key, value in presets.items()
+            }
+            preset_errors = options_errors(
+                {preset: presets[key] for key, preset in zip(_PRESET_KEYS, PRESETS, strict=True)},
+                presets[CONF_AMBIENT_RGB],
+            )
+            least = least_budget_a(racks, presets[CONF_AMBIENT_RGB]) if racks else 0.0
+            if not preset_errors and presets[CONF_POWER_BUDGET] < least:
+                # Below it the racks can draw more at 1 % than the budget
+                # allows, with nothing left to dim.
+                preset_errors = {CONF_POWER_BUDGET: "power_budget_too_low"}
+                least_budget = f"{least:.1f}"
+            if preset_errors:
+                # One message for the section: the form shows it above the
+                # fields, wherever in the section the problem is.
+                errors["base"] = next(iter(preset_errors.values()))
+            else:
+                user_input.update(presets)
 
         if user_input is not None and not errors:
             previous = self._current_currency()
@@ -204,6 +302,9 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
                         CONF_RACKS_IDLE_OFF, DEFAULT_RACKS_IDLE_OFF
                     ),
                 ): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_RACKS_IDLE_OFF)),
+                vol.Optional(SECTION_LIGHTING_PRESETS): section(
+                    self._presets_schema(presets), {"collapsed": True}
+                ),
             }
         )
 
@@ -211,5 +312,8 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
             step_id="init",
             data_schema=options_schema,
             errors=errors,
-            description_placeholders={"racks_problem": racks_problem},
+            description_placeholders={
+                "racks_problem": racks_problem,
+                "least_budget": least_budget,
+            },
         )

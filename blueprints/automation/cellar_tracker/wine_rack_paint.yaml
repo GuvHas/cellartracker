@@ -122,6 +122,14 @@ triggers:
     entity_id: !input grid_sensor
     to: null
     id: grid
+  # A new style (Ambient picked or left) is not watched here: the
+  # integration sends it as a paint event, through the power budget.
+  # New levels alone: a brightness, a locator brightness, Ambient's colour
+  # or the power budget. Watched apart from the picture for the same reason.
+  - trigger: state
+    entity_id: !input grid_sensor
+    attribute: levels
+    id: levels
   # Every sync, too, even when the grid has not changed: an unchanged grid
   # fires no state change, and without this a rack turned off with the
   # controls script would stay dark until a bottle moved.
@@ -171,8 +179,16 @@ actions:
             value_template: >-
               {{ trigger.event.data.bin is string
                  and trigger.event.data.bin is match('^[A-Za-z][0-9]{1,3}$') }}
+          # The colour the controls script asked for, checked like the bin.
+          # [0, 0, 0] is the board's own locator colour.
+          - variables:
+              located_rgb: >-
+                {% set c = trigger.event.data.colour if trigger.event.data.colour is defined else none %}
+                {% if c is sequence and c is not string and c is not mapping and c | length == 3
+                      and c | select('integer') | list | length == 3
+                      and c | min >= 0 and c | max <= 255 %}{{ c | list }}{% else %}[0, 0, 0]{% endif %}
           # Every board gets it: the one holding the bin lights it, the others
-          # go dark. [0, 0, 0] is the board's own locator colour.
+          # go dark.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
@@ -191,12 +207,17 @@ actions:
                           value_template: >-
                             {{ trigger.event.data.picture is string
                                and trigger.event.data.picture | length == states(grid_sensor) | length
-                               and trigger.event.data.picture is match('^[.NARUP]*$') }}
+                               and trigger.event.data.picture is match('^[.NARUPW]*$') }}
                       then:
-                        - action: "esphome.{{ repeat.item }}_light_rack"
+                        - action: "esphome.{{ repeat.item }}_light_rack_levels"
                           continue_on_error: true
                           data:
                             grid: "{{ trigger.event.data.picture }}"
+                            level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                            locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                            ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                            ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                            ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
                     # Checked again: a newer request may have landed while
                     # the picture was being stored, and a held locator
                     # lit after it would stay until something replaced it.
@@ -210,9 +231,9 @@ actions:
                           continue_on_error: true
                           data:
                             bin_id: "{{ trigger.event.data.bin }}"
-                            r: 0
-                            g: 0
-                            b: 0
+                            r: "{{ located_rgb[0] | int(0) }}"
+                            g: "{{ located_rgb[1] | int(0) }}"
+                            b: "{{ located_rgb[2] | int(0) }}"
                             seconds: "{{ [[trigger.event.data.seconds | int(120), 0] | max, 3600] | min }}"
 
       - conditions:
@@ -224,10 +245,11 @@ actions:
             value_template: >-
               {{ trigger.event.data.grid is string
                  and trigger.event.data.grid | length == states(grid_sensor) | length
-                 and trigger.event.data.grid is match('^[.NARUP]*$') }}
+                 and trigger.event.data.grid is match('^[.NARUPW]*$') }}
           # A highlight, an overview or the racks going dark, asked for on
           # purpose: replace_rack swaps the picture and ends a running locator
-          # in one call per board.
+          # in one call per board. The overview in a new style keeps the
+          # locator (keep_locator): light_rack.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
@@ -237,25 +259,78 @@ actions:
                         {{ trigger.event.data.revision is not defined
                            or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
                   then:
-                    - action: "esphome.{{ repeat.item }}_replace_rack"
-                      continue_on_error: true
-                      data:
-                        grid: "{{ trigger.event.data.grid }}"
+                    - if:
+                        - condition: template
+                          value_template: "{{ trigger.event.data.keep_locator | default(false) is true }}"
+                      then:
+                        - action: "esphome.{{ repeat.item }}_light_rack_levels"
+                          continue_on_error: true
+                          data:
+                            grid: "{{ trigger.event.data.grid }}"
+                            level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                            locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                            ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                            ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                            ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
+                      else:
+                        - action: "esphome.{{ repeat.item }}_replace_rack_levels"
+                          continue_on_error: true
+                          data:
+                            grid: "{{ trigger.event.data.grid }}"
+                            level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                            locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                            ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                            ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                            ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
 
       - conditions:
           - condition: trigger
-            id: manual
+            id: levels
         sequence:
-          # Every board on the rack leaves its strands alone from now on, so
-          # rows set by hand keep their colour.
+          # The boards rescale what they hold: no picture is sent, so a
+          # locator keeps its hold and nothing flashes. The levels are read
+          # at every call, so a board never gets older ones than the sensor
+          # shows, and the rest of the run is dropped once newer levels came
+          # (their own run sends them) or the rack went under Manual control
+          # (it gets its levels back with its picture).
+          - variables:
+              started_levels: "{{ (state_attr(grid_sensor, 'levels') or {}).get('revision') }}"
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
                 - if:
                     - condition: template
                       value_template: >-
-                        {{ trigger.event.data.revision is not defined
-                           or state_attr(grid_sensor, 'revision') == trigger.event.data.revision }}
+                        {{ (state_attr(grid_sensor, 'levels') or {}).get('revision') == started_levels
+                           and state_attr(grid_sensor, 'manual') is not true }}
+                  then:
+                    - action: "esphome.{{ repeat.item }}_set_levels"
+                      continue_on_error: true
+                      data:
+                        level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                        locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                        ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                        ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                        ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
+
+      - conditions:
+          - condition: trigger
+            id: manual
+        sequence:
+          # Every board on the rack leaves its strands alone from now on, so
+          # rows set by hand keep their colour. Only while the switch still
+          # says so: one turned back off before this ran sends nothing, even
+          # while its repaint waits for room in the power budget.
+          - repeat:
+              for_each: "{{ node_names }}"
+              sequence:
+                - if:
+                    - condition: template
+                      value_template: >-
+                        {{ (trigger.event.data.revision is not defined
+                            or state_attr(grid_sensor, 'revision') == trigger.event.data.revision)
+                           and (state_attr(grid_sensor, 'manual') is true)
+                               == (trigger.event.data.manual | bool(false)) }}
                   then:
                     - action: "esphome.{{ repeat.item }}_set_manual_control"
                       continue_on_error: true
@@ -311,6 +386,13 @@ actions:
                               {%- endif -%}
                             {%- else -%} -1
                             {%- endif -%}
+                          # Its colour, checked like a locate event's;
+                          # [0, 0, 0] is the board's own.
+                          locator_rgb: >-
+                            {% set c = locator.colour if locator is mapping and locator.colour is defined else none %}
+                            {% if c is sequence and c is not string and c is not mapping and c | length == 3
+                                  and c | select('integer') | list | length == 3
+                                  and c | min >= 0 and c | max <= 255 %}{{ c | list }}{% else %}[0, 0, 0]{% endif %}
                           manual: "{{ state_attr(grid_sensor, 'manual') is true }}"
                       - repeat:
                           for_each: "{{ recover_nodes }}"
@@ -341,21 +423,31 @@ actions:
                                     {{ not manual
                                        and picture is string
                                        and picture | length == states(grid_sensor) | length
-                                       and picture is match('^[.NARUP]*$') }}
+                                       and picture is match('^[.NARUPW]*$') }}
                               then:
                                 - if:
                                     - condition: template
                                       value_template: "{{ locator_left | int(-1) >= 0 }}"
                                   then:
-                                    - action: "esphome.{{ repeat.item }}_light_rack"
+                                    - action: "esphome.{{ repeat.item }}_light_rack_levels"
                                       continue_on_error: true
                                       data:
                                         grid: "{{ picture }}"
+                                        level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                                        locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                                        ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                                        ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                                        ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
                                   else:
-                                    - action: "esphome.{{ repeat.item }}_replace_rack"
+                                    - action: "esphome.{{ repeat.item }}_replace_rack_levels"
                                       continue_on_error: true
                                       data:
                                         grid: "{{ picture }}"
+                                        level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                                        locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                                        ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                                        ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                                        ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"
                             # The locator running when the board went away,
                             # with the time it has left; 0 holds it.
                             - if:
@@ -366,9 +458,9 @@ actions:
                                   continue_on_error: true
                                   data:
                                     bin_id: "{{ locator.bin }}"
-                                    r: 0
-                                    g: 0
-                                    b: 0
+                                    r: "{{ locator_rgb[0] | int(0) }}"
+                                    g: "{{ locator_rgb[1] | int(0) }}"
+                                    b: "{{ locator_rgb[2] | int(0) }}"
                                     seconds: "{{ [locator_left | int(0), 3600] | min }}"
                     until:
                       - condition: template
@@ -399,7 +491,16 @@ actions:
                        and state_attr(grid_sensor, 'showing') in [none, 'overview']
                        and state_attr(grid_sensor, 'manual') is not true }}
               then:
-                - action: "esphome.{{ repeat.item }}_light_rack"
+                - action: "esphome.{{ repeat.item }}_light_rack_levels"
                   continue_on_error: true
                   data:
-                    grid: "{{ states(grid_sensor) }}"
+                    # The picture the boards were last allowed within the
+                    # power budget (a newer one may still be waiting for
+                    # room): the overview in the rack's style. The grid
+                    # itself before 0.0.47.
+                    grid: "{{ state_attr(grid_sensor, 'picture') or states(grid_sensor) }}"
+                    level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('overview', 100) | int(100) }}"
+                    locate_level: "{{ (state_attr(grid_sensor, 'levels') or {}).get('locate', 100) | int(100) }}"
+                    ambient_r: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[0] | int(255) }}"
+                    ambient_g: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[1] | int(140) }}"
+                    ambient_b: "{{ ((state_attr(grid_sensor, 'levels') or {}).get('ambient') or [255, 140, 40])[2] | int(40) }}"

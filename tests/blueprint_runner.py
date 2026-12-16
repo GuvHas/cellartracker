@@ -536,7 +536,7 @@ class Runner:
             entities = (
                 trig["entity_id"] if isinstance(trig["entity_id"], list) else [trig["entity_id"]]
             )
-            if entity_id not in entities:
+            if entity_id not in entities or "attribute" in trig:
                 continue
             if "from" in trig and trig["from"] is not None and trig["from"] != from_state:
                 continue
@@ -549,6 +549,33 @@ class Runner:
                     "entity_id": entity_id,
                     "from_state": {"state": from_state},
                     "to_state": {"state": to_state},
+                }
+            )
+
+    async def attribute_change(self, entity_id: str, **attributes: Any) -> None:
+        """Attributes changing without the state, firing their attribute triggers.
+
+        As Home Assistant does: a state trigger with ``attribute`` fires when
+        that attribute's value changes, and one without it does not.
+        """
+        state, before = self.world.states[entity_id]
+        self.world.set_attr(entity_id, **attributes)
+        for trig in self.config["triggers"]:
+            if trig.get("trigger") != "state" or trig.get("attribute") not in attributes:
+                continue
+            entities = (
+                trig["entity_id"] if isinstance(trig["entity_id"], list) else [trig["entity_id"]]
+            )
+            name = trig["attribute"]
+            if entity_id not in entities or before.get(name) == attributes[name]:
+                continue
+            await self.trigger(
+                {
+                    "platform": "state",
+                    "id": trig.get("id"),
+                    "entity_id": entity_id,
+                    "from_state": {"state": state},
+                    "to_state": {"state": state},
                 }
             )
 

@@ -37,7 +37,7 @@ overview otherwise, which is how they behaved before there was a choice.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -46,6 +46,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import DOMAIN
+from .lighting import LightingOptions, LightingSettings, overview_picture
 from .racks import Rack, location_key
 
 Showing = Literal["overview", "highlight", "off"]
@@ -66,6 +67,12 @@ class Locator:
 
     bin: str
     until: datetime | None
+    # The colour asked for; (0, 0, 0) is the board's own. Kept so a board
+    # that reconnects gets the locator back as it was.
+    colour: tuple[int, int, int] = (0, 0, 0)
+    # The request that lit it: locating the same bin again is a new locate,
+    # which a board must be sent even if bin, colour and hold match.
+    revision: int = 0
 
 
 @dataclass
@@ -74,6 +81,11 @@ class _RackLights:
     locator: Locator | None = None
     manual: bool = False
     manual_changed_by: str | None = None
+    lighting: LightingSettings = LightingSettings()
+    # What this rack alone was asked to show (the controls script's overview
+    # or lights off for its own rack), over what every rack was asked for.
+    # Any request for every rack ends it.
+    showing: Showing | None = None
 
 
 def _rack(hass: HomeAssistant, location: str) -> _RackLights:
@@ -81,7 +93,23 @@ def _rack(hass: HomeAssistant, location: str) -> _RackLights:
     return racks.setdefault(location_key(location), _RackLights())
 
 
+_CHANGE_HOOK = f"{DOMAIN}_rack_lights_change_hook"
+
+
+def set_change_hook(hass: HomeAssistant, hook: Callable[[HomeAssistant], None] | None) -> None:
+    """Something to run, at once, whenever anything here changes.
+
+    The power budget (rack_power.py): it works the effective levels out again
+    before the change is announced, so an event fired right after it - a
+    paint, a locate - already finds the new levels on the grid sensor.
+    """
+    hass.data[_CHANGE_HOOK] = hook
+
+
 def _changed(hass: HomeAssistant) -> None:
+    hook = hass.data.get(_CHANGE_HOOK)
+    if hook is not None:
+        hook(hass)
     async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
 
 
@@ -121,10 +149,13 @@ def set_showing(
     painted: Iterable[str] = (),
     *,
     on_request: bool = False,
+    keep: Iterable[str] = (),
 ) -> None:
     """Record what the racks were asked to show.
 
     ``on_request`` marks an ``off`` someone asked for; see off_on_request.
+    ``keep`` are racks whose own request (``set_rack_showing``) stands: every
+    other rack's ends here.
 
     ``highlight`` is the grid each rack was sent, by Location; it is kept only
     while ``value`` is ``highlight``. ``painted`` are the racks the request is
@@ -136,6 +167,11 @@ def set_showing(
     hass.data[_SHOWING] = value
     hass.data[_HIGHLIGHT] = grids
     hass.data[_OFF_ON_REQUEST] = value == "off" and on_request
+    kept = {location_key(location) for location in keep}
+    for key, rack_state in (hass.data.get(_RACKS) or {}).items():
+        if rack_state.showing is not None and key not in kept:
+            rack_state.showing = None
+            changed = True
     for location in painted:
         rack = _rack(hass, location)
         rack.revision += 1
@@ -148,20 +184,69 @@ def set_showing(
 # --- Per rack ----------------------------------------------------------------
 
 
+def rack_showing(hass: HomeAssistant, location: str, idle_off: int) -> Showing:
+    """What this rack was last asked to show: on its own, or with every rack."""
+    own = _rack(hass, location).showing
+    return own if own is not None else showing(hass, idle_off)
+
+
+def own_showing(hass: HomeAssistant, location: str) -> Showing | None:
+    """What this rack alone was asked to show, if anything."""
+    return _rack(hass, location).showing
+
+
+def set_rack_showing(hass: HomeAssistant, location: str, value: Showing) -> None:
+    """Record a request for this rack alone: an overview or lights off.
+
+    Like ``set_showing`` for one rack: the picture it is about to be sent
+    replaces its locator, at a new revision.
+    """
+    rack = _rack(hass, location)
+    rack.showing = value
+    rack.revision += 1
+    rack.locator = None
+    _changed(hass)
+
+
 def revision(hass: HomeAssistant, location: str) -> int:
     """The rack's revision: the newest request for it carries this number."""
     return _rack(hass, location).revision
 
 
 def set_locator(
-    hass: HomeAssistant, location: str, bin_id: str, seconds: int, now: datetime
+    hass: HomeAssistant,
+    location: str,
+    bin_id: str,
+    seconds: int,
+    now: datetime,
+    colour: tuple[int, int, int] = (0, 0, 0),
 ) -> int:
     """Record a locate on this rack and return its new revision."""
     rack = _rack(hass, location)
-    rack.locator = Locator(bin_id, None if seconds <= 0 else now + timedelta(seconds=seconds))
     rack.revision += 1
+    rack.locator = Locator(
+        bin_id,
+        None if seconds <= 0 else now + timedelta(seconds=seconds),
+        colour,
+        rack.revision,
+    )
     _changed(hass)
     return rack.revision
+
+
+def last_locator(hass: HomeAssistant, location: str) -> Locator | None:
+    """The rack's last locator, also one whose hold has run out."""
+    return _rack(hass, location).locator
+
+
+def locator_ran_out(hass: HomeAssistant, location: str, now: datetime) -> bool:
+    """Whether the rack's last locator ended by its hold running out.
+
+    Rather than by a request replacing it: the board brings the picture
+    under it back by itself then.
+    """
+    current = _rack(hass, location).locator
+    return current is not None and current.until is not None and current.until <= now
 
 
 def locator(hass: HomeAssistant, location: str, now: datetime) -> Locator | None:
@@ -200,9 +285,43 @@ def set_manual(hass: HomeAssistant, location: str, value: bool, changed_by: str)
     return True
 
 
+def lighting(hass: HomeAssistant, location: str) -> LightingSettings:
+    """The rack's requested brightness, locator brightness and style."""
+    return _rack(hass, location).lighting
+
+
+def set_lighting(hass: HomeAssistant, changes: Mapping[str, LightingSettings]) -> bool:
+    """Record new lighting settings by Location; True when any changed.
+
+    No new revision: the boards scale what they already show, so nothing sent
+    before is out of date, and a locator stays lit. A new style changes the
+    overview, which the grid sensor's ``overview`` attribute says.
+    """
+    changed = False
+    for location, settings in changes.items():
+        rack = _rack(hass, location)
+        if rack.lighting != settings:
+            rack.lighting = settings
+            changed = True
+    if changed:
+        _changed(hass)
+    return changed
+
+
+def all_lighting(hass: HomeAssistant) -> dict[str, LightingSettings]:
+    """Every rack's lighting settings, by location key, for the store."""
+    racks: dict[str, _RackLights] = hass.data.setdefault(_RACKS, {})
+    return {key: rack.lighting for key, rack in racks.items()}
+
+
+def styled_overview(hass: HomeAssistant, rack: Rack, grid: str) -> str:
+    """The rack's overview in its style: the drinking-window grid, or Ambient."""
+    return overview_picture(rack, grid, lighting(hass, rack.location).style)
+
+
 def picture(hass: HomeAssistant, location: str, overview: str, cells: int, idle_off: int) -> str:
     """The grid a board of this rack should hold now, under any locator."""
-    now_showing = showing(hass, idle_off)
+    now_showing = rack_showing(hass, location, idle_off)
     if now_showing == "off":
         return "." * cells
     if now_showing == "highlight":
@@ -213,22 +332,56 @@ def picture(hass: HomeAssistant, location: str, overview: str, cells: int, idle_
 
 
 def rack_attributes(
-    hass: HomeAssistant, rack: Rack, overview: str | None, idle_off: int, now: datetime
+    hass: HomeAssistant,
+    rack: Rack,
+    grid: str | None,
+    idle_off: int,
+    now: datetime,
+    options: LightingOptions | None = None,
 ) -> dict[str, Any]:
-    """What a rack's grid sensor says about its lights, for the paint automation."""
+    """What a rack's grid sensor says about its lights, for the paint automation.
+
+    ``grid`` is the drinking-window grid, the sensor's state; ``overview`` is
+    what the rack shows when nothing else is asked for, in its style.
+    ``levels`` is what the boards scale the picture and the locator by, the
+    colour of an Ambient bin, and their own revision: the effective levels,
+    within the power budget (rack_power.py). ``picture`` and ``locator`` are
+    what the boards were last allowed to be sent, which may still be waiting
+    for room in the budget behind what was asked: a sync repaints that
+    picture and a board that reconnects gets both back, so nothing reaches a
+    board around the budget. ``revision`` goes with them: the last request
+    the boards were sent, so a run for it is not dropped because a newer
+    request is still waiting for room.
+    """
+    # Imported here: the budget reads this module's state.
+    from .rack_power import admitted, levels_attribute
+
     current = locator(hass, rack.location, now)
+    overview = None if grid is None else styled_overview(hass, rack, grid)
+    requested = (
+        None if overview is None else picture(hass, rack.location, overview, rack.cells, idle_off)
+    )
+    given = admitted(hass, rack.location)
+    sent_revision = revision(hass, rack.location)
+    if given is not None:
+        sent_revision = given.revision
+        requested = given.grid
+        current = given.locator
+        if current is not None and current.until is not None and current.until <= now:
+            current = None
     return {
-        "showing": showing(hass, idle_off),
+        "overview": overview,
+        "levels": levels_attribute(hass, rack.location),
+        "showing": rack_showing(hass, rack.location, idle_off),
         "highlight_grid": highlight_grid(hass, rack.location),
-        "picture": None
-        if overview is None
-        else picture(hass, rack.location, overview, rack.cells, idle_off),
+        "picture": requested,
         "locator": None
         if current is None
         else {
             "bin": current.bin,
             "until": None if current.until is None else current.until.isoformat(),
+            "colour": list(current.colour),
         },
         "manual": manual(hass, rack.location),
-        "revision": revision(hass, rack.location),
+        "revision": sent_revision,
     }

@@ -17,6 +17,7 @@ import pytest
 from cellar_tracker.cellar_data import WineCellarData
 from cellar_tracker.config_flow import CellarTrackerOptionsFlowHandler
 from cellar_tracker.const import CONF_RACKS, CONF_RACKS_IDLE_OFF, DOMAIN
+from cellar_tracker.lighting import LightingOptions
 from cellar_tracker.racks import Rack, format_racks, parse_bin, parse_racks
 from cellar_tracker.sensor import RackGridSensor, RackOffRackSensor, async_setup_entry
 from conftest import ConfigEntry, FakeHass, FakeSession, ViewHass
@@ -222,6 +223,7 @@ class _Coordinator:
     currency = "USD"
     last_success = None
     racks_idle_off = 0
+    lighting_options = LightingOptions()
 
     def __init__(self, racks, data):
         self.racks = racks

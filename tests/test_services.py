@@ -125,6 +125,7 @@ def test_setup_registers_them_exactly_once():
         "highlight_bottles",
         "locate_bottle",
         "refresh",
+        "set_rack_lighting",
         "show_overview",
         "turn_off_racks",
     ]
@@ -413,6 +414,7 @@ def test_locate_names_the_rack_and_the_bin(racked):
             "bin": "B2",
             "seconds": 120,
             "revision": 1,
+            "colour": [0, 0, 0],
             "picture": racked.data[DOMAIN]["a"].data["racks"]["Cellar"]["grid"],
         }
     ]
@@ -460,6 +462,7 @@ def test_highlight_paints_only_the_chosen_bottles_on_every_rack(racked):
         "grid": "R..A",
         "highlight": True,
         "revision": 1,
+        "keep_locator": False,
     }
     # Nothing chosen in the fridge, so it goes dark rather than keeping colour.
     assert painted["Fridge"]["grid"] == "."
