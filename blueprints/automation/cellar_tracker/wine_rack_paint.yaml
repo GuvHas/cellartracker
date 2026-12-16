@@ -122,6 +122,13 @@ triggers:
     entity_id: !input grid_sensor
     to: null
     id: grid
+  # The overview in the rack's style changing without the grid: Ambient
+  # picked or left. A state trigger ignores attribute-only changes, so this
+  # one watches that attribute alone.
+  - trigger: state
+    entity_id: !input grid_sensor
+    attribute: overview
+    id: grid
   # Every sync, too, even when the grid has not changed: an unchanged grid
   # fires no state change, and without this a rack turned off with the
   # controls script would stay dark until a bottle moved.
@@ -191,7 +198,7 @@ actions:
                           value_template: >-
                             {{ trigger.event.data.picture is string
                                and trigger.event.data.picture | length == states(grid_sensor) | length
-                               and trigger.event.data.picture is match('^[.NARUP]*$') }}
+                               and trigger.event.data.picture is match('^[.NARUPW]*$') }}
                       then:
                         - action: "esphome.{{ repeat.item }}_light_rack"
                           continue_on_error: true
@@ -224,7 +231,7 @@ actions:
             value_template: >-
               {{ trigger.event.data.grid is string
                  and trigger.event.data.grid | length == states(grid_sensor) | length
-                 and trigger.event.data.grid is match('^[.NARUP]*$') }}
+                 and trigger.event.data.grid is match('^[.NARUPW]*$') }}
           # A highlight, an overview or the racks going dark, asked for on
           # purpose: replace_rack swaps the picture and ends a running locator
           # in one call per board.
@@ -341,7 +348,7 @@ actions:
                                     {{ not manual
                                        and picture is string
                                        and picture | length == states(grid_sensor) | length
-                                       and picture is match('^[.NARUP]*$') }}
+                                       and picture is match('^[.NARUPW]*$') }}
                               then:
                                 - if:
                                     - condition: template
@@ -402,4 +409,6 @@ actions:
                 - action: "esphome.{{ repeat.item }}_light_rack"
                   continue_on_error: true
                   data:
-                    grid: "{{ states(grid_sensor) }}"
+                    # The overview in the rack's style: its drinking-window
+                    # grid, or Ambient. The grid itself before 0.0.47.
+                    grid: "{{ state_attr(grid_sensor, 'overview') or states(grid_sensor) }}"

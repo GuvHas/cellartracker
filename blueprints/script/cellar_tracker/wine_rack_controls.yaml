@@ -141,4 +141,6 @@ sequence:
             - action: "esphome.{{ repeat.item }}_replace_rack"
               continue_on_error: true
               data:
-                grid: "{{ states(grid_sensor) }}"
+                # In the rack's style: Ambient shows warm white, not the
+                # drinking-window colours. The grid itself before 0.0.47.
+                grid: "{{ state_attr(grid_sensor, 'overview') or states(grid_sensor) }}"

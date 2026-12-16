@@ -1134,11 +1134,15 @@ def test_each_rack_answers_only_events_for_its_own_location():
 
 
 def test_the_showing_attribute_changing_is_not_a_reason_to_repaint():
-    """It changes with every dashboard request; only the grid and the sync
-    themselves are."""
-    by_id = {t["id"]: t for t in PAINT["triggers"] if t["trigger"] == "state"}
-    assert "to" in by_id["grid"] and by_id["grid"]["to"] is None
-    assert "to" in by_id["synced"] and by_id["synced"]["to"] is None
+    """It changes with every dashboard request; only the grid, the overview
+    in the rack's style and the sync themselves are."""
+    state = [t for t in PAINT["triggers"] if t["trigger"] == "state"]
+    grid = [t for t in state if t["id"] == "grid" and "attribute" not in t]
+    (synced,) = [t for t in state if t["id"] == "synced"]
+    assert len(grid) == 1 and "to" in grid[0] and grid[0]["to"] is None
+    assert "to" in synced and synced["to"] is None
+    watched = {t["attribute"] for t in state if "attribute" in t}
+    assert watched == {"overview"}
 
 
 def test_the_showing_values_the_blueprint_checks_are_the_integrations():

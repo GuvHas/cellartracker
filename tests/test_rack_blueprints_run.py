@@ -242,3 +242,116 @@ def test_the_controls_script_leaves_a_rack_under_manual_control_alone(command):
         return w
 
     assert run(scenario()).actions() == []
+
+
+# =============================================================================
+# Ambient: the overview in the rack's style (0.0.47)
+# =============================================================================
+
+AMBIENT = "W" * CELLS
+
+
+def ambient_world() -> World:
+    w = world()
+    w.set_attr(GRID_SENSOR, overview=AMBIENT)
+    return w
+
+
+def test_a_new_style_repaints_the_overview_without_ending_a_locator():
+    """Ambient picked: the grid is unchanged, only the overview attribute."""
+
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, overview=OVERVIEW)
+        automation = paint(w)
+        await automation.attribute_change(GRID_SENSOR, overview=AMBIENT)
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("light_rack")
+    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+
+
+def test_a_new_style_leaves_a_highlight_alone():
+    async def scenario():
+        w = world()
+        w.set_attr(GRID_SENSOR, overview=OVERVIEW, showing="highlight")
+        automation = paint(w)
+        await automation.attribute_change(GRID_SENSOR, overview=AMBIENT)
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == []
+
+
+def test_other_attributes_changing_paint_nothing():
+    """to: null stays: a revision or a locator is not a reason to repaint."""
+
+    async def scenario():
+        w = ambient_world()
+        automation = paint(w)
+        await automation.attribute_change(GRID_SENSOR, revision=7, locator={"bin": "A1"})
+        await automation.settle()
+        return w
+
+    assert run(scenario()).actions() == []
+
+
+def test_a_sync_in_ambient_paints_warm_white():
+    async def scenario():
+        w = ambient_world()
+        automation = paint(w)
+        await automation.state_change(SYNC_SENSOR, "2026-12-15T12:00:00+00:00", "later")
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("light_rack")
+    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+
+
+def test_the_controls_scripts_overview_in_ambient_is_warm_white():
+    async def scenario():
+        w = ambient_world()
+        script = controls(w)
+        await script.run_script(command="overview")
+        await script.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("replace_rack")
+    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+
+
+def test_an_ambient_overview_from_the_dashboard_is_sent():
+    async def scenario():
+        w = ambient_world()
+        automation = paint(w)
+        await automation.event(
+            "cellartracker_rack_paint", {"location": LOCATION, "grid": AMBIENT, "highlight": False}
+        )
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    assert w.actions() == per_board("replace_rack")
+    assert all(data == {"grid": AMBIENT} for _, data in w.sent())
+
+
+def test_a_board_coming_back_in_ambient_gets_warm_white():
+    async def scenario():
+        w = ambient_world()
+        w.set_attr(GRID_SENSOR, picture=AMBIENT, revision=3)
+        automation = paint(w)
+        w.board_available(NODES[0], False)
+        w.board_available(NODES[0], True)
+        await automation.state_change(LIGHTS[0], "unavailable", "off")
+        await automation.settle()
+        await w.advance(10)
+        await automation.settle()
+        return w
+
+    w = run(scenario())
+    replaced = [data for action, data in w.sent() if action.endswith("_replace_rack")]
+    assert replaced and all(data == {"grid": AMBIENT} for data in replaced)
