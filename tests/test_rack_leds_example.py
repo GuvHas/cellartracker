@@ -1307,10 +1307,18 @@ def test_every_board_takes_the_same_actions_with_the_same_variables():
         "light_bin",
         "clear_all",
         "set_manual_control",
+        "set_levels",
     }
     for name, surface in surfaces.items():
         assert surface == first, name
     assert first["set_manual_control"] == {"manual": "bool"}
+    assert first["set_levels"] == {
+        "level": "int",
+        "locate_level": "int",
+        "ambient_r": "int",
+        "ambient_g": "int",
+        "ambient_b": "int",
+    }
     assert first["light_rack"] == first["replace_rack"] == {"grid": "string"}
 
 
@@ -1326,7 +1334,7 @@ def test_the_picture_actions_are_one_text_on_every_board():
     log message names the rack's last row, and rack 2's light_bin refuses a bin
     the rack does not have, where rack 1's halves let the half that does not
     hold it go dark.)"""
-    for action in ("light_rack", "replace_rack", "clear_all", "set_manual_control"):
+    for action in ("light_rack", "replace_rack", "clear_all", "set_manual_control", "set_levels"):
         texts = {name: yaml.safe_dump(_actions(node)[action]) for name, node in NODES.items()}
         assert len(set(texts.values())) == 1, action
 
@@ -1356,6 +1364,30 @@ def test_a_request_made_on_purpose_ends_manual_control_on_the_board():
         assert "take_picture(grid, true," in replace and "&id(manual_control)" in replace, name
         background = _node_action_lambda(node, "light_rack")
         assert "take_picture(grid, false," in background, name
+
+
+def test_set_levels_rescales_what_the_board_shows_and_nothing_else():
+    """Checked whole by accept_levels (run in tests/cpp), then stored and
+    redrawn: no new picture, the locator keeps its hold, and Manual control
+    is not ended - brightness set under it waits for Automatic."""
+    for name, node in NODES.items():
+        then = _actions(node)["set_levels"]["then"]
+        flat = yaml.safe_dump(then)
+        check = then[0]["if"]["condition"]["lambda"]
+        assert "accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b)" in check, name
+        stored = " ".join(then[0]["if"]["then"][0]["lambda"].split())
+        for line in (
+            "id(overview_level) = level;",
+            "id(locate_level) = locate_level;",
+            "id(ambient_r) = ambient_r;",
+            "id(ambient_g) = ambient_g;",
+            "id(ambient_b) = ambient_b;",
+        ):
+            assert line in stored, (name, line)
+        assert {"script.execute": "render"} in then[0]["if"]["then"], name
+        assert "hold_locator" not in flat, name
+        assert "manual_control" not in flat, name
+        assert "cell_state" not in flat, name
 
 
 def test_the_pulse_state_starts_over_after_every_boot():

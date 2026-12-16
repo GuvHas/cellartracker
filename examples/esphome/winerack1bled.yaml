@@ -334,6 +334,17 @@ substitutions:
       return Color(channel(full.r), channel(full.g), channel(full.b));
     };
 
+  # set_levels' input, checked whole before anything is stored: both levels
+  # 1-100 % (dark is Lights off, not a level) and Ambient's colour 0-255 a
+  # channel, not black, which would look like a rack that is off. tests/cpp
+  # compiles this text.
+  accept_levels: |-
+    auto accept_levels = [](int picture, int located, int red, int green, int blue) -> bool {
+      auto within = [](int value, int low, int high) { return value >= low && value <= high; };
+      return within(picture, 1, 100) && within(located, 1, 100) && within(red, 0, 255) &&
+             within(green, 0, 255) && within(blue, 0, 255) && (red != 0 || green != 0 || blue != 0);
+    };
+
   # The picture, one colour per bin of the envelope into `out_rgb`, from what
   # the actions left: the state of every bin, a locator, whether a firmware
   # update is being written, and the levels set_levels left. A locator
@@ -825,6 +836,38 @@ api:
       then:
         - lambda: 'id(manual_control) = manual;'
         - script.execute: render
+
+    # The brightness of the picture and of a located bin, in %, and the colour
+    # of an Ambient bin (W) at full brightness. The board scales what it holds
+    # (scale_colour), so nothing is repainted from Home Assistant: a locator
+    # keeps its hold and its pulse, and Manual control is not ended - render
+    # leaves a rack under it alone, and the new levels show once it ends.
+    # Refused whole if any value is out of range.
+    - action: set_levels
+      variables:
+        level: int
+        locate_level: int
+        ambient_r: int
+        ambient_g: int
+        ambient_b: int
+      then:
+        - if:
+            condition:
+              lambda: |-
+                ${accept_levels}
+                if (accept_levels(level, locate_level, ambient_r, ambient_g, ambient_b))
+                  return true;
+                ESP_LOGW("winerack", "set_levels: levels %d/%d %% or colour %d,%d,%d refused",
+                         level, locate_level, ambient_r, ambient_g, ambient_b);
+                return false;
+            then:
+              - lambda: |-
+                  id(overview_level) = level;
+                  id(locate_level) = locate_level;
+                  id(ambient_r) = ambient_r;
+                  id(ambient_g) = ambient_g;
+                  id(ambient_b) = ambient_b;
+              - script.execute: render
 
 ota:
   - platform: esphome
