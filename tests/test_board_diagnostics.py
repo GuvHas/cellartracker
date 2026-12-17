@@ -99,9 +99,8 @@ def test_no_link_no_boards_section():
 def test_the_full_download_includes_the_boards_section():
     import asyncio
 
-    from conftest import ConfigEntry
-
     from cellar_tracker.diagnostics import async_get_config_entry_diagnostics
+    from conftest import ConfigEntry
 
     cellar = legacy_cellar()
 
