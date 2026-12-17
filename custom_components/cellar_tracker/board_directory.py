@@ -135,7 +135,7 @@ def directory(hass: HomeAssistant) -> Directory | None:
 
 _OPTIONAL_INT = ("first_row", "row_count", "rack_rows", "cols")
 _OPTIONAL_STR = ("location", "device_id")
-_FIELDS = {"key", "name", "capability", *_OPTIONAL_INT, *_OPTIONAL_STR}
+_FIELDS = {"key", "name", "capability", "sequenced", *_OPTIONAL_INT, *_OPTIONAL_STR}
 
 
 def _record(key: Any, value: Any) -> Known | None:
@@ -145,6 +145,8 @@ def _record(key: Any, value: Any) -> Known | None:
     if value.get("key") != key or not isinstance(value.get("name"), str):
         return None
     if value.get("capability") not in ("reporting", "legacy"):
+        return None
+    if not isinstance(value.get("sequenced", False), bool):
         return None
     for name in _OPTIONAL_INT:
         number = value.get(name)
@@ -428,6 +430,32 @@ class BoardDirectory:
                 persistence.handed_over = None
             return True
 
+    # --- numbering history (board_sequences) ------------------------------------
+
+    def sequenced(self, key: str) -> bool | None:
+        """Was this board ever numbered? None while the records are not whole."""
+        if not self.history_complete:
+            return None
+        record = self._known.get(key)
+        return record.sequenced if record is not None else False
+
+    async def mark_sequenced(self, key: str) -> bool:
+        """Record durably that ``key`` is being numbered; True once both copies
+        hold it. Called before its first number."""
+        if not self.history_complete:
+            return False
+        record = self._known.get(key)
+        if record is None:
+            return False
+        if not record.sequenced:
+            self._known[key] = replace(record, sequenced=True)
+            self.refresh()
+        return (
+            await self.write()
+            and self._durable is not None
+            and (self._durable[0].get(key, record).sequenced)
+        )
+
     async def forget(self, key: str) -> bool:
         """Forget a missing board; raises if that cannot be made durable."""
         status = self.result.boards.get(key)
@@ -537,6 +565,8 @@ def _reconcile(stored: dict[str, Known], seen: dict[str, Known]) -> dict[str, Kn
             out[key] = replace(
                 old, name=record.name, capability=record.capability, device_id=record.device_id
             )
+        if old is not None and old.sequenced:
+            out[key] = replace(out[key], sequenced=True)  # never forgotten
     return out
 
 

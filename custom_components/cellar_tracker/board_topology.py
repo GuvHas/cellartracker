@@ -98,6 +98,10 @@ class Known:
     cols: int | None = None
     #: The Home Assistant device it was last seen as, to follow a key change.
     device_id: str | None = None
+    #: It was ever given a sequence number: recorded before its first one, and
+    #: kept apart from the allocator's files (board_sequences), so that losing
+    #: those cannot make it look like a board never numbered.
+    sequenced: bool = False
 
     @property
     def placement(self) -> tuple[str | None, int | None, int | None, int | None, int | None]:
@@ -256,7 +260,9 @@ def _status(
     record = known or Known(board.key, board.name, capability)
     record = replace(record, name=board.name, capability=capability, device_id=board.device_id)
     if capability == LEGACY:
-        record = Known(board.key, board.name, LEGACY, device_id=board.device_id)
+        record = Known(
+            board.key, board.name, LEGACY, device_id=board.device_id, sequenced=record.sequenced
+        )
         return BoardStatus(board.key, board.name, "legacy", LEGACY), record
     if fresh is not None and _fits(fresh, shapes):
         # The freshness tracker vouches for this report: its placement is

@@ -278,41 +278,72 @@ numbered above it may still be in flight. The saved block covers that.
 
 **Where the blocks are saved.** In the allocator's own VerifiedStore (8.4):
 two copies, `.storage/cellar_tracker.sequences` and
-`.storage/cellar_tracker.sequences_mirror`, read back through separate Store
-instances. `saved(snapshot)` follows only a write both copies read back, and
-never while Home Assistant is stopping (a write then only waits in memory
-for the final write). A write that is not acknowledged is `save_failed()`: it
-delays commands, it never lets a number out.
+`.storage/cellar_tracker.sequences_mirror` (`board_sequences.py`), read back
+through separate Store instances. `saved(snapshot)` follows only a write
+both copies read back, and never while Home Assistant is stopping (a write
+then only waits in memory for the final write). A write that is not
+acknowledged is `save_failed()`: it delays commands, it never lets a number
+out. The payload holds each board's block (boot, top per channel), the
+tainted boots per board (the last 16), the boards recovered after a loss,
+and the `lost` flag.
 
-**When the saved blocks are lost.** If the allocator store cannot be read,
-no number is handed out until it can (the boards stay unknown at their
-maximum). If it is **lost** (a copy reported corrupt with no valid copy
-left, or a copy damaged), nothing bounds the numbers that may be in flight:
-in the example 1-64 reserved, 20 confirmed, 21 in flight, then both copies
-lost, the board still reports c 20 after the restart and nothing shows that
-21 was ever sent. So:
+**Assumption A.** A command sent by a Home Assistant process cannot be taken
+by a board after that process has stopped: commands reach a board over the
+ESPHome API connection of the process that sends them, and when the process
+stops the connection goes, with everything not yet delivered. So the c of a
+report that answers a probe sent by the current run bounds every number any
+earlier run may have sent and the board may still take. Everything below
+uses c from such a report only (5.1: an established boot).
 
-* every boot the integration sees established for a board after the loss is
-  detected (the first one included, whatever it reports) is **tainted**: no
-  sequenced command is ever addressed to it again. Probes carry no number
-  and change nothing, so they continue;
-* numbering for that board resumes only with a **verified new boot**: a
-  boot id different from every tainted one, established by its own probe
-  answer (5.1). A new boot starts at 1 and refuses every command addressed
-  to another boot, so nothing from before the loss can land on it;
-* until then the board is unknown at its maximum (8.2); it cannot receive
-  the all-dark recovery paint either, since that is numbered. The
-  integration raises a Repairs issue asking for the board to be restarted
-  (power cycle, the board's Restart button, or a re-flash); it does not
-  restart a board on its own;
-* the taint and the lost state are saved (`lost: true`) with the store, so
-  a restart before the new boot cannot clear them; if they too are lost,
-  the boot established next is tainted again;
-* there is no other upper bound in protocol v1: the report's c is the last
-  number accepted, not the last one sent, and the board keeps no record of
-  numbers it never received. **No user action, including accepting lost
-  board records (8.4), can establish a bound**; the allocator's history and
-  the directory's history are separate stores with separate recovery.
+**Evidence that a board was numbered, kept apart from the allocator.**
+Before its first number, the board directory records `sequenced: true` for
+the board (8.4) and that write is read back from both of its copies; if it
+cannot be, `begin` answers *unavailable* and nothing is numbered. The flag
+is never cleared by reconciliation, a relocation, a legacy reflash or the
+board going missing (only `forget_board` removes the record). If the
+directory's own records are not whole it answers "cannot say", which counts
+as numbered. The board's own report is the other evidence, and no storage
+loss can erase it.
+
+**When a boot is established** (`begin(board, boot, c)`), in this order:
+
+| Case | Answer |
+|---|---|
+| the allocator store cannot be read | *unavailable*: no numbers until it can (read retried) |
+| the boot is tainted | *tainted* |
+| the store holds this boot, and c is above its saved top in either channel | **tainted**: the store was rolled back (a backup restored) under numbers the board took |
+| the store holds this boot, c at or below the top | *numbering*, resuming at max(top, c) + 1 (numbers c + 1 .. top doubted, as above) |
+| the store does not hold this boot and c is above 0 | **tainted**: this boot was numbered by a history that is gone |
+| c is 0, the store holds nothing for the board, and the directory says it was numbered (or cannot say) | **tainted** unless the board already has a tainted boot, in which case this is a verified new boot: *numbering* from 1, and the board is recovered |
+| the allocator store is lost and the board is not yet recovered | **tainted**, the same way: its first boot after the loss, whatever it reports |
+| otherwise (a new board, or a new boot of a known one) | *numbering* from c + 1 |
+
+Backup rollback, for example: the backup holds boot B with top 64, and
+after it numbers ran into a second block (top 128) that the backup lacks.
+If the board took 70, the restored store is caught (c 70 above 64): tainted.
+If it took only 40, numbering resumes at 65: numbers 65-128 were sent by a
+process that has stopped and never taken, so by assumption A none can
+arrive; reusing them is safe.
+
+**A tainted boot** gets no sequenced command ever again; probes carry no
+number and continue. The board is unknown at its maximum (8.2) and cannot
+get the numbered all-dark recovery paint either. Repairs raises
+`board_numbering_lost_<board>`, asking for the board to be restarted (power
+cycle, its Restart button, a re-flash); the integration never restarts a
+board itself. A boot established later that is not tainted is a verified
+new boot: it starts at 1 and refuses every command addressed to another
+boot. Taints are saved with the store; if they are lost too, the rules
+above taint the next boot again.
+
+**A lost allocator store** (a copy reported corrupt with nothing valid left,
+or a damaged copy) keeps `lost: true` from then on. Which boards were
+numbered is part of what was lost, so every board's first boot after the
+detection is tainted, including a board added later: it costs a board added
+after a loss one restart. There is no other upper bound in protocol v1: the
+report's c is the last number accepted, not the last one sent. **No user
+action, including accepting lost board records (8.4), can establish a
+bound**; the allocator's history and the directory's are separate stores
+with separate recovery.
 
 ### 5.3 Stale reports
 
@@ -585,7 +616,8 @@ with rows H-N reserved, and a first start with no Display state entities yet
 leaves every rack unknown, never legacy.
 
 **Persistence.** For every board ever seen the directory stores its name,
-device id, capability and trusted placement.
+device id, capability, trusted placement and whether it was ever numbered
+(`sequenced`, 5.2).
 
 Home Assistant's `Store` cannot be taken at its word (helpers/storage.py,
 2026.8 and 2026.12): `async_save` catches `WriteError` and

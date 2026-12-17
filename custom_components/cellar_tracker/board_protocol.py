@@ -602,6 +602,11 @@ class SequenceAllocator:
         until a report shows a number above ``high`` (one handed out since)."""
         return self._doubt.get(board, {}).get(channel)
 
+    def saved_block(self, board: str) -> dict[str, int] | None:
+        """The durable record of ``board`` (boot and each channel's top)."""
+        saved = self._durable.get(board)
+        return None if saved is None else dict(saved)
+
     def _durable_top(self, board: str, channel: str) -> int:
         saved = self._durable.get(board)
         if saved is None or saved.get("boot") != self._boards[board]["boot"]:

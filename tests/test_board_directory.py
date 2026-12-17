@@ -939,3 +939,51 @@ def test_a_half_written_change_undone_before_its_retry_is_still_written(hass):
     hass.data.clear()  # restart
     setup(hass, vouch=False)
     assert directory(hass).known[KEY["r2"]].location == "rack 2"
+
+
+# --- phase 4: which boards were ever numbered (kept apart from the allocator) --------
+
+
+def test_a_board_is_marked_numbered_durably_and_the_mark_survives(hass):
+    healthy(hass)
+    setup(hass)
+    tracker = directory_of(hass)
+    assert tracker.sequenced(KEY["1a"]) is False
+    assert asyncio.run(tracker.mark_sequenced(KEY["1a"])) is True
+    assert stored(hass)[KEY["1a"]]["sequenced"] is True
+    assert stored(hass, MIRROR_KEY)[KEY["1a"]]["sequenced"] is True
+    hass.data.clear()
+    setup(hass)
+    assert directory_of(hass).sequenced(KEY["1a"]) is True
+
+
+def test_the_mark_survives_relocation_legacy_and_missing(hass):
+    healthy(hass)
+    setup(hass)
+    asyncio.run(directory_of(hass).mark_sequenced(KEY["r2"]))
+    from homeassistant.helpers import device_registry as dr
+
+    dr.async_get(hass).remove("dev_r2")
+    hass.bus.deliver("device_registry_updated", {"action": "remove"})
+    hass.settle()
+    assert directory_of(hass).sequenced(KEY["r2"]) is True
+
+
+def test_a_mark_that_cannot_be_saved_is_not_acknowledged(hass):
+    healthy(hass)
+    setup(hass)
+    hass.storage_write_fails = True
+    assert asyncio.run(directory_of(hass).mark_sequenced(KEY["1a"])) is False
+
+
+def test_the_directory_cannot_say_while_its_records_are_unread(hass):
+    hass.storage_load_error = OSError("transient")
+    healthy(hass)
+    setup(hass)
+    assert directory_of(hass).sequenced(KEY["1a"]) is None
+    assert asyncio.run(directory_of(hass).mark_sequenced(KEY["1a"])) is False
+
+
+def test_a_board_never_seen_was_never_numbered(hass):
+    setup(hass)
+    assert directory_of(hass).sequenced("mac:ff") is False
