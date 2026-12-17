@@ -76,8 +76,7 @@ def lighting_status(
         "style": settings.style,
         "brightness": settings.brightness,
         "effective_brightness": effective(hass, rack.location),
-        "power_limited": state != "manual"
-        and effective(hass, rack.location) < settings.brightness,
+        "power_limited": state != "manual" and effective(hass, rack.location) < settings.brightness,
         "levels_revision": levels_revision(hass, rack.location),
         "locator_brightness": settings.locator_brightness,
         "ambient_rgb": list(options.ambient_rgb),

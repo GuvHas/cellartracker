@@ -678,6 +678,12 @@ class BoardPower:
     def outstanding(self, key: str) -> list[Sequenced]:
         return [o.command for o in self._boards[key].outstanding]
 
+    def newest(self, key: str) -> tuple[int, int]:
+        """The newest picture and levels numbers sent to the board in the
+        session this run owns (0: none yet)."""
+        st = self._boards[key]
+        return st.last_p, st.last_l
+
     def session_owned(self, key: str) -> bool:
         return self._owned(key) is not None
 

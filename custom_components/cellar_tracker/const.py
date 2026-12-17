@@ -146,6 +146,7 @@ def normalize_currency(value: str | None) -> str:
     )
     return DEFAULT_CURRENCY
 
+
 # The rack controllers' `esphome: project:`. Home Assistant's ESPHome
 # integration splits the name on its dot into the device's manufacturer and
 # model, which is how the firmware check finds the boards.

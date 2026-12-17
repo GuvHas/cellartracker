@@ -10,7 +10,10 @@ the session as a decimal string.
 from __future__ import annotations
 
 import logging
+import math
+import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
@@ -110,13 +113,17 @@ def node_name(hass: HomeAssistant, device_id: str | None) -> str | None:
 
 
 class BoardDispatch:
-    """Sends each board its commands, one call at a time, in order.
+    """Sends each board its commands, one call at a time, in order; each
+    board has its own queue, so a slow board holds up no other.
 
-    ``node`` finds a board's node name; ``current`` says whether a queued
-    command still targets what the board is now (its established boot and
-    the session this run owns): one that does not is dropped. A call that
-    cannot be made is counted and logged; the controller keeps the command
-    outstanding and reserved, and retries it as for a lost one.
+    ``node`` finds a board's node name; ``current`` says, right before each
+    call, whether a queued command is still worth sending (docs 8.6: the
+    link open, the board reachable, its established boot and owned session,
+    not superseded on every channel it carries): one that is not is dropped.
+    A locate goes with the hold it has left then, and not at all once its
+    hold has run out in the queue. A call that cannot be made is counted and
+    logged; the controller keeps the command outstanding and reserved, and
+    retries it as for a lost one.
     """
 
     def __init__(
@@ -124,11 +131,13 @@ class BoardDispatch:
         hass: HomeAssistant,
         node: Callable[[str], str | None],
         current: Callable[[str, Command], bool],
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.hass = hass
         self._node = node
         self._current = current
-        self._queues: dict[str, list[Command]] = {}
+        self._clock = clock
+        self._queues: dict[str, list[tuple[Command, float]]] = {}
         self._draining: set[str] = set()
         self.closed = False
         #: (board, action) of every call made, for diagnostics and tests.
@@ -140,7 +149,7 @@ class BoardDispatch:
     def send(self, key: str, command: Command) -> None:
         if self.closed:
             return
-        self._queues.setdefault(key, []).append(command)
+        self._queues.setdefault(key, []).append((command, self._clock()))
         if key not in self._draining:
             self._draining.add(key)
             self.hass.async_create_task(self._drain(key))
@@ -153,7 +162,13 @@ class BoardDispatch:
     async def _drain(self, key: str) -> None:
         try:
             while not self.closed and self._queues.get(key):
-                command = self._queues[key].pop(0)
+                command, queued = self._queues[key].pop(0)
+                if isinstance(command, Locate) and command.seconds > 0:
+                    left = command.seconds - (self._clock() - queued)
+                    if left <= 0:
+                        self.dropped += 1  # never start a hold that ran out
+                        continue
+                    command = replace(command, seconds=max(1, math.ceil(left)))
                 if not self._current(key, command):
                     self.dropped += 1
                     continue

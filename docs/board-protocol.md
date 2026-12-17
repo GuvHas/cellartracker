@@ -974,10 +974,17 @@ installation with no rack board known at all.
 `locate_v2`, `levels_v2`, `manual_v2`, `probe_v2`, `open_v2`). `<node>` is the
 ESPHome node name Home Assistant's ESPHome integration stores with the
 board's config entry (`device_name`, dashes as underscores), never the
-device's display name. Per board the calls go one at a time, in the order
-decided. A queued call is dropped, not sent, when the link has closed, or
-when it no longer targets the board's established boot and owned session
-(it would be refused anyway). A call that cannot be made (no such action,
+device's display name. Each board has its own queue (a slow board holds up
+no other); per board the calls go one at a time, in the order decided.
+Right before each call the queued command is checked again and dropped,
+not sent, when the link has closed, the board is not reachable, it no
+longer targets the board's established boot and owned session, or it is
+superseded on every channel it carries (a newer picture number and a newer
+levels number were decided since: the board would ignore it, 4.2). So an
+all-dark paint (Lights off) queued behind obsolete pictures goes next, while
+a picture still needed goes even if its levels were superseded. A locate
+goes with the hold it has left at that moment, and not at all if its hold
+ran out in the queue: a hold is never restarted by waiting. A call that cannot be made (no such action,
 the board unreachable, an exception, a timeout) changes nothing the
 controller holds: the command stays outstanding and reserved until a report
 covers it, and the ordinary retry and recovery (section 6) send it again.

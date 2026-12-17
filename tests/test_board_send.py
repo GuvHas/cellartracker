@@ -231,3 +231,101 @@ def test_rack1_boards_get_their_own_node(name):
     cellar.link.ctrl.want("Rack 1", Want("U" * 182, None, LV))
     cellar.ticks(3)
     assert (name, "paint_v2") in esphome.calls
+
+
+# --- Gustav, 17:51Z: revalidated right before each call ----------------------------
+
+from cellar_tracker.board_power import WantLocator  # noqa: E402
+
+LOCATED = (255, 255, 255)
+
+
+def queue(cellar, grid=None, *, locator=None, levels=LV, dt=0.1):
+    """Ask rack 2 for something and let the link decide, without running the
+    calls yet (they wait in the queue, as behind a slow call)."""
+    cellar.clock.now += dt
+    cellar.link.ctrl.want("Rack 2", Want(grid or ROW2, locator, levels))
+    cellar.link.send_due()
+
+
+def given_to(esphome, name, since=0):
+    return [c for n, c in esphome.given[since:] if n == name]
+
+
+def test_a_picture_superseded_while_queued_is_dropped_and_lights_off_goes():
+    cellar, esphome = live()
+    since = len(esphome.given)
+    queue(cellar, ROW2)
+    queue(cellar, "W" * 7 + "." * 42)
+    queue(cellar, DARK2)  # lights off
+    cellar.hass.settle()
+    paints = [c for c in given_to(esphome, "r2", since) if isinstance(c, Paint)]
+    assert [p.grid for p in paints] == [DARK2], "only the newest picture is sent"
+    assert cellar.models["r2"].grid == DARK2
+
+
+def test_levels_and_picture_are_superseded_separately():
+    cellar, esphome = live()
+    since = len(esphome.given)
+    queue(cellar, ROW2)  # picture and levels
+    queue(cellar, ROW2, levels=Levels(30, 100, (255, 140, 40)))  # levels only
+    cellar.hass.settle()
+    sent = given_to(esphome, "r2", since)
+    assert any(isinstance(c, Paint) and c.grid == ROW2 for c in sent), "picture still needed"
+    assert any(isinstance(c, SetLevels) and c.levels.level == 30 for c in sent)
+    cellar.ticks(2)
+    assert cellar.link.ctrl.delivery(R2) == "confirmed"
+
+
+def test_a_locator_that_ran_out_in_the_queue_is_never_started():
+    cellar, esphome = live()
+    since = len(esphome.given)
+    until = cellar.clock.now + 2.0
+    queue(cellar, ROW2, locator=WantLocator("A2", LOCATED, until, 1))
+    cellar.clock.now += 3.0  # the call waited past the hold
+    cellar.hass.settle()
+    assert not [c for c in given_to(esphome, "r2", since) if isinstance(c, Locate)]
+    assert cellar.models["r2"].locator is None
+
+
+def test_a_queued_locator_is_sent_with_the_hold_it_has_left():
+    cellar, esphome = live()
+    since = len(esphome.given)
+    until = cellar.clock.now + 60.0
+    queue(cellar, ROW2, locator=WantLocator("A2", LOCATED, until, 1), dt=0.0)
+    cellar.clock.now += 10.0
+    cellar.hass.settle()
+    (locate,) = [c for c in given_to(esphome, "r2", since) if isinstance(c, Locate)]
+    assert locate.seconds == 50
+
+
+def test_a_queued_call_to_a_board_gone_offline_is_dropped():
+    cellar, esphome = live()
+    since = len(esphome.given)
+    queue(cellar, ROW2)
+    entity = "sensor.winerackr2led_display_state"
+    cellar.hass.states._states[entity] = "unavailable"
+    cellar.hass.bus.deliver("state_changed", {"entity_id": entity})
+    cellar.hass.settle()
+    assert not [c for c in given_to(esphome, "r2", since) if isinstance(c, Paint)]
+    assert cellar.link.dispatch.dropped >= 1
+    assert cellar.link.ctrl.range(R2).high > 0.0, "still reserved"
+
+
+def test_a_slow_board_never_holds_up_the_others():
+    """Each board has its own queue: rack 2's call still waiting does not
+    keep 1A's from going."""
+    cellar, esphome = live()
+    since = len(esphome.given)
+    cellar.clock.now += 0.1
+    cellar.link.ctrl.want("Rack 2", Want(ROW2, None, LV))
+    cellar.link.ctrl.want("Rack 1", Want("U" * 182, None, LV))
+    cellar.link.send_due()
+    waiting = [t for t in cellar.hass.tasks if t.cr_frame.f_locals.get("key") == R2]
+    assert waiting, "rack 2 has its own queue"
+    for task in waiting:  # rack 2's ESPHome call hangs
+        cellar.hass.tasks.remove(task)
+        task.close()
+    cellar.hass.settle()
+    assert [c for c in given_to(esphome, "1a", since) if isinstance(c, Paint)]
+    assert given_to(esphome, "1b", since), "1B got what it was admitted"

@@ -180,7 +180,7 @@ class BoardLink:
         #: actions (board_dispatch, docs 8.6).
         self.dispatch: BoardDispatch | None = None
         if send is None:
-            self.dispatch = BoardDispatch(hass, self._node, self._current)
+            self.dispatch = BoardDispatch(hass, self._node, self._current, clock)
             send = self.dispatch.send
         self._send = send
         self._clock = clock
@@ -441,15 +441,24 @@ class BoardLink:
         return node_name(self.hass, record.device_id if record is not None else None)
 
     def _current(self, key: str, command: Command) -> bool:
-        """A queued command is still worth sending: the link is open and it
-        targets the board's owned session on its established boot (probes
-        and opens establish them, so they always go)."""
-        if self.closed:
+        """A queued command is still worth sending, checked right before its
+        call: the link is open, the board reachable, and - for a sequenced
+        command - it targets the board's owned session on its established
+        boot and is the newest on at least one channel it carries (the
+        board would ignore it otherwise, docs 4.2). Probes and opens
+        establish boots and sessions, so they need only a reachable board."""
+        if self.closed or key not in self._reachable:
             return False
         if isinstance(command, (Probe, Open)):
             return True
         session = getattr(command, "session", None)
-        return self.ctrl.sessions.owned(key) == (command.boot, session)  # type: ignore[union-attr]
+        if self.ctrl.sessions.owned(key) != (command.boot, session):  # type: ignore[union-attr]
+            return False
+        if key not in self.ctrl.board_keys():
+            return False
+        newest_p, newest_l = self.ctrl.newest(key)
+        pseq, lseq = getattr(command, "pseq", None), getattr(command, "lseq", None)
+        return (pseq is not None and pseq >= newest_p) or (lseq is not None and lseq >= newest_l)
 
 
 def board_link(hass: HomeAssistant) -> BoardLink | None:

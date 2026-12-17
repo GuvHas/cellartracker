@@ -194,18 +194,14 @@ class CellarTrackerOptionsFlowHandler(config_entries.OptionsFlow):
         fields: dict[Any, Any] = {
             vol.Optional(key, default=shown[key]): level for key in _PRESET_KEYS
         }
-        fields[vol.Optional(CONF_AMBIENT_RGB, default=shown[CONF_AMBIENT_RGB])] = (
-            ColorRGBSelector()
-        )
-        fields[vol.Optional(CONF_POWER_BUDGET, default=shown[CONF_POWER_BUDGET])] = (
-            NumberSelector(
-                NumberSelectorConfig(
-                    min=MIN_POWER_BUDGET,
-                    max=MAX_POWER_BUDGET,
-                    step=0.5,
-                    unit_of_measurement="A",
-                    mode=NumberSelectorMode.BOX,
-                )
+        fields[vol.Optional(CONF_AMBIENT_RGB, default=shown[CONF_AMBIENT_RGB])] = ColorRGBSelector()
+        fields[vol.Optional(CONF_POWER_BUDGET, default=shown[CONF_POWER_BUDGET])] = NumberSelector(
+            NumberSelectorConfig(
+                min=MIN_POWER_BUDGET,
+                max=MAX_POWER_BUDGET,
+                step=0.5,
+                unit_of_measurement="A",
+                mode=NumberSelectorMode.BOX,
             )
         )
         return vol.Schema(fields)
