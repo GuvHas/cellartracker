@@ -40,7 +40,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Any
 
@@ -81,6 +81,11 @@ RECOVER_AFTER = 10.0
 #: Older firmware: what is sent counts as shown this long after (0.0.47's
 #: schedule, not an acknowledgement).
 SETTLE_SECONDS = 2.0
+#: Older firmware: a send the paint blueprint has not confirmed is sent again
+#: (with a new number) this long after it went, the wait doubling each time
+#: up to ACK_RESEND_MAX, back to ACK_RESEND once one is confirmed.
+ACK_RESEND = 10.0
+ACK_RESEND_MAX = 60.0
 #: An older board's state from before this run: costed at its maximum.
 UNKNOWN = "?"
 #: Pictures this run can cost from a fingerprint, newest kept.
@@ -236,8 +241,15 @@ class _Op:
     every op up to the newest one whose two seconds have passed."""
 
     number: int
+    #: When its two seconds start: when the blueprint confirmed it made the
+    #: calls (inf until then; a send never confirmed never settles).
     at: float
     states: tuple[tuple[str, Any, Levels], ...]
+    #: When the controller handed it to the blueprint.
+    sent: float = -math.inf
+    #: A timed locator's hold (seconds, as sent; 0: none or no end): the
+    #: board ends it itself, by ``at`` + two seconds + the hold at the latest.
+    hold: float = 0.0
 
 
 @dataclass
@@ -266,6 +278,7 @@ class _Board:
     schedule: list[_Op] = field(default_factory=list)
     schedule_sent: tuple[Any, ...] | None = None
     schedule_held: bool = False
+    resend_wait: float = ACK_RESEND
     #: What Home Assistant shows of it cannot be trusted (an invalid report,
     #: an ambiguous entity, geometry or limits not vouched for): unknown.
     distrusted: bool = False
@@ -306,7 +319,11 @@ class BoardPower:
         reports: ReportTracker | None = None,
         sessions: SessionTracker | None = None,
         external_a: float = 0.0,
+        first_op: int = 0,
     ) -> None:
+        """``first_op``: where this run's send numbers start, so a
+        confirmation meant for an earlier run (a reload while the blueprint
+        was still sending) matches nothing here."""
         self.budget_a = budget_a
         #: Reserved outside these boards (legacy racks, unplaced boards).
         self.external_a = external_a
@@ -317,7 +334,7 @@ class BoardPower:
         self._known: OrderedDict[int, PictureKey] = OrderedDict()
         self.dark_recoveries = 0
         self.retries = 0
-        self._ops = 0
+        self._ops = first_op
         self._now = 0.0
         self._learn(BOOT_PICTURE, None)
         for st in self._boards.values():
@@ -564,11 +581,41 @@ class BoardPower:
 
     # --- older firmware (spec 8.3)
 
-    def _schedule_op(
-        self, st: _Board, states: Iterable[tuple[str, Any, Levels]], at: float
-    ) -> None:
+    def _schedule_op(self, st: _Board, states: Iterable[tuple[str, Any, Levels]], at: float) -> int:
         self._ops += 1
-        st.schedule.append(_Op(self._ops, at, tuple(dict.fromkeys(states))))
+        st.schedule.append(_Op(self._ops, at, tuple(dict.fromkeys(states)), self._now))
+        return self._ops
+
+    def dispatched(self, key: str, op: int, at: float) -> None:
+        """The paint blueprint made every call of send ``op`` by ``at``: its
+        two seconds start now. Anything else (a number this run did not
+        give, a board this controller does not drive) changes nothing."""
+        st = self._boards.get(key)
+        if st is None or not st.spec.legacy or op <= 0:
+            return
+        for i, found in enumerate(st.schedule):
+            if found.number == op and found.at == math.inf:
+                st.schedule[i] = replace(found, at=at)
+                st.resend_wait = ACK_RESEND
+                return
+
+    def awaiting(self, key: str) -> float | None:
+        """Since when a send to an older board waits for the blueprint's
+        confirmation (None: nothing does)."""
+        st = self._boards.get(key)
+        if st is None or not st.spec.legacy:
+            return None
+        waiting = self._unconfirmed(st)
+        return waiting[0].sent if waiting else None
+
+    @staticmethod
+    def _unconfirmed(st: _Board) -> list[_Op]:
+        """The sends after the newest one confirmed (or stamped otherwise):
+        an older unconfirmed send is behind one the board has taken."""
+        out: list[_Op] = []
+        for op in st.schedule:
+            out = [*out, op] if op.at == math.inf else []
+        return out
 
     def _schedule_base(self, st: _Board) -> int:
         """Index of the newest op whose two seconds have passed: what the
@@ -588,9 +635,17 @@ class BoardPower:
         if not st.schedule:
             return []
         ops = st.schedule
-        if not (st.schedule_held or not st.online):
-            ops = ops[self._schedule_base(st) :]
-        return list(dict.fromkeys(state for op in ops for state in op.states))
+        if st.schedule_held or not st.online:
+            # Manual control freezes the located bin as it is (the hold
+            # does not end it); unreachable, it may have missed anything.
+            return list(dict.fromkeys(state for op in ops for state in op.states))
+        ops = ops[self._schedule_base(st) :]
+        return list(dict.fromkeys(state for op in ops for state in self._op_states(op)))
+
+    def _op_states(self, op: _Op) -> tuple[tuple[str, Any, Levels], ...]:
+        if op.hold > 0 and self._now >= op.at + SETTLE_SECONDS + op.hold:
+            return tuple(dict.fromkeys((g, None, lv) for g, _, lv in op.states))
+        return op.states
 
     def _schedule_range(self, st: _Board, states: list[tuple[str, Any, Levels]]) -> Range:
         if not states:
@@ -987,6 +1042,19 @@ class BoardPower:
         want = self._wants.get(st.spec.rack.location)
         if want is None or not st.online:
             return []
+        pending = self._unconfirmed(st)
+        if want.manual:
+            pass  # Manual control sends nothing that needs confirming
+        elif pending and now >= pending[-1].sent + st.resend_wait:
+            # Not confirmed: it may never have been sent (no automation, a
+            # failed call). Sent again, with a new number; the unconfirmed
+            # one stays reserved until a newer send has settled.
+            st.schedule_sent = None
+            st.resend_wait = min(st.resend_wait * 2, ACK_RESEND_MAX)
+        elif pending:
+            # One send at a time: the blueprint runs in parallel, and a
+            # second send's calls could land between the first's.
+            return []
         target = self._picture_key(want, now)
         sent = st.schedule_sent
         shown = sent[0] if sent is not None else None
@@ -996,6 +1064,9 @@ class BoardPower:
             if sent is not None and sent[2]:
                 return []
             st.schedule_held = True
+            # Manual control may freeze a located bin past its hold: no
+            # hold sent so far ends it any more.
+            st.schedule = [replace(op, hold=0.0) for op in st.schedule]
             st.schedule_sent = (sent[0] if sent else None, sent[1] if sent else None, True)
             return [Legacy("set_manual_control", manual=True)]
         if not st.schedule:
@@ -1019,7 +1090,9 @@ class BoardPower:
             new = self._schedule_range(st, states)
         else:
             last = st.schedule[-1]
-            new = self._schedule_range(st, [(g, loc, want.levels) for g, loc, _ in last.states])
+            new = self._schedule_range(
+                st, [(g, loc, want.levels) for g, loc, _ in self._op_states(last)]
+            )
         if not self._admit_range(key, old, new, ranges, contested):
             dark = "." * st.spec.rack.cells
             others = sum(r.high for name, r in ranges.items() if name != key)
@@ -1036,10 +1109,10 @@ class BoardPower:
                 # Unknown since this run started, or the change cannot go
                 # straight from what is shown: through dark first.
                 self.dark_recoveries += 1
-                self._schedule_op(st, [(dark, None, want.levels)], now)
+                op = self._schedule_op(st, [(dark, None, want.levels)], math.inf)
                 st.schedule_held = False
                 st.schedule_sent = ((dark, None, None), want.levels, False)
-                return [Legacy("replace_rack_levels", grid=dark, levels=want.levels)]
+                return [Legacy("replace_rack_levels", grid=dark, levels=want.levels, op=op)]
             return []
         actions: list[Legacy] = []
         if picture_differs:
@@ -1055,16 +1128,23 @@ class BoardPower:
                         seconds=seconds,
                     )
                 )
-            self._schedule_op(st, states, now)
+            op = self._schedule_op(st, states, math.inf)
+            if located is not None and want.locator is not None and want.locator.until is not None:
+                hold = actions[-1].seconds
+                st.schedule[-1] = replace(st.schedule[-1], hold=float(hold))
             st.schedule_held = False
         else:
             actions.append(Legacy("set_levels", levels=want.levels))
             # They land on whatever the newest op left (FIFO): each op holds
             # every state the board may be in once it has landed.
             last = st.schedule[-1]
-            self._schedule_op(st, [(g, loc, want.levels) for g, loc, _ in last.states], now)
+            op = self._schedule_op(
+                st, [(g, loc, want.levels) for g, loc, _ in self._op_states(last)], math.inf
+            )
+            # A hold still running ends no earlier counted from this send.
+            st.schedule[-1] = replace(st.schedule[-1], hold=last.hold)
         st.schedule_sent = (target, want.levels, False)
-        return actions
+        return [replace(action, op=op) for action in actions]
 
     def _admit_range(
         self, key: str, old: Range, new: Range, ranges: dict[str, Range], contested: bool

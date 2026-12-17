@@ -19,7 +19,17 @@ from typing import Any
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 
-from .board_protocol import Command, Levels, Locate, Manual, Open, Paint, Probe, SetLevels
+from .board_protocol import (
+    Command,
+    Legacy,
+    Levels,
+    Locate,
+    Manual,
+    Open,
+    Paint,
+    Probe,
+    SetLevels,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,6 +47,32 @@ def _levels(levels: Levels) -> dict[str, int]:
         "ambient_g": g,
         "ambient_b": b,
     }
+
+
+#: The older firmware's actions the controller sends (docs 8.3).
+LEGACY_SENDS = ("replace_rack_levels", "light_bin", "set_levels", "set_manual_control")
+
+
+def legacy_call(action: Legacy) -> dict[str, Any]:
+    """One of the controller's actions for an older board, as the paint
+    blueprint makes the call: ``esphome.<node>_<action>`` with ``data``."""
+    if not isinstance(action, Legacy):
+        raise TypeError(f"not a legacy action: {action!r}")
+    if action.action not in LEGACY_SENDS:
+        raise ValueError(f"the controller never sends {action.action}")
+    data: dict[str, Any]
+    if action.action == "replace_rack_levels":
+        assert action.levels is not None
+        data = {"grid": action.grid, **_levels(action.levels)}
+    elif action.action == "set_levels":
+        assert action.levels is not None
+        data = _levels(action.levels)
+    elif action.action == "light_bin":
+        r, g, b = action.colour
+        data = {"bin_id": action.bin, "r": r, "g": g, "b": b, "seconds": action.seconds}
+    else:
+        data = {"manual": action.manual}
+    return {"action": action.action, "data": data}
 
 
 def action_call(command: Command) -> tuple[str, dict[str, Any]]:

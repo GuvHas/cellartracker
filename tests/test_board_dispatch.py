@@ -78,3 +78,35 @@ def test_the_locate_arguments():
 def test_legacy_actions_are_not_sent_this_way():
     with pytest.raises(TypeError):
         action_call(Legacy("light_rack", grid="."))
+
+
+# --- older firmware: the controller's sends, made by the paint blueprint ------
+
+LEGACY = [
+    Legacy("replace_rack_levels", grid="WU.", levels=LV, op=3),
+    Legacy("light_bin", bin="A2", colour=(255, 0, 0), seconds=90, op=3),
+    Legacy("set_levels", levels=LV, op=4),
+    Legacy("set_manual_control", manual=True),
+]
+
+
+@pytest.mark.parametrize("board", ["winerack1aled", "winerack1bled", "winerack2led"])
+@pytest.mark.parametrize("action", LEGACY, ids=lambda a: a.action)
+def test_every_legacy_send_is_an_action_the_board_declares(board, action):
+    from cellar_tracker.board_dispatch import legacy_call
+
+    actions = declared(BOARDS / f"{board}.yaml")
+    call = legacy_call(action)
+    assert call["action"] == action.action
+    assert set(call["data"]) == set(actions[action.action])
+    for key, kind in actions[action.action].items():
+        assert type(call["data"][key]) is TYPES[kind], (key, call["data"][key], kind)
+
+
+def test_a_sequenced_command_is_no_legacy_send():
+    from cellar_tracker.board_dispatch import legacy_call
+
+    with pytest.raises(TypeError):
+        legacy_call(COMMANDS[0])
+    with pytest.raises(ValueError):
+        legacy_call(Legacy("light_row", row="A", states="W"))  # never one of the controller's

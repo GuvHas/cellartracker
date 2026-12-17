@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
@@ -38,6 +38,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .board_power import Want, WantLocator
+from .board_protocol import Legacy
 from .board_protocol import Levels as BoardLevels
 from .const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
 from .lighting import LightingOptions
@@ -94,6 +95,9 @@ class _Power:
     loads: dict[str, RackLoad] = field(default_factory=dict)
     # What each rack's boards were last allowed to be sent.
     admitted: dict[str, Picture] = field(default_factory=dict)
+    # A rack of older boards the controller sends to through events: what
+    # it last sent, picture and levels (docs 8.6).
+    shown: dict[str, tuple[Picture, _Sent]] = field(default_factory=dict)
     # Something asked for is waiting for room in the budget.
     hold: bool = False
     cancel_step: Callable[[], None] | None = None
@@ -130,6 +134,8 @@ def levels_revision(hass: HomeAssistant, location: str) -> int:
 
 def levels_attribute(hass: HomeAssistant, location: str) -> dict[str, Any]:
     sent = _sent(hass, location)
+    if rack_driver(hass, location) == "events":
+        sent = _shown(hass, location)[1]
     return {
         "overview": sent.level,
         "locate": sent.locate,
@@ -211,7 +217,55 @@ def admitted(hass: HomeAssistant, location: str) -> Picture | None:
     """What the rack's boards were last allowed to be sent: the picture a
     sync repaints and a board that reconnects gets back. None before the
     budget follows the racks."""
+    if rack_driver(hass, location) == "events":
+        return _shown(hass, location)[0]
     return _power(hass).admitted.get(location_key(location))
+
+
+def _shown(hass: HomeAssistant, location: str) -> tuple[Picture, _Sent]:
+    """What the controller last sent a rack of older boards. Before its first
+    send: dark at 1 %, so an older paint blueprint repainting the grid
+    sensor's attributes can only take the rack down (docs 8.6)."""
+    state = _power(hass)
+    key = location_key(location)
+    found = state.shown.get(key)
+    if found is not None:
+        return found
+    rack = _rack(state, key)
+    cells = rack.cells if rack is not None else 0
+    return Picture("." * cells, None, 0), _Sent(level=1, locate=1)
+
+
+def _rack(state: _Power, key: str) -> Any:
+    for rack in getattr(state.coordinator, "racks", ()):
+        if location_key(rack.location) == key:
+            return rack
+    return None
+
+
+def _legacy_shown(hass: HomeAssistant, location: str, op: int, actions: list[Legacy]) -> None:
+    """The controller's send to a rack of older boards: the grid sensor shows
+    it from now on (an older blueprint may repaint it; never anything else)."""
+    state = _power(hass)
+    key = location_key(location)
+    picture, levels = _shown(hass, location)
+    levels = replace(levels)
+    for action in actions:
+        if action.action == "replace_rack_levels":
+            picture = Picture(action.grid, None, picture.revision + 1)
+        elif action.action == "light_bin":
+            until = None
+            if action.seconds > 0:
+                until = dt_util.utcnow() + timedelta(seconds=action.seconds)
+            found = Locator(action.bin, until, action.colour, op)
+            picture = replace(picture, locator=found, revision=picture.revision + 1)
+        if action.levels is not None and action.action in ("replace_rack_levels", "set_levels"):
+            new = (action.levels.level, action.levels.locate, action.levels.ambient)
+            if new != levels.levels:
+                levels.level, levels.locate, levels.ambient = new
+                levels.revision += 1
+    state.shown[key] = (picture, levels)
+    async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
 
 
 def rebalance(hass: HomeAssistant, *, settled: bool = False) -> None:
@@ -318,6 +372,7 @@ def _drive(
         if state.admitted.get(key) != asked:
             state.admitted[key] = asked
             changed = True
+        link.legacy_sink = lambda *sent: _legacy_shown(hass, *sent)
         link.want(
             load.rack.location,
             Want(asked.grid, wanted_locator, BoardLevels(*sent.levels), manual=key in manual_keys),

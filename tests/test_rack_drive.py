@@ -119,3 +119,72 @@ def test_without_a_driving_link_the_racks_stay_with_the_blueprint():
     assert link.wants == {}
     rack1 = coordinator.racks[0]
     assert rack_attributes(hass, rack1, "U" * rack1.cells, 0, NOW)["driver"] == "blueprint"
+
+
+# --- a rack of older boards: the grid sensor shows only what was sent ----------
+#
+# An older paint blueprint (0.0.47) still paints the grid sensor's picture and
+# levels attributes on its own triggers. On a rack the controller sends to
+# through events, those attributes are what the controller sent - never what
+# was asked - so such a blueprint can only repeat an admitted send.
+
+
+def legacy_send(hass, link, location, op, actions):
+    link.legacy_sink(location, op, actions)
+
+
+def test_an_older_racks_attributes_wait_for_the_controllers_send():
+    from cellar_tracker.board_protocol import Legacy, Levels
+
+    hass, coordinator, link = make({"Rack 1": "boards", "Rack 2": "events"})
+    call(hass, "show_overview", {})
+    rack2 = coordinator.racks[1]
+    attrs = rack_attributes(hass, rack2, "U" * rack2.cells, 0, NOW)
+    assert attrs["picture"] == "." * rack2.cells, "nothing sent yet: dark"
+    assert (attrs["levels"]["overview"], attrs["levels"]["locate"]) == (1, 1)
+    assert link.legacy_sink is not None
+    row = "U" * 7 + "." * 42
+    sent = Levels(40, 90, (255, 140, 40))
+    legacy_send(
+        hass, link, "Rack 2", 5, [Legacy("replace_rack_levels", grid=row, levels=sent, op=5)]
+    )
+    attrs = rack_attributes(hass, rack2, "U" * rack2.cells, 0, NOW)
+    assert attrs["picture"] == row
+    assert (attrs["levels"]["overview"], attrs["levels"]["locate"]) == (40, 90)
+    assert attrs["locator"] is None
+
+
+def test_an_older_racks_locator_and_levels_follow_the_sends():
+    from cellar_tracker.board_protocol import Legacy, Levels
+
+    hass, coordinator, link = make({"Rack 2": "events", "Rack 1": "boards"})
+    call(hass, "show_overview", {})
+    rack2 = coordinator.racks[1]
+    row = "U" * 7 + "." * 42
+    first = Levels(40, 90, (255, 140, 40))
+    legacy_send(
+        hass,
+        link,
+        "Rack 2",
+        5,
+        [
+            Legacy("replace_rack_levels", grid=row, levels=first, op=5),
+            Legacy("light_bin", bin="B3", colour=(0, 0, 0), seconds=60, op=5),
+        ],
+    )
+    before = rack_attributes(hass, rack2, "U" * 49, 0, NOW)
+    assert before["locator"]["bin"] == "B3"
+    dimmer = Levels(20, 90, (255, 140, 40))
+    legacy_send(hass, link, "Rack 2", 6, [Legacy("set_levels", levels=dimmer, op=6)])
+    after = rack_attributes(hass, rack2, "U" * 49, 0, NOW)
+    assert after["picture"] == row and after["locator"]["bin"] == "B3"
+    assert after["levels"]["overview"] == 20
+    assert after["levels"]["revision"] != before["levels"]["revision"]
+
+
+def test_a_board_driven_racks_attributes_are_unchanged():
+    hass, coordinator, link = make(BOARDS)
+    call(hass, "show_overview", {})
+    rack1 = coordinator.racks[0]
+    attrs = rack_attributes(hass, rack1, "U" * rack1.cells, 0, NOW)
+    assert attrs["picture"] != "." * rack1.cells

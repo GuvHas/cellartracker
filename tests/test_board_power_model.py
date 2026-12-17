@@ -203,6 +203,10 @@ class Faults:
     reboot: float = 0.0
     restart: float = 0.0
     legacy: float = 0.0
+    # Older firmware, through the paint blueprint: a call that fails (nothing
+    # sent, nothing confirmed), a send made but never confirmed.
+    failed_call: float = 0.0
+    unconfirmed: float = 0.0
 
 
 @dataclass
@@ -253,6 +257,8 @@ class World:
     firmware: list[BoardSpec] | None = None
     ambient: tuple[int, int, int] = AMBIENT
     fifo: dict[str, float] = field(default_factory=dict)
+    # The blueprint's confirmations on their way: (due, board, send number).
+    acks: list[tuple[float, str, int]] = field(default_factory=list)
     _targets: dict[str, Levels] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -299,6 +305,7 @@ class World:
             external_a=self.external_a,
             reports=ReportTracker(nonce=lambda: rng.randrange(1, 2**31)),
             sessions=SessionTracker(nonce=lambda: rng.randrange(1, 2**31)),
+            first_op=1_000_000 * self.run,  # distinct per run, rng untouched
         )
 
     # -- what is asked
@@ -382,9 +389,21 @@ class World:
         if to_board and (board, type(payload).__name__) in self.blocked:
             self.events["blocked"] += 1
             return
+        if old and isinstance(payload, Legacy) and payload.op:
+            # The controller's send, made by the paint blueprint: a call to
+            # a board that is not there fails; a failed call is confirmed
+            # by nothing; a send made may still go unconfirmed (an older
+            # blueprint, an automation that stopped halfway).
+            if not self.online[board] or self.rng.random() < self.faults.failed_call:
+                self.events["failed_call"] += 1
+                return
+            if self.rng.random() < self.faults.unconfirmed:
+                self.events["unconfirmed"] += 1
+            else:
+                self.acks.append((self.now + self.rng.uniform(0.0, 0.3), board, payload.op))
         if old and self.online[board]:
             # 0.0.47's limit, kept here: its schedule assumes every action
-            # lands, in order, within two seconds.
+            # lands, in order, within two seconds of the call.
             due = max(
                 self.now + self.rng.uniform(0.0, min(self.faults.max_delay, 1.5)),
                 self.fifo.get(board, 0.0),
@@ -493,6 +512,11 @@ class World:
                 self.queue.remove(message)
                 self._deliver(message)
                 self.check("deliver")
+            for ack in sorted(a for a in self.acks if a[0] <= self.now):
+                self.acks.remove(ack)
+                # Whichever run is current: an earlier run's numbers must
+                # match nothing in this one.
+                self.ctrl.dispatched(ack[1], ack[2], self.now)
             self.push_wants()
             over = self._overrun_known()
             for key, command in self.ctrl.step(self.now):
@@ -1699,7 +1723,12 @@ def test_rack2_unknown_limit_is_no_decrease_over_budget():
     ctrl = BoardPower([spec], 14.0)
     one = Levels(100, 100, WHITE)
     ctrl.want("Rack 2", Want(ONE_WHITE_ROW, None, one))
-    sent = ctrl.step(0.0) + ctrl.step(3.0)  # unknown at first: through dark
+    sent = []
+    for t in (0.0, 3.0):  # unknown at first: through dark
+        for key, action in ctrl.step(t):
+            sent.append((key, action))
+            if isinstance(action, Legacy) and action.op:
+                ctrl.dispatched(key, action.op, t)  # the blueprint made the calls
     assert ONE_WHITE_ROW in [a.grid for _, a in sent if isinstance(a, Legacy)]
     ctrl.step(6.0)  # its two seconds have passed: the schedule settles on it
     ctrl.budget_a = spec.standing_ma / 1000 + 0.85  # no room for 0.96 A
@@ -1819,3 +1848,43 @@ def test_shifted_paths_near_the_floor(seed):
         world_type=ShiftedWorld,
     )
     settled_or_quiet(world)
+
+
+# --- older firmware through the paint blueprint (stage 4B, spec 8.6) ------------
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_older_rack2_with_failed_and_unconfirmed_sends(seed):
+    """The blueprint's calls fail or go unconfirmed: what such a send may
+    have left stays reserved, it is sent again, and the racks still get
+    what they are asked for."""
+    faults = Faults(
+        loss=0.1, max_delay=3.0, offline=0.04, reboot=0.03, failed_call=0.2, unconfirmed=0.2
+    )
+    world = run(900 + seed, 100, faults, MIXED)
+    world.reached()
+    seen.update(world.events)
+
+
+seen: Counter = Counter()
+
+
+def test_failed_and_unconfirmed_sends_happened():
+    for seed in range(8):
+        if not (seen["failed_call"] and seen["unconfirmed"]):
+            test_older_rack2_with_failed_and_unconfirmed_sends(seed)
+    assert seen["failed_call"] > 5 and seen["unconfirmed"] > 5
+
+
+def test_an_older_board_whose_sends_are_never_confirmed_keeps_them_reserved():
+    """An older blueprint (or none): nothing is ever confirmed, so nothing
+    the controller sent ever settles - containment and budget still hold."""
+    world = World(random.Random(950), Faults(loss=0.05, unconfirmed=1.0), specs=list(MIXED))
+    world.advance(30)
+    for _ in range(60):
+        world.random_ask()
+        world.advance(world.rng.choice([0.1, 0.5, 2.0, 6.0, 16.0]))
+    world.asks["Rack 2"].update(grid="W" * RACK2.cells, manual=False)
+    world.advance(1.0)
+    assert world.ctrl.awaiting("R2") is not None
+    assert world.events["unconfirmed"] > 1

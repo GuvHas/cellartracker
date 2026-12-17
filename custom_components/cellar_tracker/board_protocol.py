@@ -191,6 +191,10 @@ class Legacy:
     manual: bool = False
     row: str = ""
     states: str = ""
+    #: The controller's send this action belongs to (0: none, or not from
+    #: the controller); the paint blueprint confirms it once every call of
+    #: the send was made (docs/board-protocol.md 8.6).
+    op: int = field(default=0, compare=False)
 
 
 Command = Paint | Locate | SetLevels | Manual | Probe | Open | Legacy

@@ -455,6 +455,7 @@ def test_unload_and_reload_leave_one_directory_and_no_listener(setup_hass):
             "state_changed",
             "device_registry_updated",
             "entity_registry_updated",
+            "cellartracker_rack_sent",  # the paint blueprint's confirmations
         ]
     )
     from cellar_tracker.board_link import TICK, board_link

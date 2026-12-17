@@ -873,8 +873,28 @@ def _controls_choose() -> dict:
     return next(step for step in CONTROLS["sequence"] if "choose" in step)
 
 
+#: 0.0.48: the power controller's sends to a rack of older boards, made as
+#: they come (the calls and their arguments are board_dispatch.legacy_call's,
+#: checked against these YAMLs in tests/test_board_dispatch.py).
+SEND_CALL = {
+    "action": "esphome.{{ node }}_{{ repeat.item.action }}",
+    "data": "{{ repeat.item.data }}",
+}
+
+
 def _blueprint_calls() -> list[dict]:
-    return _calls(PAINT) + _calls(CONTROLS)
+    return [c for c in _calls(PAINT) + _calls(CONTROLS) if c != SEND_CALL]
+
+
+def test_the_controllers_sends_are_made_as_given_and_only_from_the_send_branch():
+    assert [c for c in _calls(PAINT) if c == SEND_CALL] == [SEND_CALL]
+    send = next(
+        option
+        for option in PAINT["actions"][0]["choose"]
+        if option["conditions"][0].get("id") == "send"
+    )
+    assert _calls(send) == [SEND_CALL]
+    assert "continue_on_error" not in str(send), "a failed call must stop the run"
 
 
 def test_the_blueprints_call_the_nodes():
@@ -1139,10 +1159,17 @@ def test_each_command_does_what_its_label_says():
 def test_the_paint_automation_answers_the_dashboards_events():
     """The integration fires these by name; a renamed trigger would leave the
     dashboard's taps and filters lighting nothing, silently."""
-    from cellar_tracker.const import EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
+    from cellar_tracker.const import (
+        EVENT_RACK_LOCATE,
+        EVENT_RACK_MANUAL,
+        EVENT_RACK_PAINT,
+        EVENT_RACK_SEND,
+        EVENT_RACK_SENT,
+    )
 
     listened = {t["event_type"] for t in PAINT["triggers"] if t["trigger"] == "event"}
-    assert listened == {EVENT_RACK_LOCATE, EVENT_RACK_PAINT, EVENT_RACK_MANUAL}
+    assert listened == {EVENT_RACK_LOCATE, EVENT_RACK_PAINT, EVENT_RACK_MANUAL, EVENT_RACK_SEND}
+    assert EVENT_RACK_SENT in str(PAINT["actions"]), "the controller's sends are confirmed"
 
 
 def test_each_rack_answers_only_events_for_its_own_location():

@@ -23,6 +23,14 @@ blueprint:
     The boards are the ESPHome configurations in the repository's
     examples/esphome folder, or anything else that declares the same
     light_rack action.
+
+
+    From CellarTracker 0.0.48 the integration sends to boards that run
+    0.0.48 firmware itself, and this automation sends them nothing. For a
+    rack whose boards all run older firmware, the integration's power
+    controller decides what they are sent and this automation makes the
+    calls it asks for, then tells the integration they were made. Re-import
+    this blueprint when you update the integration.
   domain: automation
   author: GuvHas
   homeassistant:
@@ -159,16 +167,67 @@ triggers:
   - trigger: event
     event_type: cellartracker_rack_manual
     id: manual
+  # 0.0.48: a send from the integration's power controller to a rack of
+  # boards on older firmware - the calls to make, numbered.
+  - trigger: event
+    event_type: cellartracker_rack_send
+    id: send
 
 conditions:
   - condition: template
     value_template: >-
       {{ trigger.platform != 'event' or trigger.event.data.location == rack_location }}
+  # Who sends to the rack (the grid sensor's "driver", 0.0.48): "boards" -
+  # the integration calls the rack's boards itself, so nothing is sent from
+  # here; "events" - only the integration's own sends are made; "blueprint"
+  # (or no driver, before 0.0.48) - everything below, as before.
+  - condition: template
+    value_template: >-
+      {% set driver = state_attr(grid_sensor, 'driver') %}
+      {{ driver == 'events' if trigger.id == 'send' else driver in [none, 'blueprint'] }}
   - condition: template
     value_template: "{{ states(grid_sensor) not in ['unknown', 'unavailable', ''] }}"
 
 actions:
   - choose:
+      - conditions:
+          - condition: trigger
+            id: send
+        sequence:
+          # Anyone who can fire an event can fire this one: only the older
+          # boards' own actions, each with its arguments.
+          - condition: template
+            value_template: >-
+              {% set sent = trigger.event.data.actions | default(none) %}
+              {% set allowed = ['replace_rack_levels', 'light_bin', 'set_levels',
+                                'set_manual_control'] %}
+              {{ sent is sequence and sent is not string and sent is not mapping
+                 and sent | count > 0
+                 and sent | select('mapping') | list | count == sent | count
+                 and sent | map(attribute='action') | select('in', allowed) | list | count
+                     == sent | count
+                 and sent | map(attribute='data') | select('mapping') | list | count
+                     == sent | count }}
+          # Every board on the rack, every call in order. A call that fails
+          # (a board not connected, an action missing) stops the run here:
+          # the integration is not told, keeps everything the send may have
+          # lit reserved, and sends it again later.
+          - repeat:
+              for_each: "{{ node_names }}"
+              sequence:
+                - variables:
+                    node: "{{ repeat.item }}"
+                - repeat:
+                    for_each: "{{ trigger.event.data.actions }}"
+                    sequence:
+                      - action: "esphome.{{ node }}_{{ repeat.item.action }}"
+                        data: "{{ repeat.item.data }}"
+          # Every call was made: the integration's two seconds start now.
+          - event: cellartracker_rack_sent
+            event_data:
+              location: "{{ rack_location }}"
+              op: "{{ trigger.event.data.op }}"
+
       - conditions:
           - condition: trigger
             id: locate

@@ -40,6 +40,7 @@ boot is established and no session opened yet.
 from __future__ import annotations
 
 import logging
+import random
 import time
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -52,13 +53,13 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
 
 from .board_directory import SIGNAL_BOARDS, async_board_report_fresh, directory_tracker
-from .board_dispatch import BoardDispatch, node_name
+from .board_dispatch import BoardDispatch, legacy_call, node_name
 from .board_power import BoardPower, BoardSpec
 from .board_protocol import Command, Legacy, Open, Probe
 from .board_report import ReportError, parse_report
 from .board_sessions import BoardSessions
 from .board_topology import LEGACY, REPORTING, Directory
-from .const import DOMAIN
+from .const import DOMAIN, EVENT_RACK_SEND, EVENT_RACK_SENT
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
 from .racks import Rack, location_key
 
@@ -188,7 +189,12 @@ class BoardLink:
             send = self.dispatch.send
         self._send = send
         self._clock = clock
-        self.ctrl = BoardPower([], budget_a())
+        # Each run numbers its sends from its own place, so the paint
+        # blueprint's answer for a run before a reload matches nothing.
+        self.ctrl = BoardPower([], budget_a(), first_op=random.SystemRandom().randrange(1, 2**30))
+        #: Told of each send to an older rack before its event is fired
+        #: (location, number, actions): rack_power shows it on the grid sensor.
+        self.legacy_sink: Callable[[str, int, list[Legacy]], None] | None = None
         self.sessions = BoardSessions(hass, tracker=self.ctrl.sessions, clock=clock)
         #: Display state entity -> board key, as the directory last saw them.
         self._entities: dict[str, str] = {}
@@ -219,6 +225,7 @@ class BoardLink:
             # directory's classification as it was.
             self.hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, self._registry_changed),
             self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed),
+            self.hass.bus.async_listen(EVENT_RACK_SENT, self._legacy_sent),
         ]
         self.sync()
         self._schedule_tick()
@@ -466,10 +473,40 @@ class BoardLink:
         placed = set(self.ctrl.board_keys())
         due = self.ctrl.handshakes(sorted(self._reachable - placed), now)
         due += self.ctrl.step(now)
+        legacy: dict[tuple[str, int], list[Legacy]] = {}
         for key, command in due:
             if isinstance(command, Legacy):
-                continue  # a legacy rack's actions go as rack events (8.6)
+                legacy.setdefault((key, command.op), []).append(command)
+                continue
             self._send(key, command)
+        for (key, op), actions in legacy.items():
+            self._send_legacy(key, op, actions)
+
+    def _send_legacy(self, key: str, op: int, actions: list[Legacy]) -> None:
+        """An older rack's actions, as one send to the paint blueprint."""
+        location = self.ctrl.spec(key).rack.location
+        if self.legacy_sink is not None:
+            self.legacy_sink(location, op, actions)
+        self.hass.bus.async_fire(
+            EVENT_RACK_SEND,
+            {"location": location, "op": op, "actions": [legacy_call(a) for a in actions]},
+        )
+
+    @callback
+    def _legacy_sent(self, event: Event) -> None:
+        """The paint blueprint made every call of a send: its two seconds
+        start now. Anything malformed, or for a rack this run does not send
+        to, settles nothing (an event anyone can fire)."""
+        if self.closed:
+            return
+        location, op = event.data.get("location"), event.data.get("op")
+        if not isinstance(location, str) or type(op) is not int or op <= 0:
+            return
+        for key in self.ctrl.board_keys():
+            spec = self.ctrl.spec(key)
+            if spec.legacy and location_key(spec.rack.location) == location_key(location):
+                self.ctrl.dispatched(key, op, self._clock())
+        self.send_due()
 
     def _node(self, key: str) -> str | None:
         tracker = directory_tracker(self.hass)
