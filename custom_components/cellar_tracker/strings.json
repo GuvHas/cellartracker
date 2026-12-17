@@ -341,6 +341,9 @@
     },
     "board_forget_not_saved": {
       "message": "Board {board} is forgotten for now, but that could not be saved and is being retried. If Home Assistant restarts before it is saved, the board comes back as missing; forget it again then."
+    },
+    "boards_not_recovered": {
+      "message": "Board {board} cannot be forgotten yet: what is known about the rack boards could not be read from storage, and forgetting now could erase other boards. This is retried automatically; try again in a few minutes."
     }
   },
   "issues": {

@@ -464,9 +464,12 @@ state entities only.
 
 **Identity.** A board's key is `mac:<lower-case MAC>` from the device's
 connections, else `device:<device id>`. Each record also keeps the device id
-it was last seen as: when a device gains a MAC, its `device:` record moves
-to the `mac:` key in the same step, so no phantom missing board or overlap
-appears. Records are never merged by name or by matching rows.
+it was last seen as. The only automatic promotion is `device:<id>` to
+`mac:<address>` when that device gains a MAC: the record moves in the same
+step, so no phantom missing board or overlap appears. A device whose MAC
+changes to another MAC is another physical board: the old record stays
+(missing, until forgotten) and the new key earns its own placement through a
+fresh report. Records are never merged by name or by matching rows.
 
 **Capability**, in order of evidence:
 
@@ -499,6 +502,13 @@ its trusted rows stay its own and unknown, storage is untouched, and no
 overlap is raised on the rack it claims. Wrong dimensions or an unknown
 Location never move a board either, whatever rack the report names.
 
+A trusted placement counts only while the LED racks option still accepts
+it: its Location is a configured rack with the same rows and columns, and
+its rows fit. After a rack is renamed, removed or resized, the record keeps
+the old placement (history, diagnostics, Repairs text) but the board places
+nothing: it is unplaced (below), whether it is present or missing, until a
+fresh report places it again or the option is put back.
+
 **Board status.**
 
 | Status | When | Rows |
@@ -515,21 +525,22 @@ Location never move a board either, whatever rack the report names.
 | missing | a known reporting board no longer in the device registry | trusted rows, unknown |
 
 **Unplaced boards.** A reporting board that is not `reporting` and has no
-trusted placement is **unplaced** (`Directory.unplaced`): it could be any
+trusted placement the racks option accepts is **unplaced** (`Directory.unplaced`): it could be any
 rack's board. Phase 4 reserves each unplaced board once, at the largest
 board maximum (9.10 A), and not again through any rack's rows.
-`Directory.topology_complete` is true only with no unplaced board and no
-unknown rack.
+`Directory.topology_complete` is true only with the stored records read
+(`history_complete`), no unplaced board and no unknown rack.
 
 **Rack mode.** Per rack in the LED racks option:
 
-* **legacy**: no board is trusted to be in this rack **and no board is
-  unplaced**: it settles by the 2 s schedule as in 0.0.47, marked
+* **legacy**: no board is trusted to be in this rack, **no board is
+  unplaced and the stored records were read**: it settles by the 2 s schedule as in 0.0.47, marked
   unconfirmed. An installation of genuinely legacy boards therefore stays
   legacy, while one still being discovered does not;
 * **confirmed**: every row is claimed by exactly one reporting board;
 * **unknown**: any row unclaimed, claimed twice or held by a board that is
-  not reporting, or no member while a board is unplaced.
+  not reporting, or no member while a board is unplaced or the records are
+  unread.
 
 So removing or disabling 1B while 1A stays online leaves Rack 1 **unknown**
 with rows H-N reserved, and a first start with no Display state entities yet
@@ -539,14 +550,24 @@ leaves every rack unknown, never legacy.
 `.storage/cellar_tracker.boards`, its name, device id, capability and
 trusted placement. Storage is transactional, like the sequence allocator:
 
+* a store that cannot be read is not an empty store. Discovery goes on
+  with `history_complete` false (topology incomplete, no rack legacy),
+  nothing is written, `forget_board` is refused, and the read is retried
+  after 10 s, doubling to 300 s. Once it succeeds the stored records are
+  reconciled with what this run learned: every stored board is kept, a
+  board seen this run keeps its newly vouched placement, else its stored
+  one. Only `forget_board` ever removes a board;
 * the durable snapshot is what the last successful write held; a change is
   dirty until a write of it succeeds;
 * writes are serialized by one lock that outlives reloads, and each takes
   its snapshot inside the lock, so the newest state is written last;
 * a failed write is retried after 10 s, doubling to 300 s; never dropped;
-* unload hands a dirty state to the next directory and queues a last write;
-  a directory that is no longer the store's owner never writes, so an older
-  write cannot overwrite a newer directory after a reload;
+* unload hands a dirty (or not yet reconciled) state to the next directory
+  and queues a last write; a write clears the handover only if it wrote
+  exactly the state handed over, so an older snapshot finishing late inside
+  the store cannot drop it; a directory that is no longer the store's owner
+  never writes, so an older write cannot overwrite a newer directory after a
+  reload;
 * `cellar_tracker.forget_board` (only a missing board) awaits its write and
   fails with an error if it is not durable; the board stays forgotten in
   memory and the write is retried.
@@ -570,7 +591,7 @@ starts and ends, all deleted at unload:
 
 **Lifecycle.** The directory is set up with the config entry, after the
 firmware check. Its unload removes its three listeners and the start-up
-grace timer, cancels a pending retry, hands over unsaved state, removes its
+grace timer, cancels pending write and read retries, hands over unsaved state, removes its
 entry in `hass.data` and deletes its issues; a reload starts afresh.
 
 ## 9. Shared scenarios

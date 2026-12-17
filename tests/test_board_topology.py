@@ -482,3 +482,63 @@ def test_records_are_not_merged_by_name_or_rows():
     d = classify_as_seen([board("1a", A), stranger, board("r2", R2)], first.known, RACKS, {})
     assert d.boards["1b"].status == "missing"
     assert d.boards["mac:ff"].status == "unavailable"
+
+
+# --- trusted placements the racks option no longer accepts (re-review P1) -------
+
+STALE_CASES = [
+    pytest.param(
+        [RackShape("Rack 1", 14, 13), RackShape("Cellar", 7, 7)], "r2", id="rack 2 renamed"
+    ),
+    pytest.param([RackShape("Rack 1", 14, 13)], "r2", id="rack 2 removed"),
+    pytest.param(
+        [RackShape("Rack 1", 12, 13), RackShape("Rack 2", 7, 7)], "1b", id="rack 1 smaller"
+    ),
+]
+
+
+@pytest.mark.parametrize(("racks", "stale"), STALE_CASES)
+def test_a_placement_the_racks_option_no_longer_accepts_is_unplaced(racks, stale):
+    first = trusted_installation()
+    d = classify(healthy(), first.known, racks)
+    assert stale in d.unplaced, "held at a board's maximum on its own"
+    assert d.boards[stale].status != "reporting"
+    assert (d.boards[stale].location, d.boards[stale].rows) == (None, frozenset())
+    assert not d.topology_complete
+    assert "legacy" not in {r.mode for r in d.racks.values()}
+    assert d.known[stale] == first.known[stale], "history kept for diagnostics"
+
+
+@pytest.mark.parametrize(("racks", "stale"), STALE_CASES)
+def test_a_missing_board_with_an_obsolete_placement_is_unplaced(racks, stale):
+    first = trusted_installation()
+    present = [b for b in healthy() if b.key != stale]
+    d = classify(present, first.known, racks)
+    assert d.boards[stale].status == "missing"
+    assert stale in d.unplaced
+    assert not d.topology_complete
+    assert f"board_missing_{stale}" in d.issues
+
+
+def test_putting_the_racks_option_back_restores_the_placement():
+    first = trusted_installation()
+    renamed = [RackShape("Rack 1", 14, 13), RackShape("Cellar", 7, 7)]
+    classify(healthy(), first.known, renamed)
+    d = classify(healthy(), first.known, RACKS)
+    assert d.unplaced == frozenset() and d.topology_complete
+
+
+# --- identity: only device: -> mac: is a migration (re-review P2) -----------------
+
+
+def test_a_new_mac_on_the_same_device_is_a_different_board():
+    first = trusted_installation()
+    old = first.known["1b"]
+    known = {k: v for k, v in first.known.items() if k != "1b"}
+    known["mac:aa"] = Known(**{**old.__dict__, "key": "mac:aa"})  # device dev-1b
+    replacement = Board("mac:bb", "dev-1b", "1b", "0.0.48", "sensor.x", False, B)
+    d = classify_as_seen([board("1a", A), replacement, board("r2", R2)], known, RACKS, {})
+    assert d.boards["mac:aa"].status == "missing", "kept until forgotten"
+    assert d.boards["mac:bb"].status == "unverified"
+    assert "mac:bb" in d.unplaced, "trust is not inherited"
+    assert not d.topology_complete

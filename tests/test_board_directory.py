@@ -632,3 +632,108 @@ def test_a_reload_while_a_write_is_pending_keeps_the_newest_topology(hass):
     hass.settle()  # the old directory's write now runs: it must not win
     assert hass.storage_backend[STORAGE_KEY][KEY["r2"]]["location"] == "rack 1"
     hass.data.pop("cellar_tracker_board_directory")
+
+
+# --- re-review: a storage read that fails, a write that is in flight --------------
+
+
+def test_a_failed_read_never_forgets_a_board_and_is_retried(hass):
+    from homeassistant.helpers import device_registry as dr
+
+    healthy(hass)
+    setup(hass)()
+    assert len(hass.storage_backend[STORAGE_KEY]) == 3
+    hass.data.clear()  # restart
+    dr.async_get(hass).remove("dev_r2")  # rack 2 not back yet
+    hass.storage_load_error = OSError("transient")
+    setup(hass)
+    d = directory(hass)
+    assert not d.history_complete and not d.topology_complete
+    assert d.racks["rack 2"].mode == "unknown", "it may have a board we cannot recall"
+    hass.settle()
+    assert len(hass.storage_backend[STORAGE_KEY]) == 3, "no destructive write"
+    retries = [t[0] for t in hass.later if not t[2] and t[0] != UNPLACED_GRACE]
+    assert retries == [10]
+    fire_timers(hass, 10)  # still failing: back off
+    assert [t[0] for t in hass.later if not t[2] and t[0] != UNPLACED_GRACE] == [20]
+    hass.storage_load_error = None
+    fire_timers(hass, 20)
+    d = directory(hass)
+    assert d.history_complete
+    assert d.boards[KEY["r2"]].status == "missing"
+    assert f"board_missing_{KEY['r2']}" in issues(hass)
+    assert set(hass.storage_backend[STORAGE_KEY]) == set(KEY.values())
+
+
+def test_forgetting_before_the_records_are_recovered_is_refused(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    healthy(hass)
+    setup(hass)()
+    hass.data.clear()
+    hass.storage_load_error = OSError("transient")
+    setup(hass)
+    _remove_1b(hass)
+    with pytest.raises(HomeAssistantError):
+        asyncio.run(async_forget_board(hass, KEY["1b"]))
+    hass.settle()
+    assert KEY["1b"] in hass.storage_backend[STORAGE_KEY]
+
+
+def test_a_reload_during_a_blocked_write_keeps_the_handed_over_state():
+    """A write that is already inside async_save when the directory unloads
+    must not clear the newer state the unload handed over."""
+
+    async def scenario():
+        hass = Hass()
+        hass.async_create_task = lambda coro, *a, **k: asyncio.get_running_loop().create_task(coro)
+        add_board(hass, "1a", state=report(first=0))
+        unload = await async_setup_board_directory(hass, lambda: RACKS)
+        persistence = hass.data["cellar_tracker_boards_store"]
+        real_save = persistence.store.async_save
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        calls = []
+
+        async def blocked_save(data):
+            calls.append(sorted(data))
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            await real_save(data)
+
+        persistence.store.async_save = blocked_save
+        status = directory(hass).boards[KEY["1a"]]
+        async_board_report_fresh(hass, KEY["1a"], status.report)  # snapshot A
+        await entered.wait()  # A is inside async_save now
+        add_board(hass, "1b", state=report(first=7))
+        add_board(hass, "r2", state=report("Rack 2", rack_rows=7, cols=7))
+        hass.bus.deliver("device_registry_updated", {"action": "create"})
+        for key, st in list(directory(hass).boards.items()):
+            if st.report is not None:
+                async_board_report_fresh(hass, key, st.report)  # snapshot B
+        deferred = []
+        hass.async_create_task = lambda coro, *a, **k: deferred.append(coro)
+        unload()  # hands B over; its last write is held back for now
+        hass.async_create_task = lambda coro, *a, **k: asyncio.get_running_loop().create_task(coro)
+        reload = asyncio.get_running_loop().create_task(
+            async_setup_board_directory(hass, lambda: RACKS)
+        )
+        await asyncio.sleep(0)  # the reload now waits behind A
+        release.set()  # A completes, then the reload loads
+        unload_again = await reload
+        for coro in deferred:  # the old directory's last write runs last
+            await coro
+        for _ in range(20):
+            await asyncio.sleep(0)
+        # B's trusted placements survived: in the directory and in storage
+        assert set(statuses(hass).values()) == {"reporting"}
+        stored = hass.storage_backend[STORAGE_KEY]
+        assert {k: stored[k]["location"] for k in KEY.values()} == {
+            KEY["1a"]: "rack 1",
+            KEY["1b"]: "rack 1",
+            KEY["r2"]: "rack 2",
+        }
+        unload_again()
+
+    asyncio.run(scenario())

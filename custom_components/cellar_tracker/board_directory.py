@@ -31,7 +31,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from homeassistant.const import EVENT_STATE_CHANGED
@@ -160,8 +160,10 @@ class _Persistence:
         #: The directory allowed to write; an unloaded one never writes over
         #: a newer one.
         self.owner: BoardDirectory | None = None
-        #: The newest state of a directory unloaded before it was durable.
+        #: The newest state of a directory unloaded before it was durable,
+        #: and whether it held every stored record (it had read them).
         self.handed_over: dict[str, Known] | None = None
+        self.handed_over_complete = False
 
 
 class BoardDirectory:
@@ -171,13 +173,18 @@ class BoardDirectory:
         racks: Callable[[], list[Rack]],
         persistence: _Persistence,
         known: dict[str, Known],
-        durable: dict[str, Known],
+        durable: dict[str, Known] | None,
     ) -> None:
         self.hass = hass
         self._racks = racks
         self._persistence = persistence
         self._known = dict(known)
-        self._durable = dict(durable)
+        #: What storage holds; None while it could not be read. Until it is,
+        #: nothing is written: a write of what is visible now would erase
+        #: every board that is absent.
+        self._durable = dict(durable) if durable is not None else None
+        self._load_retry_in = SAVE_RETRY
+        self._cancel_load: Callable[[], None] | None = None
         self._fresh: dict[str, Report] = {}
         self.result = Directory()
         self._watched: set[str] = set()
@@ -233,7 +240,12 @@ class BoardDirectory:
         shapes = [RackShape(r.location, r.rows, r.cols) for r in self._racks()]
         before = self.result
         self.result = classify(
-            boards, self._known, shapes, self._fresh, grace_over=self._grace_over
+            boards,
+            self._known,
+            shapes,
+            self._fresh,
+            grace_over=self._grace_over,
+            history_complete=self.history_complete,
         )
         self._known = dict(self.result.known)
         self._fresh = {k: v for k, v in self._fresh.items() if k in self._known}
@@ -263,8 +275,39 @@ class BoardDirectory:
     # --- storage -------------------------------------------------------------
 
     @property
+    def history_complete(self) -> bool:
+        return self._durable is not None
+
+    @property
     def dirty(self) -> bool:
-        return self._known != self._durable
+        return self._durable is not None and self._known != self._durable
+
+    @callback
+    def load_later(self) -> None:
+        """Read the store again later; back off while it keeps failing."""
+
+        @callback
+        def _retry(_now: Any) -> None:
+            self._cancel_load = None
+            self.hass.async_create_task(self.reload_records())
+
+        self._cancel_load = async_call_later(self.hass, self._load_retry_in, _retry)
+        self._load_retry_in = min(self._load_retry_in * 2, SAVE_RETRY_MAX)
+
+    async def reload_records(self) -> None:
+        if self._closed or self.history_complete:
+            return
+        async with self._persistence.lock:
+            try:
+                loaded = _known(await self._persistence.store.async_load())
+            except Exception:  # noqa: BLE001 - still unreadable: try again later
+                _LOGGER.warning("Still cannot read what is known about the rack boards")
+                self.load_later()
+                return
+            self._known = _reconcile(loaded, self._known)
+            self._durable = loaded
+        _LOGGER.info("Recovered what is known about the rack boards")
+        self.refresh()
 
     @callback
     def _save_soon(self) -> None:
@@ -300,6 +343,8 @@ class BoardDirectory:
         async with persistence.lock:
             if persistence.owner is not self:
                 return False  # a newer directory owns the store now
+            if self._durable is None:
+                return False  # records unread: a write would erase them
             snapshot = dict(self._known)
             if snapshot == self._durable:
                 return True
@@ -310,7 +355,9 @@ class BoardDirectory:
                 return False
             self._durable = snapshot
             self._retry_in = SAVE_RETRY
-            if self._closed:
+            if self._closed and persistence.handed_over == snapshot:
+                # Only the state handed over itself: an older snapshot that
+                # finishes late must not drop a newer handover.
                 persistence.handed_over = None
             return True
 
@@ -319,6 +366,12 @@ class BoardDirectory:
         status = self.result.boards.get(key)
         if status is None or status.status != "missing":
             return False
+        if not self.history_complete:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="boards_not_recovered",
+                translation_placeholders={"board": key},
+            )
         self._known.pop(key, None)
         self._fresh.pop(key, None)
         self.refresh()
@@ -334,14 +387,18 @@ class BoardDirectory:
     @callback
     def close(self) -> None:
         self._closed = True
-        if self._cancel_retry is not None:
-            self._cancel_retry()
-            self._cancel_retry = None
-        if self.dirty:
+        for cancel in (self._cancel_retry, self._cancel_load):
+            if cancel is not None:
+                cancel()
+        self._cancel_retry = self._cancel_load = None
+        if self.dirty or not self.history_complete:
             # The next directory starts from this, whether or not the last
-            # write below lands before it loads.
+            # write below lands before it loads (a partial state is merged
+            # with the store once that can be read).
             self._persistence.handed_over = dict(self._known)
-            self.hass.async_create_task(self.write())
+            self._persistence.handed_over_complete = self.history_complete
+            if self.dirty:
+                self.hass.async_create_task(self.write())
 
     # --- issues --------------------------------------------------------------
 
@@ -365,6 +422,25 @@ class BoardDirectory:
         _delete_issues(self.hass, keep=set(wanted))
 
 
+def _reconcile(stored: dict[str, Known], seen: dict[str, Known]) -> dict[str, Known]:
+    """Stored records with what this run learned without them on top.
+
+    A board seen this run keeps what it learned (name, capability, device)
+    and its placement if one was vouched for; otherwise its stored placement.
+    Stored boards not seen are kept: only forget_board removes a board.
+    """
+    out = dict(stored)
+    for key, record in seen.items():
+        old = out.get(key)
+        if old is None or record.location is not None:
+            out[key] = record
+        else:
+            out[key] = replace(
+                old, name=record.name, capability=record.capability, device_id=record.device_id
+            )
+    return out
+
+
 @callback
 def _delete_issues(hass: HomeAssistant, keep: set[str]) -> None:
     for domain, issue_id in list(ir.async_get(hass).issues):
@@ -381,15 +457,26 @@ async def async_setup_board_directory(
         persistence = _Persistence(Store(hass, STORAGE_VERSION, STORAGE_KEY))
         hass.data[_PERSISTENCE] = persistence
     async with persistence.lock:
-        durable: dict[str, Known] = {}
+        durable: dict[str, Known] | None
         try:
             durable = _known(await persistence.store.async_load())
         except Exception:  # noqa: BLE001 - a broken file must not stop discovery
-            _LOGGER.warning("Could not read what is known about the rack boards")
-        known = persistence.handed_over if persistence.handed_over is not None else durable
-        persistence.handed_over = None
+            _LOGGER.warning("Could not read what is known about the rack boards; retrying")
+            durable = None
+        handed, complete = persistence.handed_over, persistence.handed_over_complete
+        persistence.handed_over, persistence.handed_over_complete = None, False
+        if handed is not None and complete:
+            known = handed  # newest, and it already held every record
+            if durable is None:
+                durable = {}  # unreadable, but the handover is authoritative
+        elif durable is not None:
+            known = _reconcile(durable, handed or {})
+        else:
+            known = handed or {}
         tracker = BoardDirectory(hass, racks, persistence, known, durable)
         persistence.owner = tracker
+    if durable is None:
+        tracker.load_later()
     hass.data[_DATA] = tracker
     tracker.refresh()
 

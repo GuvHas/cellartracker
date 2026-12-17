@@ -153,11 +153,18 @@ class Directory:
     #: Reporting boards with no trusted placement: reserved at a board's
     #: maximum on their own, not through any rack's rows.
     unplaced: frozenset[str] = frozenset()
+    #: False while the stored records could not be read: a board that is
+    #: absent now may still exist, so nothing settles as legacy.
+    history_complete: bool = True
 
     @property
     def topology_complete(self) -> bool:
-        """Every board placed and every rack confirmed or legacy."""
-        return not self.unplaced and all(r.mode != "unknown" for r in self.racks.values())
+        """Records read, every board placed, every rack confirmed or legacy."""
+        return (
+            self.history_complete
+            and not self.unplaced
+            and all(r.mode != "unknown" for r in self.racks.values())
+        )
 
 
 def identity(device_id: str, connections: Iterable[tuple[str, str]]) -> str:
@@ -212,6 +219,21 @@ def _fits(report: Report, shapes: dict[str, RackShape]) -> bool:
     return shape is not None and (report.rack_rows, report.cols) == (shape.rows, shape.cols)
 
 
+def _placed(record: Known, shapes: dict[str, RackShape]) -> tuple[str | None, frozenset[int]]:
+    """The trusted placement, if the LED racks option still accepts it.
+
+    A placement in a rack that was renamed, removed or resized is kept in the
+    record (history, diagnostics) but places nothing: the board is unplaced,
+    held at a board's maximum on its own, until a fresh report places it.
+    """
+    shape = shapes.get(record.location) if record.location is not None else None
+    if shape is None or (record.rack_rows, record.cols) != (shape.rows, shape.cols):
+        return None, frozenset()
+    if not record.rows or max(record.rows) >= shape.rows:
+        return None, frozenset()
+    return record.location, record.rows
+
+
 def _trust(record: Known, report: Report) -> Known:
     where, first, count, rack_rows, cols = _placement(report)
     return replace(
@@ -240,7 +262,8 @@ def _status(
         # The freshness tracker vouches for this report: its placement is
         # the board's own now (a relocation commits here, atomically).
         record = _trust(record, fresh)
-    base = BoardStatus(board.key, board.name, "", capability, record.location, record.rows)
+    where, rows = _placed(record, shapes)
+    base = BoardStatus(board.key, board.name, "", capability, where, rows)
     if board.disabled:
         return replace(base, status="disabled"), record
     if board.ambiguous:
@@ -265,22 +288,15 @@ def _status(
 
 
 def _migrate(boards: list[Board], known: dict[str, Known]) -> dict[str, Known]:
-    """Move a record to the board's key when its device gained a MAC."""
+    """Move a ``device:<id>`` record to the board's ``mac:`` key when its
+    device gained a MAC. Only that promotion: a record under another MAC is
+    another physical board, kept (missing) until it is forgotten."""
     out = dict(known)
     present = {b.key for b in boards}
     for board in boards:
-        if board.key in out:
-            continue
-        old = next(
-            (
-                key
-                for key, record in out.items()
-                if key not in present
-                and (record.device_id == board.device_id or key == f"device:{board.device_id}")
-            ),
-            None,
-        )
-        if old is not None:
+        old = f"device:{board.device_id}"
+        promotable = board.key.startswith("mac:") and board.key not in out
+        if promotable and old in out and old not in present:
             out[board.key] = replace(out.pop(old), key=board.key)
     return out
 
@@ -292,19 +308,21 @@ def classify(
     fresh: Mapping[str, Report] | None = None,
     *,
     grace_over: bool = True,
+    history_complete: bool = True,
 ) -> Directory:
     """Every board's status, every rack's rows, the records, the issues.
 
     ``fresh`` holds, per board key, the newest report the boot-freshness
     tracker has established; only those move a trusted placement.
     ``grace_over`` false holds back the unplaced-board issues while Home
-    Assistant is still starting.
+    Assistant is still starting. ``history_complete`` false says the stored
+    records could not be read: no rack settles as legacy then.
     """
     shapes = {location_key(r.location): r for r in racks}
     fresh = fresh or {}
     boards = list(boards)
     known = _migrate(boards, known)
-    out = Directory()
+    out = Directory(history_complete=history_complete)
     present = set()
     for board in boards:
         present.add(board.key)
@@ -316,9 +334,8 @@ def classify(
             continue
         out.known[key] = record
         if record.capability == REPORTING:
-            out.boards[key] = BoardStatus(
-                key, record.name, "missing", REPORTING, record.location, record.rows
-            )
+            where, rows = _placed(record, shapes)
+            out.boards[key] = BoardStatus(key, record.name, "missing", REPORTING, where, rows)
     out.unplaced = frozenset(
         key
         for key, status in out.boards.items()
@@ -334,7 +351,7 @@ def _rack(where: str, shape: RackShape, out: Directory) -> RackStatus:
     members = [s for s in out.boards.values() if s.location == where]
     every_row = frozenset(range(shape.rows))
     if not members:
-        if out.unplaced:
+        if out.unplaced or not out.history_complete:
             # A reporting board not placed yet may be this rack's: unknown,
             # never legacy. Its current is the unplaced board's own maximum.
             return RackStatus(shape.location, "unknown", frozenset(), every_row, ())
@@ -400,21 +417,26 @@ def _board_issues(
         if kind is None:
             continue
         report = status.report
-        # The rack the report speaks of, else the one it is trusted to be in.
+        history = out.known.get(status.key)
+        # The rack the report speaks of, else the one it is (or was) trusted in.
         where = location_key(report.location) if report is not None else status.location
+        if where is None and history is not None:
+            where = history.location
         shape = shapes.get(where) if where is not None else None
         if report is not None:
             location = report.location
         elif shape is not None:
             location = shape.location
         else:
-            location = status.location or UNKNOWN
+            location = where or UNKNOWN
         issues[f"{kind}_{status.key}"] = {
             "name": status.name,
             "location": location,
             "shape": f"{report.rack_rows} x {report.cols}" if report else UNKNOWN,
             "expected": f"{shape.rows} x {shape.cols}" if shape else UNKNOWN,
             "reason": status.reason or UNKNOWN,
-            "rows": row_ranges(status.rows) if status.rows else UNKNOWN,
+            "rows": row_ranges(rows)
+            if (rows := status.rows or (history.rows if history else ()))
+            else UNKNOWN,
         }
     return issues
