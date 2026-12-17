@@ -17,6 +17,7 @@ controllers against the board model.
 from __future__ import annotations
 
 import random
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -31,6 +32,7 @@ from cellar_tracker.board_protocol import (
     Expected,
     Levels,
     Locate,
+    Manual,
     NotOwned,
     Open,
     Paint,
@@ -405,6 +407,78 @@ def test_while_contested_reopening_backs_off_further_and_stays_bounded():
     assert 1 <= len(sends) <= 3 * (3600 / CONTEST_BACKOFF_MAX + 3)
 
 
+def _taken_and_retaken(tracker, b, now):
+    """Another controller takes the board at once; this run retakes it as
+    soon as its open is due. Returns the delay before its open and the time."""
+    _steal(b, 5000 + int(now))
+    assert tracker.observe("rack2", report(b), now) == "lost"
+    due = now
+    while not tracker.opens_due("rack2", due):
+        due += 1
+    delay = due - now
+    _, nonce = tracker.opening("rack2")[:2]
+    b.accept(Open(BOOT, nonce))
+    assert tracker.observe("rack2", report(b), due) == "owned"
+    return delay, due
+
+
+def test_the_contention_back_off_grows_across_successful_takeovers():
+    """Review of aea3fa5: two responsive controllers taking a board from each
+    other. The back-off belongs to the board, not to one opening attempt."""
+    b = board()
+    tracker = SessionTracker()
+    own(tracker, b)
+    now, delays = 0.0, []
+    for _ in range(8):
+        delay, now = _taken_and_retaken(tracker, b, now)
+        delays.append(delay)
+    assert delays == [0, 0, 60, 120, 240, 480, 900, 900]
+
+
+def test_the_back_off_starts_again_only_after_ten_quiet_minutes_holding_the_board():
+    b = board()
+    tracker = SessionTracker()
+    own(tracker, b)
+    now = 0.0
+    for _ in range(5):
+        _, now = _taken_and_retaken(tracker, b, now)
+    assert tracker.contested("rack2", now + 599)
+    now += 600
+    assert not tracker.contested("rack2", now)
+    delays = []
+    for _ in range(3):
+        delay, now = _taken_and_retaken(tracker, b, now)
+        delays.append(delay)
+    assert delays == [0, 0, 60], "a fresh contest starts over"
+
+
+def test_two_responsive_controllers_trade_a_board_a_few_times_an_hour_at_most():
+    """Reliable, immediate delivery for one simulated hour: each controller
+    opens as soon as it is due and sees every report."""
+    b = board()
+    a, c = SessionTracker(), SessionTracker()
+    for t in (a, c):
+        t.established("rack2", report(b), 0.0)
+    changes, last_owner, now, both_contested = 0, None, 0.0, False
+    while now < 3600:
+        for t in (a, c):
+            for boot, nonce in t.opens_due("rack2", now):
+                b.accept(Open(boot, nonce))
+                for watcher in (a, c):
+                    watcher.observe("rack2", report(b), now)
+        owner = "a" if a.owned("rack2") else "c" if c.owned("rack2") else None
+        if owner and owner != last_owner:
+            changes, last_owner = changes + 1, owner
+        assert not (a.owned("rack2") and c.owned("rack2"))
+        both_contested |= a.contested("rack2", now) and c.contested("rack2", now)
+        now += 1
+    assert both_contested
+    assert changes <= 12, f"{changes} takeovers in an hour"
+    # The waits reached the cap: a holder keeps the board 15 minutes, and its
+    # own contest clears after 10 of them (the rule), the other's does not.
+    assert 900 in (a._contest_delay.get("rack2"), c._contest_delay.get("rack2"))
+
+
 def test_contention_clears_after_a_quiet_spell_holding_the_session():
     b = board()
     tracker = SessionTracker()
@@ -421,6 +495,24 @@ def test_contention_clears_after_a_quiet_spell_holding_the_session():
             tracker.observe("rack2", report(b), now)
     assert tracker.contested("rack2", now)
     assert not tracker.contested("rack2", now + 700)
+
+
+def test_two_live_controllers_with_the_same_nonce_both_claim_the_session():
+    """The limit of the design (review of aea3fa5, P3): two live controllers
+    that draw the same nonce with the same baseline both own the session one
+    of their opens made, and number the same identities. A second live
+    controller is unsupported (single-controller assumption, 5.2); with
+    independent random 31-bit nonces this needs a 1 in 2^31 draw at the same
+    moment, and sessions are not claimed to exclude it."""
+    b = board()
+    a, c = SessionTracker(Nonces(4242)), SessionTracker(Nonces(4242))
+    for t in (a, c):
+        t.established("rack2", report(b), 0.0)
+        t.opens_due("rack2", 0.0)
+    b.accept(Open(BOOT, 4242))  # one of the two opens arrives
+    assert a.observe("rack2", report(b), 1.0) == "owned"
+    assert c.observe("rack2", report(b), 1.0) == "owned"
+    assert a.take("rack2", "p") == c.take("rack2", "p") == (BOOT, 1, 1)
 
 
 # --- randomized: restarts, late messages, collisions, two controllers -------------------
@@ -441,19 +533,22 @@ class Network:
     """Commands and reports in flight: delayed, reordered, lost, duplicated.
     A stopped run's commands may still arrive (no assumption that they don't)."""
 
-    def __init__(self, seed, controllers=1, collide=False):
+    def __init__(self, seed, controllers=1, collide=False, restarts=0.02, reboots=0.01):
         self.rng = random.Random(seed)
         self.now = 0.0
         self.board = board()
         self.runs: list[Run] = []
         self.collide = collide
         self.controllers = controllers
+        self.restarts = restarts  # chance per step that a run stops and a new one starts
+        self.reboots = reboots  # chance per step that the board restarts
         self.commands: list[tuple[int, object]] = []
         self.inbox: dict[int, list] = {}
         self.sent: dict[tuple, object] = {}  # (boot, session, channel, n) -> content
         self.opened_by: dict[tuple[int, int], int] = {}  # (boot, session) -> run id
         self.contested_seen = False
         self.stopped_refused = 0  # a stopped run's late commands the board refused
+        self.verdicts: Counter = Counter()  # (command kind, verdict) delivered
         for _ in range(controllers):
             self.start_run()
 
@@ -495,14 +590,22 @@ class Network:
         if isinstance(command, Open):
             if verdict == Verdict.APPLIED:
                 self.opened_by[(self.board.boot, self.board.session)] = (rid, command.nonce)
-        elif not isinstance(command, Probe) and verdict == Verdict.REFUSED:
-            self.stopped_refused += not self.runs[rid].alive
         elif not isinstance(command, Probe):
-            # Taken: only ever in the board's current session, one the sender
-            # itself claimed, and opened by that sender's own open.
             key = (command.boot, command.session)
-            assert key == before
-            assert key in self.runs[rid].claimed, f"run {rid} never owned {key}"
+            kind = type(command).__name__
+            if verdict == Verdict.REFUSED:
+                # The harness only builds valid commands: a refusal must be
+                # for the boot or session, never for the content.
+                assert key != before, f"{command} refused in its own session"
+                cause = "stopped" if not self.runs[rid].alive else "live"
+                self.verdicts[(kind, f"refused-{cause}")] += 1
+                self.stopped_refused += cause == "stopped"
+            else:
+                # Taken: only ever in the board's current session, one the
+                # sender itself claimed.
+                assert key == before
+                assert key in self.runs[rid].claimed, f"run {rid} never owned {key}"
+                self.verdicts[(kind, verdict.value)] += 1
         self.publish()
 
     def deliver_report(self, run: Run):
@@ -526,6 +629,9 @@ class Network:
                 opener, nonce = self.opened_by[owned]
                 assert nonce in run.sessions._ours["rack2"]
                 assert opener == run.rid or not self.runs[opener].alive, (owned, opener)
+                # Exclusive while the live runs' nonces differ, as random
+                # 31-bit nonces do here; two live controllers drawing the
+                # same one is unsupported (see the deterministic test).
                 for other in self.runs:
                     assert other is run or owned not in other.claimed
                 run.claimed.add(owned)
@@ -536,21 +642,32 @@ class Network:
         for boot, nonce in run.sessions.opens_due("rack2", self.now):
             self.commands.append((run.rid, Open(boot, nonce)))
         if run.sessions.owned("rack2") and self.rng.random() < 0.5:
-            channel = self.rng.choice("pl")
-            boot, session, n = run.sessions.take("rack2", channel)
-            if channel == "p":
-                grid = self.rng.choice([GRID, DARK])
-                command = Paint(boot, n, 0, grid, True, L50, session=session)
-                content = grid
-                self.commands.append((run.rid, replace(command, lseq=0)))
+            rng = self.rng
+            kind = rng.choice(["paint", "paint", "locate", "levels", "manual"])
+            channels = {"paint": "pl", "locate": "pl", "levels": "l", "manual": "p"}[kind]
+            numbers = {}
+            for channel in channels:
+                boot, session, numbers[channel] = run.sessions.take("rack2", channel)
+            grid = rng.choice([GRID, DARK])
+            levels = rng.choice([L50, L100])
+            p, lv = numbers.get("p", 0), numbers.get("l", 0)
+            if kind == "paint":
+                command = Paint(boot, p, lv, grid, rng.random() < 0.7, levels, session=session)
+            elif kind == "locate":
+                bin_id = rng.choice(["A1", "C5", "g7"])
+                seconds = rng.choice([0, 5, 120])
+                command = Locate(
+                    boot, p, lv, grid, bin_id, (0, 0, 0), seconds, levels, session=session
+                )
+            elif kind == "levels":
+                command = SetLevels(boot, lv, levels, session=session)
             else:
-                levels = self.rng.choice([L50, L100])
-                command = SetLevels(boot, n, levels, session=session)
-                content = levels
-                self.commands.append((run.rid, command))
-            key = (boot, session, channel, n)
-            assert key not in self.sent, f"{key} numbered twice"
-            self.sent[key] = content
+                command = Manual(boot, p, rng.random() < 0.5, session=session)
+            self.commands.append((run.rid, command))
+            for channel, n in numbers.items():
+                key = (boot, session, channel, n)
+                assert key not in self.sent, f"{key} numbered twice"
+                self.sent[key] = command
         self.contested_seen |= run.sessions.contested("rack2", self.now)
 
     def step(self):
@@ -562,13 +679,15 @@ class Network:
         elif roll < 0.4 and self.commands:
             self.commands.pop(rng.randrange(len(self.commands)))  # lost
         elif roll < 0.42:
-            # Home Assistant restarts: the old run stops, its messages stay.
-            victim = rng.choice(self.live())
-            victim.alive = False
-            self.start_run()
+            if rng.random() < self.restarts / 0.02:
+                # Home Assistant restarts: the old run stops, its messages stay.
+                victim = rng.choice(self.live())
+                victim.alive = False
+                self.start_run()
         elif roll < 0.43:
-            self.board.reboot(rng.getrandbits(32) | 1)
-            self.publish()
+            if rng.random() < self.reboots / 0.01:
+                self.board.reboot(rng.getrandbits(32) | 1)
+                self.publish()
         elif roll < 0.45:
             self.board.tick(rng.choice([1, 30, 200]))
             if self.board.reports:
@@ -596,19 +715,25 @@ def test_deliberate_nonce_collisions_never_claim_another_runs_session(seed):
 
 @pytest.mark.parametrize("seed", range(10))
 def test_two_live_controllers_are_safe_and_detected(seed):
-    net = Network(2000 + seed, controllers=2)
+    net = Network(2000 + seed, controllers=2, restarts=0.0005, reboots=0.0005)
     for _ in range(3000):
         net.step()
     assert net.contested_seen, "two controllers taking one board must show"
 
 
 def test_the_randomized_runs_reach_what_they_claim_to_test():
-    claims = refused = 0
+    """Every kind of command is applied, taken again (idempotent), overtaken
+    (ignored) and refused for a gone session, from live and stopped runs."""
+    claims, verdicts = 0, Counter()
     for seed in range(30):
         net = Network(seed)
         for _ in range(1500):
             net.step()
         claims += sum(len(r.claimed) for r in net.runs)
-        refused += net.stopped_refused
+        verdicts += net.verdicts
     assert claims > 300
-    assert refused > 50, "late commands of stopped runs must actually arrive"
+    for kind in ("Paint", "Locate", "SetLevels", "Manual"):
+        for verdict in ("applied", "idempotent", "refused-live", "refused-stopped"):
+            assert verdicts[(kind, verdict)] > 5, (kind, verdict, verdicts)
+    for kind in ("Paint", "Locate", "SetLevels", "Manual"):
+        assert verdicts[(kind, "ignored")] > 5, (kind, verdicts)

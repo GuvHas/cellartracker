@@ -341,6 +341,14 @@ cannot go back.
   current run's outstanding open, the current run may own the session that
   late open made. Nobody else can hold it: the stopped run never learned its
   number. Nonces only tell live controllers apart.
+* **Not covered: two live controllers drawing the same nonce.** If two Home
+  Assistant instances are running at once and both have an open outstanding
+  with the same nonce and baseline, both own the session one of those opens
+  made and number the same identities. This is outside the single-controller
+  assumption below, and with independent random 31-bit nonces it needs a
+  1 in 2^31 draw at the same moment; sessions do not claim mutual exclusion
+  between live controllers, only that no stopped or earlier run's command
+  can land.
 * Nothing about sessions or numbers is stored, so a restored backup has
   nothing to bring back.
 
@@ -368,9 +376,11 @@ once per session. One event is expected after a restart (the stopped run's
 late open). **Three within 10 minutes** make the board **contested**:
 
 * Repairs raises `board_session_contested_<board>`, naming the board;
-* opens wait at least 60 s, and the back-off doubles to 15 minutes, so two
-  controllers take a board from each other a few times an hour at most,
-  never in a loop;
+* each takeover makes the next wait longer: 60 s, then 120, 240, 480 and
+  900 s (15 minutes, the cap). The wait belongs to the board, not to one
+  open: it keeps growing across takeovers that succeed and starts over only
+  when the contest clears, so two responsive controllers trade a board a
+  handful of times an hour at most, never in a loop;
 * the board's reservation stays at its maximum whenever no session is
   owned, and the power controller admits no increase for any board while
   any board is contested (decreases, all dark included, still go);

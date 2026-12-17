@@ -758,8 +758,9 @@ OPEN_BACKOFF_MAX = 60.0
 #: Contention: this many sessions opened by someone else within the window
 #: make a board contested; it stays contested until this run has held a
 #: session for CONTEST_CLEAR seconds with no further one. While contested,
-#: the back-off starts and ends higher, so two controllers never take a
-#: board from each other more than a few times an hour.
+#: each takeover makes this run wait longer before taking the board back
+#: (60 s doubling to 15 min, kept per board across takeovers that succeed),
+#: so two controllers trade a board a handful of times an hour at most.
 CONTEST_EVENTS = 3
 CONTEST_WINDOW = 600.0
 CONTEST_CLEAR = 600.0
@@ -825,6 +826,11 @@ class SessionTracker:
         self._contested: dict[str, bool] = {}
         self._last_event: dict[str, float] = {}
         self._seen_foreign: dict[str, deque[tuple[int, int]]] = {}
+        #: The wait before this run takes a contested board again. It belongs
+        #: to the board, not to one opening: it keeps doubling across
+        #: takeovers that succeed (60 s to 15 min) and starts over only once
+        #: the contest clears after ten quiet minutes holding the board.
+        self._contest_delay: dict[str, float] = {}
         self._nonce = nonce or (lambda: secrets.randbelow(MAX_SEQ) + 1)
 
     # -- state
@@ -869,13 +875,19 @@ class SessionTracker:
                 return value
 
     def _start_opening(self, board: str, st: _BoardSession, now: float) -> None:
-        contested = self.contested(board, now)
-        first = CONTEST_BACKOFF_FIRST if contested else OPEN_BACKOFF_FIRST
-        # Contested: wait a back-off before taking the board again.
-        start = now + first if contested else now
-        st.opening = _Opening(self._fresh_nonce(board), st.highest_session, start, 0, first)
+        start, backoff = now, OPEN_BACKOFF_FIRST
+        if self.contested(board, now):
+            delay = self._next_contest_delay(board)
+            start, backoff = now + delay, delay
+        st.opening = _Opening(self._fresh_nonce(board), st.highest_session, start, 0, backoff)
         st.owned = None
         st.next_p = st.next_l = 1
+
+    def _next_contest_delay(self, board: str) -> float:
+        """The wait before the next takeover of a contested board; doubles."""
+        delay = self._contest_delay.get(board, CONTEST_BACKOFF_FIRST)
+        self._contest_delay[board] = min(delay * 2, CONTEST_BACKOFF_MAX)
+        return delay
 
     def opens_due(self, board: str, now: float) -> list[tuple[int, int]]:
         """The open_v2 calls to send now, (boot, nonce) each; records them."""
@@ -944,10 +956,11 @@ class SessionTracker:
         self._update_contest(board, now)
         st = self._boards.get(board)
         if self._contested.get(board) and st is not None and st.opening is not None:
-            # Contested while opening: the next attempt waits the longer back-off.
+            # Taken while opening: the next attempt waits the board's back-off.
             op = st.opening
-            op.next_at = max(op.next_at, now + CONTEST_BACKOFF_FIRST)
-            op.backoff = max(op.backoff, CONTEST_BACKOFF_FIRST)
+            delay = self._next_contest_delay(board)
+            op.next_at = max(op.next_at, now + delay)
+            op.backoff = max(op.backoff, delay)
 
     def _update_contest(self, board: str, now: float) -> None:
         events = self._events.get(board)
@@ -964,6 +977,7 @@ class SessionTracker:
             held = st is not None and st.owned is not None and now - st.owned_since >= CONTEST_CLEAR
             if quiet and held:
                 self._contested[board] = False
+                self._contest_delay.pop(board, None)
 
     # -- numbers
 
