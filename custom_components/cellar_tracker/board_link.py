@@ -61,7 +61,7 @@ from .board_directory import SIGNAL_BOARDS, async_board_report_fresh, directory_
 from .board_dispatch import BoardDispatch, legacy_call, node_name
 from .board_power import BoardPower, BoardSpec, Want
 from .board_protocol import Command, Legacy, Open, Probe
-from .board_report import ReportError, parse_report
+from .board_report import Report, ReportError, parse_report
 from .board_sessions import BoardSessions
 from .board_topology import LEGACY, REPORTING, Directory
 from .const import (
@@ -658,6 +658,10 @@ class BoardLink:
         if found != self._snapshot:
             self._snapshot = found
             async_dispatcher_send(self.hass, SIGNAL_BOARD_HEALTH)
+
+    def report(self, key: str) -> Report | None:
+        """A board's newest established report, if any."""
+        return self.ctrl.reports.current(key)
 
     def snapshot(self) -> dict[str, Any]:
         """The inventory as last published (see ``inventory``)."""

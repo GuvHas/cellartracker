@@ -22,6 +22,8 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
+from .board_link import board_link
+from .board_report import Report
 from .cellar_data import CellarTrackerConfigEntry
 from .const import CONF_RACKS
 
@@ -124,4 +126,134 @@ async def async_get_config_entry_diagnostics(
             if bottles
             else None
         ),
+        # What each LED board confirmed and why not (docs/board-protocol.md 8.7).
+        "boards": board_diagnostics(hass),
+    }
+
+
+# --- LED boards (docs/board-protocol.md 8.7 section 4)
+#
+# An allowlist too. Rack names are the user's CellarTracker Locations and a
+# board's key is its MAC, so both are replaced by aliases (rack_1, board_1)
+# consistent within one download; device names, ids and entity ids are never
+# copied. Reports are decoded field by field, without the Location.
+
+#: The inventory fields a board keeps (all enums, numbers or timestamps).
+BOARD_FIELDS = (
+    "firmware",
+    "status",
+    "suspect",
+    "rows",
+    "held_outside",
+    "delivery",
+    "pending_reason",
+    "reserved_a",
+    "behind",
+    "boot",
+    "session",
+    "outstanding",
+    "confirmed_picture",
+    "confirmed_levels",
+    "failing_since",
+    "last_report_at",
+    "last_confirmed_at",
+    "last_failure_at",
+    "last_failure_reason",
+    "last_confirmation_ms",
+    "slowest_confirmation_ms",
+    "slow_confirmations",
+    "sent",
+    "retried",
+    "failed",
+    "timed_out",
+    "dropped",
+    "outside_actions",
+)
+
+#: What a rack of older boards keeps (one delivery per rack).
+OLDER_RACK_FIELDS = (
+    "delivery",
+    "pending_reason",
+    "reserved_a",
+    "awaiting_since",
+    "last_send",
+    "last_confirmed",
+    "last_confirmed_at",
+    "next_resend_at",
+    "manual_delivery",
+    "sent",
+)
+
+#: A report's decoded fields; never ``location``, nor the probe and session
+#: nonces (meaningless outside the run).
+REPORT_FIELDS = (
+    "first_row",
+    "row_count",
+    "rack_rows",
+    "cols",
+    "boot",
+    "counter",
+    "pseq",
+    "lseq",
+    "level",
+    "locate",
+    "ambient",
+    "manual",
+    "legacy",
+    "refused",
+    "session",
+    "strand_ma",
+    "din_column",
+)
+
+
+def _report(report: Report | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    decoded: dict[str, Any] = {name: getattr(report, name) for name in REPORT_FIELDS}
+    decoded["ambient"] = list(report.ambient)
+    decoded["picture"] = f"{report.picture:08x}"
+    return decoded
+
+
+def board_diagnostics(hass: HomeAssistant) -> dict[str, Any] | None:
+    """The boards section: every board the directory knows, each rack's
+    uncovered rows and the estimate's parts, under aliases. None without
+    LED boards set up."""
+    link = board_link(hass)
+    if link is None:
+        return None
+    inventory = link.snapshot()
+    racks: dict[str, str] = {
+        rack["location"]: f"rack_{n}" for n, rack in enumerate(inventory["racks"], 1)
+    }
+    boards = []
+    for n, board in enumerate(inventory["boards"], 1):
+        entry: dict[str, Any] = {"board": f"board_{n}", "rack": racks.get(board["rack"])}
+        entry.update({name: board[name] for name in BOARD_FIELDS if name in board})
+        entry["report"] = None if board["older"] else _report(link.report(board["key"]))
+        boards.append(entry)
+    rack_list = []
+    for rack in inventory["racks"]:
+        older = rack["older"]
+        rack_list.append(
+            {
+                "rack": racks[rack["location"]],
+                "driver": rack["driver"],
+                "uncovered_rows": rack["uncovered_rows"],
+                "uncovered_a": rack["uncovered_a"],
+                "older": None
+                if older is None
+                else {name: older[name] for name in OLDER_RACK_FIELDS if name in older},
+            }
+        )
+    return {
+        "boards": boards,
+        "racks": rack_list,
+        "reserved_a": inventory["reserved_a"],
+        "external_a": inventory["external_a"],
+        "uncertain_racks": sorted(
+            racks.get(loc, "rack_unknown") for loc in inventory["uncertain_racks"]
+        ),
+        "budget_a": inventory["budget_a"],
     }
