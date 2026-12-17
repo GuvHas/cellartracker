@@ -64,7 +64,13 @@ from .board_protocol import Command, Legacy, Open, Probe
 from .board_report import ReportError, parse_report
 from .board_sessions import BoardSessions
 from .board_topology import LEGACY, REPORTING, Directory
-from .const import DOMAIN, EVENT_RACK_SEND, EVENT_RACK_SENT, SIGNAL_BOARD_LINK
+from .const import (
+    DOMAIN,
+    EVENT_RACK_SEND,
+    EVENT_RACK_SENT,
+    SIGNAL_BOARD_HEALTH,
+    SIGNAL_BOARD_LINK,
+)
 from .paint_blueprint import LEARN_MORE_URL, PaintBlueprintCheck
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
 from .rack_lights import SIGNAL_RACK_LIGHTS
@@ -97,6 +103,9 @@ OUTSIDE_QUIET = 600.0
 BLUEPRINT_CHECK_TICKS = 3600
 ISSUE_UNCONFIRMED = "rack_sends_unconfirmed"
 ISSUE_OUTSIDE = "board_outside_actions"
+#: 0.0.48 boards failing to confirm for a minute, counted from the original
+#: failure (docs 8.7 section 3).
+ISSUE_BOARD_UNCONFIRMED = "board_unconfirmed"
 
 #: Who sends to a rack (BoardLink.driver).
 DRIVER_BOARDS = "boards"
@@ -285,6 +294,7 @@ class BoardLink:
         self._raised: dict[str, str] = {}
         #: The estimate the rack current sensor last showed (docs 8.6).
         self._estimated: tuple[Any, ...] | None = None
+        self._snapshot: dict[str, Any] | None = None
         self._accounting = Accounting([], 0.0)
         #: The controller's clock as wall time, fixed once so a timestamp
         #: never moves while nothing happens (docs 8.7).
@@ -371,6 +381,7 @@ class BoardLink:
         # Ownership, topology or the external reservation may have changed:
         # the racks are worked out again and the grid sensors say who sends.
         async_dispatcher_send(self.hass, SIGNAL_BOARD_LINK)
+        self._health_changed()
 
     # --- older firmware: availability
 
@@ -543,16 +554,24 @@ class BoardLink:
         now = self._clock() if now is None else now
         waiting: list[str] = []
         outside: list[str] = []
+        failing: list[str] = []
         for key in self.ctrl.board_keys():
             spec = self.ctrl.spec(key)
             since = self.ctrl.awaiting(key)
             if spec.legacy and since is not None and now - since >= UNCONFIRMED_ISSUE_AFTER:
                 waiting.append(spec.rack.location)
+            if not spec.legacy:
+                # Only a genuine delivery or communication failure has a
+                # failing_since; a power or contention wait never does.
+                failed = self.ctrl.health(key, now)["failing_since"]
+                if failed is not None and now - failed >= UNCONFIRMED_ISSUE_AFTER:
+                    failing.append(self._board_name(key))
             seen = self.ctrl.outside_at(key)
             if not spec.legacy and seen is not None and now - seen < OUTSIDE_QUIET:
                 outside.append(self._board_name(key))
         self._issue(ISSUE_UNCONFIRMED, "racks", sorted(set(waiting)))
         self._issue(ISSUE_OUTSIDE, "boards", sorted(outside))
+        self._issue(ISSUE_BOARD_UNCONFIRMED, "boards", sorted(failing))
 
     def _board_name(self, key: str) -> str:
         tracker = directory_tracker(self.hass)
@@ -629,6 +648,22 @@ class BoardLink:
         if shown != self._estimated:
             self._estimated = shown
             async_dispatcher_send(self.hass, SIGNAL_RACK_LIGHTS)
+        self._health_changed()
+
+    def _health_changed(self) -> None:
+        """Tell the delivery sensors, Repairs and the lighting API when the
+        inventory moved. It holds timestamps, never elapsed time, so healthy
+        idle boards change nothing (docs 8.7)."""
+        found = self.inventory()
+        if found != self._snapshot:
+            self._snapshot = found
+            async_dispatcher_send(self.hass, SIGNAL_BOARD_HEALTH)
+
+    def snapshot(self) -> dict[str, Any]:
+        """The inventory as last published (see ``inventory``)."""
+        if self._snapshot is None:
+            self._snapshot = self.inventory()
+        return self._snapshot
 
     # --- diagnostics (docs 8.7)
 

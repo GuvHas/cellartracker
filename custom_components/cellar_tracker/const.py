@@ -169,3 +169,6 @@ FIRMWARE_VERSION = "0.0.47"
 #: each rack, the board specs or the external reservation may have changed.
 #: rack_power rebalances and the grid sensors republish their driver.
 SIGNAL_BOARD_LINK = f"{DOMAIN}_board_link"
+# The link's diagnostic inventory changed (docs 8.7): delivery sensors,
+# Repairs and the lighting API read it again.
+SIGNAL_BOARD_HEALTH = f"{DOMAIN}_board_health"

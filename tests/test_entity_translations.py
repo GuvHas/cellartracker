@@ -52,6 +52,10 @@ EXPECTED_KEYS = {
     "rack_lighting",
     # Once for every rack together; tests/test_rack_power.py covers it.
     "rack_current",
+    # One per 0.0.48 board and per rack of older boards, added as the board
+    # directory finds them; tests/test_board_delivery.py covers them.
+    "board_delivery",
+    "rack_delivery",
 }
 
 

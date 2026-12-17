@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal
 
@@ -13,19 +14,30 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.device_registry import (
+    CONNECTION_NETWORK_MAC,
+    DeviceEntryType,
+    DeviceInfo,
+)
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from .board_link import board_link
 from .cellar_data import CellarData, CellarTrackerConfigEntry, RackState, WineCellarData
-from .const import CONF_CURRENCY, DEFAULT_CURRENCY, DOMAIN, normalize_currency
+from .const import (
+    CONF_CURRENCY,
+    DEFAULT_CURRENCY,
+    DOMAIN,
+    SIGNAL_BOARD_HEALTH,
+    normalize_currency,
+)
 from .rack_lights import SIGNAL_RACK_LIGHTS, locator, rack_attributes
 from .rack_power import estimate
 from .rack_status import LIGHTING_STATES, lighting_status
-from .racks import Rack
+from .racks import Rack, location_key
 
 # One typed place for what five constructors used to spell out. The key is
 # also the translation key and the unique-id suffix, so nothing can drift
@@ -168,6 +180,10 @@ async def async_setup_entry(
         sensors.append(RackCurrentSensor(coordinator, device_info, entry.entry_id))
 
     async_add_entities(sensors)
+    # A Delivery sensor per board as the board directory finds them (docs 8.7).
+    entry.async_on_unload(
+        async_track_board_delivery(hass, entry.entry_id, device_info, async_add_entities)
+    )
 
 
 class TotalBottlesSensor(CoordinatorEntity[WineCellarData], SensorEntity):
@@ -599,3 +615,147 @@ class RackCurrentSensor(CoordinatorEntity[WineCellarData], SensorEntity):
             "uncertain_racks": shown["uncertain_racks"],
             "unseen_a": shown["unseen_a"],
         }
+
+
+# --- board delivery (docs/board-protocol.md 8.7)
+
+#: A board's delivery as the controller decides it (board_power.delivery).
+DELIVERY_STATES = ["confirmed", "pending", "unknown", "unconfirmed", "offline"]
+
+#: Inventory fields that are the sensor's identity or state, not attributes.
+_NOT_ATTRIBUTES = frozenset({"key", "name", "delivery", "older"})
+
+
+def _delivery_uid(entry_id: str, key: str) -> str:
+    return f"{entry_id}_delivery_" + "".join(c if c.isalnum() else "_" for c in key)
+
+
+def _board_view(inventory: dict[str, Any], key: str) -> tuple[Any, ...] | None:
+    """(state, attributes) of a board or a rack of older boards, None when
+    the inventory no longer lists it."""
+    if key.startswith("rack:"):
+        for rack in inventory["racks"]:
+            older = rack["older"]
+            if older is not None and f"rack:{location_key(rack['location'])}" == key:
+                attrs = {k: v for k, v in older.items() if k != "delivery"}
+                attrs["driver"] = rack["driver"]
+                return older["delivery"], attrs
+        return None
+    for board in inventory["boards"]:
+        if board["key"] == key and not board["older"]:
+            attrs = {k: v for k, v in board.items() if k not in _NOT_ATTRIBUTES}
+            return board["delivery"], attrs
+    return None
+
+
+def _delivery_keys(inventory: dict[str, Any]) -> list[tuple[str, str | None]]:
+    """(key, location) of every sensor the inventory calls for: one per
+    0.0.48 board (location None), one per rack driven by older boards."""
+    found: list[tuple[str, str | None]] = [
+        (board["key"], None)
+        for board in inventory["boards"]
+        if not board["older"] and board["key"].startswith("mac:")
+    ]
+    found += [
+        (f"rack:{location_key(rack['location'])}", rack["location"])
+        for rack in inventory["racks"]
+        if rack["older"] is not None
+    ]
+    return found
+
+
+@callback
+def async_track_board_delivery(
+    hass: HomeAssistant,
+    entry_id: str,
+    device_info: DeviceInfo,
+    async_add_entities: Callable[[list[SensorEntity]], Any],
+) -> Callable[[], None]:
+    """Add a Delivery sensor for every board and older rack the link lists,
+    now and whenever a new one appears; each is added once per setup.
+    Returns what undoes the tracking (the entry unloads it)."""
+    added: set[str] = set()
+
+    @callback
+    def _add_new() -> None:
+        link = board_link(hass)
+        if link is None:
+            return
+        new: list[SensorEntity] = []
+        for key, location in _delivery_keys(link.snapshot()):
+            if key in added:
+                continue
+            added.add(key)
+            if location is None:
+                info = DeviceInfo(connections={(CONNECTION_NETWORK_MAC, key.removeprefix("mac:"))})
+            else:
+                info = device_info
+            new.append(BoardDeliverySensor(entry_id, key, info, location))
+        if new:
+            async_add_entities(new)
+
+    _add_new()
+    return async_dispatcher_connect(hass, SIGNAL_BOARD_HEALTH, _add_new)
+
+
+class BoardDeliverySensor(SensorEntity):
+    """Whether a board shows what it was asked to, confirmed by its own
+    report: one per 0.0.48 board on its ESPHome device, one per rack of
+    older boards on the integration's device (docs 8.7). It writes only when
+    its own part of the inventory changes; times are timestamps."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = DELIVERY_STATES
+
+    def __init__(
+        self, entry_id: str, key: str, device_info: DeviceInfo, location: str | None
+    ) -> None:
+        self._key = key
+        self._attr_unique_id = _delivery_uid(entry_id, key)
+        self._attr_device_info = device_info
+        if location is None:
+            self._attr_translation_key = "board_delivery"
+            self._attr_icon = "mdi:check-network-outline"
+        else:
+            self._attr_translation_key = "rack_delivery"
+            self._attr_translation_placeholders = {"location": location}
+            self._attr_icon = "mdi:help-network-outline"
+        self._shown: tuple[Any, ...] | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._shown = self._view()
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_BOARD_HEALTH, self._changed)
+        )
+
+    def _view(self) -> tuple[Any, ...] | None:
+        hass: HomeAssistant | None = self.hass
+        link = board_link(hass) if hass is not None else None
+        return None if link is None else _board_view(link.snapshot(), self._key)
+
+    @callback
+    def _changed(self) -> None:
+        view = self._view()
+        if view != self._shown:
+            self._shown = view
+            self.async_write_ha_state()
+
+    @property
+    def device_info(self) -> DeviceInfo | None:
+        return self._attr_device_info
+
+    @property
+    def available(self) -> bool:
+        return self._shown is not None
+
+    @property
+    def native_value(self) -> str | None:
+        return None if self._shown is None else self._shown[0]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {} if self._shown is None else dict(self._shown[1])

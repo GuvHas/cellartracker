@@ -401,6 +401,7 @@ def _device_registry(hass):
 
 _module(
     "homeassistant.helpers.device_registry",
+    CONNECTION_NETWORK_MAC="mac",
     DeviceEntryType=DeviceEntryType,
     DeviceInfo=DeviceInfo,
     EVENT_DEVICE_REGISTRY_UPDATED="device_registry_updated",

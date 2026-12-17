@@ -177,6 +177,157 @@
             "name": "Reserved for boards not seen"
           }
         }
+      },
+      "board_delivery": {
+        "name": "Delivery",
+        "state": {
+          "confirmed": "Confirmed",
+          "pending": "Pending",
+          "unknown": "Unknown",
+          "unconfirmed": "Unconfirmed",
+          "offline": "Offline"
+        },
+        "state_attributes": {
+          "pending_reason": {
+            "name": "Pending reason",
+            "state": {
+              "awaiting_report": "Waiting for the board's report",
+              "dispatch_failed": "Call to the board failed",
+              "awaiting_session": "Connecting to the board",
+              "power_budget": "Waiting for power",
+              "contested": "Another controller is sending",
+              "topology_incomplete": "Placement not confirmed",
+              "awaiting_request": "Nothing asked yet",
+              "outside_action": "Painted from outside",
+              "awaiting_confirmation": "Waiting for the paint automation"
+            }
+          },
+          "rack": {
+            "name": "Rack"
+          },
+          "rows": {
+            "name": "Rows"
+          },
+          "firmware": {
+            "name": "Firmware"
+          },
+          "status": {
+            "name": "Directory status"
+          },
+          "reserved_a": {
+            "name": "Reserved current"
+          },
+          "behind": {
+            "name": "Behind"
+          },
+          "confirmed_picture": {
+            "name": "Confirmed picture"
+          },
+          "confirmed_levels": {
+            "name": "Confirmed levels"
+          },
+          "last_report_at": {
+            "name": "Last report"
+          },
+          "last_confirmed_at": {
+            "name": "Last confirmed"
+          },
+          "failing_since": {
+            "name": "Failing since"
+          },
+          "last_failure_at": {
+            "name": "Last failure"
+          },
+          "last_failure_reason": {
+            "name": "Last failure reason"
+          },
+          "last_confirmation_ms": {
+            "name": "Last confirmation time"
+          },
+          "slowest_confirmation_ms": {
+            "name": "Slowest confirmation time"
+          },
+          "slow_confirmations": {
+            "name": "Slow confirmations"
+          },
+          "sent": {
+            "name": "Sent"
+          },
+          "retried": {
+            "name": "Retried"
+          },
+          "failed": {
+            "name": "Failed calls"
+          },
+          "timed_out": {
+            "name": "Timed-out calls"
+          },
+          "dropped": {
+            "name": "Dropped commands"
+          },
+          "outside_actions": {
+            "name": "Outside actions"
+          },
+          "held_outside": {
+            "name": "Held outside the controller"
+          },
+          "suspect": {
+            "name": "Hardware in doubt"
+          }
+        }
+      },
+      "rack_delivery": {
+        "name": "{location} delivery",
+        "state": {
+          "confirmed": "Confirmed",
+          "pending": "Pending",
+          "unknown": "Unknown",
+          "unconfirmed": "Unconfirmed",
+          "offline": "Offline"
+        },
+        "state_attributes": {
+          "pending_reason": {
+            "name": "Pending reason",
+            "state": {
+              "awaiting_report": "Waiting for the board's report",
+              "dispatch_failed": "Call to the board failed",
+              "awaiting_session": "Connecting to the board",
+              "power_budget": "Waiting for power",
+              "contested": "Another controller is sending",
+              "topology_incomplete": "Placement not confirmed",
+              "awaiting_request": "Nothing asked yet",
+              "outside_action": "Painted from outside",
+              "awaiting_confirmation": "Waiting for the paint automation"
+            }
+          },
+          "reserved_a": {
+            "name": "Reserved current"
+          },
+          "awaiting_since": {
+            "name": "Awaiting since"
+          },
+          "last_send": {
+            "name": "Last send"
+          },
+          "last_confirmed": {
+            "name": "Last confirmed send"
+          },
+          "last_confirmed_at": {
+            "name": "Last confirmed"
+          },
+          "next_resend_at": {
+            "name": "Next resend"
+          },
+          "manual_delivery": {
+            "name": "Manual control delivery"
+          },
+          "sent": {
+            "name": "Sent"
+          },
+          "driver": {
+            "name": "Driven by"
+          }
+        }
       }
     },
     "switch": {
@@ -419,6 +570,10 @@
     "board_outside_actions": {
       "title": "Something other than CellarTracker painted {boards}",
       "description": "{boards} reported an action that CellarTracker did not send. CellarTracker sends to these boards itself; an older paint blueprint, or an automation of your own calling the board's light_rack, replace_rack, light_bin or similar actions, now paints outside the power budget. CellarTracker reserves everything the board may show until it has repainted it. Re-import the paint blueprint, or stop the automation; this issue clears after 10 minutes without another such action. See docs/board-protocol.md, section 8.6."
+    },
+    "board_unconfirmed": {
+      "title": "Boards are not confirming what they were sent",
+      "description": "{boards} have not confirmed what CellarTracker sent them for over a minute: their commands went unanswered, the calls to them failed, or their session could not be established while they report. Everything they may show stays reserved in the power budget and the commands are repeated. Check that the boards are powered and connected to Home Assistant (their ESPHome devices). This issue clears itself once they confirm. A board waiting for power never raises it. See docs/board-protocol.md, section 8.7."
     }
   },
   "selector": {
