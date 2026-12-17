@@ -596,4 +596,6 @@ class RackCurrentSensor(CoordinatorEntity[WineCellarData], SensorEntity):
             "estimate_complete": shown["complete"],
             "manual_racks": shown["manual_racks"],
             "limited_racks": shown["limited_racks"],
+            "uncertain_racks": shown["uncertain_racks"],
+            "unseen_a": shown["unseen_a"],
         }

@@ -677,16 +677,27 @@ def estimate(hass: HomeAssistant) -> dict[str, Any]:
         if not manual(hass, rack.location)
         and levels(hass, rack.location) < lighting(hass, rack.location).brightness
     ]
+    amps, uncertain, unseen = _amps(state), [], 0.0
+    link = _driving_link(hass)
+    if link is not None:
+        # The controller decides what is admitted: its reservation is the
+        # estimate (Gustav's re-review of 62c7916, P2), boards and rows it
+        # cannot see included.
+        reserved, uncertain, unseen = link.estimate()
+        amps = round(reserved, 2)
     return {
         # Everything the boards may show until they settle, reserved.
-        "amps": _amps(state),
+        "amps": amps,
         "budget": rack_budget_a(coordinator),
         "budget_configured": _options(coordinator).budget_a,
         # Rows set by hand under Manual control are not the integration's
-        # to know: their rack is counted as it was before.
-        "complete": not manual_racks,
+        # to know: their rack is counted as it was before. Nor is what a
+        # board shows that has not confirmed it (or cannot).
+        "complete": not manual_racks and not uncertain,
         "manual_racks": manual_racks,
         "limited_racks": limited,
+        "uncertain_racks": uncertain,
+        "unseen_a": round(unseen, 2),
     }
 
 

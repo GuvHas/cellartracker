@@ -239,3 +239,83 @@ def test_unload_leaves_nothing_behind(home):
     assert board_link(home.hass) is None
     assert home.hass.bus.listeners == []
     assert DOMAIN not in home.hass.data or not home.hass.data[DOMAIN]
+
+
+# --- the estimated current is the controller's (re-review of 62c7916, P2) ------
+
+
+def estimate(home):
+    from cellar_tracker.rack_power import estimate as rack_estimate
+
+    return rack_estimate(home.hass)
+
+
+def test_the_current_estimate_is_what_the_controller_reserves(home):
+    """Boards seen but not yet vouched for are reserved at their maximum:
+    the sensor shows that reservation, not the 0.0.47 estimate, and says it
+    is not complete."""
+    home.boards_up()
+    home.setup()
+    link = board_link(home.hass)
+    shown = estimate(home)
+    assert shown["amps"] == round(link.ctrl.reserved_a(), 2)
+    assert shown["amps"] > 14.0
+    assert shown["complete"] is False
+    assert shown["uncertain_racks"] == ["Rack 1", "Rack 2"]
+    assert shown["unseen_a"] == round(link.ctrl.external_a, 2)
+
+
+def test_an_older_half_of_rack_1_shows_in_the_estimate(home):
+    """1A and rack 2 upgraded, 1B still older: 1B's seven rows are held at
+    full white (7 x 74 x 61 mA = 31.598 A) and the estimate says so."""
+    add_board(home.hass, "1a", state=report(first=0))
+    add_board(home.hass, "r2", state=report("Rack 2", rack_rows=7, cols=7))
+
+    class _Cellar:
+        hass = home.hass
+
+    add_older(_Cellar, "1b", "on")
+    home.setup()
+    shown = estimate(home)
+    assert shown["unseen_a"] >= 31.598 - 0.01
+    assert shown["amps"] >= 31.598
+    assert shown["complete"] is False
+
+
+def test_a_confirmation_that_releases_power_updates_the_estimate(home):
+    """Older boards: the paint blueprint confirms each send; two seconds
+    later the reservation falls, and the sensor is told."""
+    from cellar_tracker.board_link import TICK
+
+    home.older_boards_up()
+    home.setup()
+    link = board_link(home.hass)
+    before = estimate(home)["amps"]
+    assert before == round(link.ctrl.reserved_a(), 2)
+    assert before > 14.0, "unknown at first: at their maximum"
+    clock = [link.clock() + 0.0]
+    link._clock = lambda: clock[0]
+    told = []
+    from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+    async_dispatcher_connect(home.hass, SIGNAL_RACK_LIGHTS, lambda *a: told.append(estimate(home)))
+
+    def tick(seconds):
+        for _ in range(int(seconds / TICK)):
+            clock[0] += TICK
+            fire_timers(home.hass, TICK)
+
+    # Confirm every send the controller makes until the racks have settled.
+    for _ in range(30):
+        for kind, data in list(home.hass.bus.events):
+            if kind == "cellartracker_rack_send":
+                home.hass.bus.events.remove((kind, data))
+                home.hass.bus.deliver(
+                    "cellartracker_rack_sent", {"location": data["location"], "op": data["op"]}
+                )
+        tick(3)
+    assert told, "the sensor is told as reservations change"
+    assert told[-1]["amps"] == round(link.ctrl.reserved_a(), 2)
+    assert estimate(home)["amps"] == told[-1]["amps"]
+    assert told[-1]["amps"] < before, "released once confirmed and settled"
+    assert estimate(home)["uncertain_racks"] == ["Rack 1", "Rack 2"], "never confirmed: older"

@@ -64,6 +64,7 @@ from .board_topology import LEGACY, REPORTING, Directory
 from .const import DOMAIN, EVENT_RACK_SEND, EVENT_RACK_SENT, SIGNAL_BOARD_LINK
 from .paint_blueprint import LEARN_MORE_URL, PaintBlueprintCheck
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
+from .rack_lights import SIGNAL_RACK_LIGHTS
 from .racks import Rack, location_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -231,6 +232,8 @@ class BoardLink:
         self.blueprints = PaintBlueprintCheck(hass, root) if root is not None else None
         self._ticks = 0
         self._raised: dict[str, str] = {}
+        #: The estimate the rack current sensor last showed (docs 8.6).
+        self._estimated: tuple[Any, ...] | None = None
 
     # --- lifecycle
 
@@ -439,6 +442,7 @@ class BoardLink:
             # Established as the board's newest: the directory may trust its
             # placement (this may reconfigure the controller at once).
             async_board_report_fresh(self.hass, key, report)
+        self._notify()
 
     # --- the timer
 
@@ -544,6 +548,32 @@ class BoardLink:
             return None
         return DRIVER_EVENTS if rack.mode == "legacy" else DRIVER_BOARDS
 
+    def estimate(self) -> tuple[float, list[str], float]:
+        """What the controller reserves now (A: standing current, every
+        board's highest illumination, and everything held for boards and
+        rows it cannot see); the racks with a board whose delivery is not
+        confirmed (older firmware never is); and the part held for boards
+        and rows it cannot see (A)."""
+        uncertain = sorted(
+            {
+                self.ctrl.spec(key).rack.location
+                for key in self.ctrl.board_keys()
+                if self.ctrl.delivery(key) != "confirmed"
+            }
+        )
+        if self.ctrl.external_a > 0:
+            uncertain = sorted({*uncertain, *(r.location for r in self._racks())})
+        return self.ctrl.reserved_a(), uncertain, self.ctrl.external_a
+
+    def _notify(self) -> None:
+        """Tell the rack current sensor when the estimate moved: a
+        confirmation releasing power, a board going offline or unknown."""
+        reserved, uncertain, unseen = self.estimate()
+        shown = (round(reserved, 2), tuple(uncertain), round(unseen, 2))
+        if shown != self._estimated:
+            self._estimated = shown
+            async_dispatcher_send(self.hass, SIGNAL_RACK_LIGHTS)
+
     def want(self, location: str, want: Want) -> None:
         """What rack_power asks the rack to show now (its picture, locator,
         effective levels and Manual control); the controller admits and
@@ -572,7 +602,10 @@ class BoardLink:
     def send_due(self, now: float | None = None) -> None:
         """Send what is due: probes and opens for reachable boards without a
         spec (unplaced), and everything the controller decides."""
-        if self.closed or self._send is None:
+        if self.closed:
+            return
+        if self._send is None:
+            self._notify()
             return
         now = self._clock() if now is None else now
         placed = set(self.ctrl.board_keys())
@@ -586,6 +619,7 @@ class BoardLink:
             self._send(key, command)
         for (key, op), actions in legacy.items():
             self._send_legacy(key, op, actions)
+        self._notify()
 
     def _send_legacy(self, key: str, op: int, actions: list[Legacy]) -> None:
         """An older rack's actions, as one send to the paint blueprint."""

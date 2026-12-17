@@ -169,6 +169,12 @@
           },
           "limited_racks": {
             "name": "Racks held back by the budget"
+          },
+          "uncertain_racks": {
+            "name": "Racks not confirmed"
+          },
+          "unseen_a": {
+            "name": "Reserved for boards not seen"
           }
         }
       }
