@@ -51,17 +51,17 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 
 from .board_directory import SIGNAL_BOARDS, async_board_report_fresh, directory_tracker
 from .board_dispatch import BoardDispatch, legacy_call, node_name
-from .board_power import BoardPower, BoardSpec
+from .board_power import BoardPower, BoardSpec, Want
 from .board_protocol import Command, Legacy, Open, Probe
 from .board_report import ReportError, parse_report
 from .board_sessions import BoardSessions
 from .board_topology import LEGACY, REPORTING, Directory
-from .const import DOMAIN, EVENT_RACK_SEND, EVENT_RACK_SENT
+from .const import DOMAIN, EVENT_RACK_SEND, EVENT_RACK_SENT, SIGNAL_BOARD_LINK
 from .paint_blueprint import LEARN_MORE_URL, PaintBlueprintCheck
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
 from .racks import Rack, location_key
@@ -309,6 +309,9 @@ class BoardLink:
         for entity_id, key in list(self._entities.items()):
             held = self.hass.states.get(entity_id)
             self._feed(key, held.state if held is not None else None)
+        # Ownership, topology or the external reservation may have changed:
+        # the racks are worked out again and the grid sensors say who sends.
+        async_dispatcher_send(self.hass, SIGNAL_BOARD_LINK)
 
     # --- older firmware: availability
 
@@ -540,6 +543,13 @@ class BoardLink:
         if rack is None:
             return None
         return DRIVER_EVENTS if rack.mode == "legacy" else DRIVER_BOARDS
+
+    def want(self, location: str, want: Want) -> None:
+        """What rack_power asks the rack to show now (its picture, locator,
+        effective levels and Manual control); the controller admits and
+        sends it."""
+        if not self.closed:
+            self.ctrl.want(location, want)
 
     def reserved_for(self, locations: Iterable[str]) -> float:
         """What the controller reserves (A) for the boards of these racks:

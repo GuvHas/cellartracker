@@ -216,10 +216,10 @@ def test_a_board_that_reconnects_is_checked_again(setup_hass):
 def test_unloading_stops_listening(setup_hass):
     entry = ConfigEntry()
     asyncio.run(async_setup_entry(setup_hass, entry))
-    # The firmware check's, then the board directory's own, then the power
-    # link's (0.0.48).
+    # The board directory's own and the power link's first (0.0.48: who owns
+    # the racks is settled before anything is shown), then the firmware
+    # check's.
     assert [kind for kind, _ in setup_hass.bus.listeners] == [
-        REGISTRY_UPDATED,
         REGISTRY_UPDATED,
         "entity_registry_updated",
         "state_changed",
@@ -228,6 +228,7 @@ def test_unloading_stops_listening(setup_hass):
         "entity_registry_updated",
         "cellartracker_rack_sent",  # and the paint blueprint's confirmations
         "automation_reloaded",  # and older paint blueprints still in use
+        REGISTRY_UPDATED,
     ]
     # The update listener is registered the same way but takes arguments;
     # what Home Assistant calls at unload are the argument-free callbacks.

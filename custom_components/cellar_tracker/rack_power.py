@@ -33,14 +33,20 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .board_power import Want, WantLocator
 from .board_protocol import Legacy
 from .board_protocol import Levels as BoardLevels
-from .const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
+from .const import (
+    DOMAIN,
+    EVENT_RACK_LOCATE,
+    EVENT_RACK_MANUAL,
+    EVENT_RACK_PAINT,
+    SIGNAL_BOARD_LINK,
+)
 from .lighting import LightingOptions
 from .power import (
     Display,
@@ -109,6 +115,8 @@ class _Power:
     busy: bool = False
     # The estimate the sensors were last told about.
     published: float | None = None
+    #: Who sent to each rack when the grid sensors were last told (docs 8.6).
+    drivers: dict[str, str] = field(default_factory=dict)
     # Racks back to Automatic whose boards were told so while the picture
     # that would have ended Manual control waits for room.
     released: set[str] = field(default_factory=set)
@@ -682,6 +690,24 @@ def estimate(hass: HomeAssistant) -> dict[str, Any]:
     }
 
 
+def _drivers(hass: HomeAssistant, coordinator: Any) -> dict[str, str]:
+    return {r.location: rack_driver(hass, r.location) for r in getattr(coordinator, "racks", ())}
+
+
+def _ownership(hass: HomeAssistant) -> None:
+    """The board link reconfigured (ownership, topology, external
+    reservation): work the racks out again at once, and have the grid sensors
+    republish when who sends to a rack changed."""
+    state = _power(hass)
+    if state.coordinator is None:
+        return
+    rebalance(hass)
+    drivers = _drivers(hass, state.coordinator)
+    if drivers != state.drivers:
+        state.drivers = drivers
+        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
+
+
 def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[], None]:
     """Follow every change to the racks for this coordinator; returns the undo."""
     state = _power(hass)
@@ -692,9 +718,12 @@ def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[]
     add_listener = getattr(coordinator, "async_add_listener", None)
     if callable(add_listener):
         remove_listener = add_listener(lambda: rebalance(hass))
+    remove_link = async_dispatcher_connect(hass, SIGNAL_BOARD_LINK, lambda: _ownership(hass))
+    state.drivers = _drivers(hass, coordinator)
     rebalance(hass)
 
     def undo() -> None:
+        remove_link()
         if remove_listener is not None:
             remove_listener()
         for cancel in (state.cancel_step, state.cancel_expiry):
