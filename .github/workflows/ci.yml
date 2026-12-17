@@ -158,6 +158,10 @@ jobs:
 
       - run: mypy
 
+      # With the real Home Assistant core at hand: how it classifies the
+      # integration's dispatcher target, and on which thread it runs it.
+      - run: python -I tests/real_ha/check_event_loop_targets.py
+
   hassfest:
     name: hassfest
     runs-on: ubuntu-latest
