@@ -1063,7 +1063,7 @@ _UNRUN: list = []
 def _close_unrun_tasks():
     yield
     while _UNRUN:
-        _UNRUN.pop().close()
+        _UNRUN.pop().close()  # a coroutine that already ran: close() is a no-op
 
 
 class FakeStates:
@@ -1284,6 +1284,22 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
 
     Round-trips through JSON on save, as the real one does, so a test cannot
     pass by storing something Home Assistant would refuse to write.
+
+    Failure modes as Home Assistant 2026.8 and 2026.12 really behave
+    (helpers/storage.py, _async_handle_write_data and _async_load_data):
+
+    * ``hass.storage_write_fails`` - True, or a set of keys - makes a save
+      fail the way the real one does: the WriteError or SerializationError is
+      logged and swallowed, async_save returns normally and nothing is
+      written. ``hass.storage_write_failures`` counts those.
+    * ``hass.storage_corrupt`` - a set of keys - makes the next load of each
+      find invalid JSON: the file is moved aside to ``<key>.corrupt.<time>``, a persistent
+      ``homeassistant`` Repairs issue ``storage_corruption_<key>_<time>`` is
+      raised, and the load returns None.
+    * A stored ``{}`` loads as None.
+
+    ``storage_load_error`` / ``storage_save_error`` still raise, for errors
+    that do escape (an unsupported version on load, say).
     """
 
     def __init__(self, hass, version, key, *, private=False, atomic_writes=False, **kwargs):
@@ -1293,17 +1309,45 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         self.private = private
         self.atomic_writes = atomic_writes
 
+    def _fails(self, attribute):
+        value = getattr(self.hass, attribute, None)
+        return value is True or (isinstance(value, set | frozenset) and self.key in value)
+
     async def async_load(self):
         error = getattr(self.hass, "storage_load_error", None)
         if error is not None:
             raise error
-        stored = _storage_backend(self.hass).get(self.key)
-        return None if stored is None else _json.loads(_json.dumps(stored))
+        backend = _storage_backend(self.hass)
+        if self._fails("storage_corrupt") and self.key in backend:
+            # The file found corrupt is moved aside: a later write is clean.
+            corrupt = self.hass.storage_corrupt
+            if isinstance(corrupt, set):
+                corrupt.discard(self.key)
+            stamp = "2026-12-17T07:00:00+00:00"
+            backend[f"{self.key}.corrupt.{stamp}"] = backend.pop(self.key)
+            _async_create_issue(
+                self.hass,
+                "homeassistant",
+                f"storage_corruption_{self.key}_{stamp}",
+                is_persistent=True,
+                translation_key="storage_corruption",
+            )
+            return None
+        stored = backend.get(self.key)
+        if stored is None or stored == {}:
+            return None
+        return _json.loads(_json.dumps(stored))
 
     async def async_save(self, data):
         error = getattr(self.hass, "storage_save_error", None)
         if error is not None:
             raise error
+        if self._fails("storage_write_fails"):
+            # Home Assistant logs "Error writing config for <key>" and returns.
+            self.hass.__dict__["storage_write_failures"] = (
+                getattr(self.hass, "storage_write_failures", 0) + 1
+            )
+            return
         _storage_backend(self.hass)[self.key] = _json.loads(_json.dumps(data))
         self.hass.__dict__["storage_saves"] = getattr(self.hass, "storage_saves", 0) + 1
 

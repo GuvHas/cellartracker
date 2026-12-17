@@ -1,0 +1,72 @@
+"""VerifiedStore: a write counts only when both copies read it back (0.0.48).
+
+Home Assistant's Store swallows WriteError and SerializationError and turns a
+corrupt file into None (see board_store's module doc); the fake Store in
+conftest behaves the same way.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import types
+
+from cellar_tracker.board_store import VerifiedStore
+
+
+def make():
+    hass = types.SimpleNamespace(storage_backend={}, issue_registry=None)
+    return hass, VerifiedStore(hass, 1, "k", "k_mirror")
+
+
+def parse(payload):
+    value = payload.get("v")
+    return value, isinstance(value, int)
+
+
+def load(store):
+    return asyncio.run(store.load(parse))
+
+
+def test_a_first_installation_is_not_lost():
+    _, store = make()
+    loaded = load(store)
+    assert (loaded.value, loaded.lost, loaded.restore) == (None, False, False)
+
+
+def test_a_write_is_durable_only_when_both_copies_read_it_back():
+    hass, store = make()
+    hass.storage_write_fails = {"k_mirror"}
+    assert asyncio.run(store.save({"generation": 1, "v": 1})) is False
+    hass.storage_write_fails = None
+    assert asyncio.run(store.save({"generation": 2, "v": 2})) is True
+    assert hass.storage_backend["k"] == hass.storage_backend["k_mirror"]
+
+
+def test_the_newest_valid_copy_wins_and_the_other_is_restored():
+    hass, store = make()
+    hass.storage_backend.update(k={"generation": 3, "v": 3}, k_mirror={"generation": 4, "v": 4})
+    loaded = load(store)
+    assert (loaded.value, loaded.generation, loaded.lost, loaded.restore) == (4, 4, False, True)
+
+
+def test_a_corrupt_copy_with_nothing_else_is_lost():
+    hass, store = make()
+    hass.storage_backend["k"] = {"generation": 3, "v": 3}
+    hass.storage_corrupt = {"k"}
+    loaded = load(store)
+    assert loaded.lost and loaded.reason == "corrupt"
+
+
+def test_a_damaged_copy_is_lost_but_salvaged():
+    hass, store = make()
+    hass.storage_backend["k"] = {"generation": 5, "v": "x"}
+    loaded = load(store)
+    assert (loaded.value, loaded.lost, loaded.reason) == ("x", True, "damaged")
+    assert loaded.generation == 5
+
+
+def test_a_recorded_loss_stays_lost():
+    hass, store = make()
+    payload = {"generation": 6, "v": 6, "lost": True}
+    hass.storage_backend.update(k=payload, k_mirror=payload)
+    assert load(store).lost

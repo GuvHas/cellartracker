@@ -120,3 +120,5 @@ forget_board:
       example: "mac:aa:bb:cc:dd:ee:ff"
       selector:
         text:
+
+accept_board_history:

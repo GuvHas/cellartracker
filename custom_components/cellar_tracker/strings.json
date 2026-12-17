@@ -318,6 +318,10 @@
           "description": "The board's key from the Repairs notice, for example mac:aa:bb:cc:dd:ee:ff."
         }
       }
+    },
+    "accept_board_history": {
+      "name": "Accept lost rack board records",
+      "description": "Use only after Repairs says what cellartracker knew about the rack boards was lost. Accepts that it cannot be restored: boards that are present place themselves again, and boards that are gone are no longer waited for. Restore .storage from a backup instead if you can."
     }
   },
   "exceptions": {
@@ -344,6 +348,9 @@
     },
     "boards_not_recovered": {
       "message": "Board {board} cannot be forgotten yet: what is known about the rack boards could not be read from storage, and forgetting now could erase other boards. This is retried automatically; try again in a few minutes."
+    },
+    "boards_not_recovered_yet": {
+      "message": "The rack board records cannot be read right now; this is retried automatically. Nothing is lost yet, so there is nothing to accept."
     }
   },
   "issues": {
@@ -386,6 +393,10 @@
     "board_unplaced": {
       "title": "{name} has not said where it sits",
       "description": "The rack board **{name}** runs firmware that reports what it shows, but cellartracker has no confirmed Location and rows for it yet. Until it does, the board is reserved at a full board's current and no rack it could be on falls back to the old 2 s settling. Check that the board is online and that its Display state sensor is enabled. This notice goes away once the board's report is confirmed."
+    },
+    "board_history_lost": {
+      "title": "Rack board records were lost",
+      "description": "What cellartracker knew about the rack boards could not be read back in full ({reason}). A board that is absent right now may still exist, so no rack falls back to the old 2 s settling and unplaced boards stay reserved at a full board's current. Restore both `.storage/cellar_tracker.boards` and `.storage/cellar_tracker.boards_mirror` from the same backup and restart, or, if that is not possible, call the `cellar_tracker.accept_board_history` action. This notice stays until one of the two is done."
     }
   },
   "selector": {

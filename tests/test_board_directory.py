@@ -18,6 +18,7 @@ import types
 import pytest
 
 from cellar_tracker.board_directory import (
+    MIRROR_KEY,
     SIGNAL_BOARDS,
     STORAGE_KEY,
     UNPLACED_GRACE,
@@ -29,7 +30,7 @@ from cellar_tracker.board_directory import (
 from cellar_tracker.board_report import Report, format_report
 from cellar_tracker.const import DOMAIN
 from cellar_tracker.racks import Rack
-from conftest import FakeBus
+from conftest import _UNRUN, FakeBus
 
 RACKS = [Rack("Rack 1", 14, 13), Rack("Rack 2", 7, 7)]
 
@@ -64,6 +65,7 @@ class Hass:
 
     def async_create_task(self, coro, *args, **kwargs):
         self.tasks.append(coro)
+        _UNRUN.append(coro)  # closed after the test if it never ran
 
     def settle(self):
         while self.tasks:
@@ -181,9 +183,10 @@ def test_other_devices_are_not_boards(hass):
 def test_what_is_learned_is_kept_in_storage(hass):
     healthy(hass)
     setup(hass)
-    stored = hass.storage_backend[STORAGE_KEY]
-    assert stored[KEY["1b"]]["first_row"] == 7
-    assert stored[KEY["1b"]]["capability"] == "reporting"
+    boards = stored(hass)
+    assert boards[KEY["1b"]]["first_row"] == 7
+    assert boards[KEY["1b"]]["capability"] == "reporting"
+    assert stored(hass, MIRROR_KEY) == boards, "and in the mirror"
 
 
 def test_a_restart_remembers_a_board_that_is_gone(hass):
@@ -273,9 +276,14 @@ def test_forgetting_a_removed_board_clears_its_issue(hass):
     assert asyncio.run(async_forget_board(hass, KEY["1b"])) is True
     hass.settle()
     assert f"board_missing_{KEY['1b']}" not in issues(hass)
-    assert KEY["1b"] not in hass.storage_backend[STORAGE_KEY]
+    assert KEY["1b"] not in stored(hass)
     assert "rack_rows_missing_rack_1" in issues(hass)
     assert asyncio.run(async_forget_board(hass, KEY["1a"])) is False, "only a missing board"
+
+
+def stored(hass, key=STORAGE_KEY):
+    """The board records as written (the payload's ``boards``)."""
+    return hass.storage_backend[key]["boards"]
 
 
 def services(hass):
@@ -532,7 +540,7 @@ def test_unload_cancels_the_grace_timer(hass):
 def test_a_delayed_report_from_another_rack_does_not_move_a_board(hass):
     healthy(hass)
     setup(hass)
-    before = dict(hass.storage_backend[STORAGE_KEY])
+    before = dict(stored(hass))
     entity = "sensor.winerackr2led_display_state"
     hass.states._states[entity] = report(first=7)  # claims Rack 1 H-N
     hass.bus.deliver("state_changed", {"entity_id": entity})
@@ -542,7 +550,7 @@ def test_a_delayed_report_from_another_rack_does_not_move_a_board(hass):
     assert d.boards[KEY["r2"]].location == "rack 2"
     assert d.racks["rack 1"].mode == "confirmed"
     assert d.racks["rack 2"].mode == "unknown"
-    assert hass.storage_backend[STORAGE_KEY] == before
+    assert stored(hass) == before
 
 
 def test_a_vouched_relocation_is_stored(hass):
@@ -553,7 +561,7 @@ def test_a_vouched_relocation_is_stored(hass):
     hass.bus.deliver("state_changed", {"entity_id": entity})
     hass.settle()
     vouch_all(hass)
-    assert hass.storage_backend[STORAGE_KEY][KEY["r2"]]["location"] == "rack 1"
+    assert stored(hass)[KEY["r2"]]["location"] == "rack 1"
 
 
 # --- P2-2: storage --------------------------------------------------------------
@@ -573,22 +581,22 @@ def test_forgetting_while_storage_fails_says_so_and_retries(hass):
     healthy(hass)
     setup(hass)
     _remove_1b(hass)
-    hass.storage_save_error = OSError("disk full")
+    hass.storage_write_fails = True
     with pytest.raises(HomeAssistantError) as raised:
         asyncio.run(async_forget_board(hass, KEY["1b"]))
     assert raised.value.translation_key == "board_forget_not_saved"
-    assert KEY["1b"] in hass.storage_backend[STORAGE_KEY], "not durable yet"
+    assert KEY["1b"] in stored(hass), "not durable yet"
     assert f"board_missing_{KEY['1b']}" not in issues(hass), "forgotten in memory"
-    hass.storage_save_error = None
+    hass.storage_write_fails = None
     fire_timers(hass, 10)
-    assert KEY["1b"] not in hass.storage_backend[STORAGE_KEY]
+    assert KEY["1b"] not in stored(hass)
     hass.data.clear()  # restart: it stays forgotten
     setup(hass)
     assert KEY["1b"] not in directory(hass).boards
 
 
 def test_a_failed_write_is_retried_with_back_off(hass):
-    hass.storage_save_error = OSError("disk")
+    hass.storage_write_fails = True
     healthy(hass)
     setup(hass)
     assert STORAGE_KEY not in hass.storage_backend
@@ -599,9 +607,9 @@ def test_a_failed_write_is_retried_with_back_off(hass):
         delays.append(pending[0][0])
         fire_timers(hass, pending[0][0])
     assert delays == [10, 20, 40]
-    hass.storage_save_error = None
+    hass.storage_write_fails = None
     fire_timers(hass, 80)
-    assert hass.storage_backend[STORAGE_KEY][KEY["1b"]]["first_row"] == 7
+    assert stored(hass)[KEY["1b"]]["first_row"] == 7
 
 
 def test_changes_while_a_write_is_queued_are_written_once_newest_last(hass):
@@ -611,7 +619,7 @@ def test_changes_while_a_write_is_queued_are_written_once_newest_last(hass):
         async_board_report_fresh(hass, key, status.report)  # several changes...
     assert len(hass.tasks) == 1, "...one queued write"
     hass.settle()
-    assert len(hass.storage_backend[STORAGE_KEY]) == 3
+    assert len(stored(hass)) == 3
     saves = hass.storage_saves
     hass.settle()
     assert hass.storage_saves == saves
@@ -620,17 +628,17 @@ def test_changes_while_a_write_is_queued_are_written_once_newest_last(hass):
 def test_a_reload_while_a_write_is_pending_keeps_the_newest_topology(hass):
     healthy(hass)
     unload = setup(hass)
-    hass.storage_save_error = OSError("busy")
+    hass.storage_write_fails = True
     entity = "sensor.winerackr2led_display_state"
     hass.states._states[entity] = report(first=7)
     hass.bus.deliver("state_changed", {"entity_id": entity})
     vouch_all(hass)  # r2 moved to Rack 1 H-N; its write fails
     unload()  # ...and a final write is queued
-    hass.storage_save_error = None
+    hass.storage_write_fails = None
     asyncio.run(async_setup_board_directory(hass, lambda: RACKS))  # reload first
     assert directory(hass).boards[KEY["r2"]].location == "rack 1", "handed over"
     hass.settle()  # the old directory's write now runs: it must not win
-    assert hass.storage_backend[STORAGE_KEY][KEY["r2"]]["location"] == "rack 1"
+    assert stored(hass)[KEY["r2"]]["location"] == "rack 1"
     hass.data.pop("cellar_tracker_board_directory")
 
 
@@ -642,7 +650,7 @@ def test_a_failed_read_never_forgets_a_board_and_is_retried(hass):
 
     healthy(hass)
     setup(hass)()
-    assert len(hass.storage_backend[STORAGE_KEY]) == 3
+    assert len(stored(hass)) == 3
     hass.data.clear()  # restart
     dr.async_get(hass).remove("dev_r2")  # rack 2 not back yet
     hass.storage_load_error = OSError("transient")
@@ -651,7 +659,7 @@ def test_a_failed_read_never_forgets_a_board_and_is_retried(hass):
     assert not d.history_complete and not d.topology_complete
     assert d.racks["rack 2"].mode == "unknown", "it may have a board we cannot recall"
     hass.settle()
-    assert len(hass.storage_backend[STORAGE_KEY]) == 3, "no destructive write"
+    assert len(stored(hass)) == 3, "no destructive write"
     retries = [t[0] for t in hass.later if not t[2] and t[0] != UNPLACED_GRACE]
     assert retries == [10]
     fire_timers(hass, 10)  # still failing: back off
@@ -662,7 +670,7 @@ def test_a_failed_read_never_forgets_a_board_and_is_retried(hass):
     assert d.history_complete
     assert d.boards[KEY["r2"]].status == "missing"
     assert f"board_missing_{KEY['r2']}" in issues(hass)
-    assert set(hass.storage_backend[STORAGE_KEY]) == set(KEY.values())
+    assert set(stored(hass)) == set(KEY.values())
 
 
 def test_forgetting_before_the_records_are_recovered_is_refused(hass):
@@ -677,7 +685,7 @@ def test_forgetting_before_the_records_are_recovered_is_refused(hass):
     with pytest.raises(HomeAssistantError):
         asyncio.run(async_forget_board(hass, KEY["1b"]))
     hass.settle()
-    assert KEY["1b"] in hass.storage_backend[STORAGE_KEY]
+    assert KEY["1b"] in stored(hass)
 
 
 def test_a_reload_during_a_blocked_write_keeps_the_handed_over_state():
@@ -690,7 +698,8 @@ def test_a_reload_during_a_blocked_write_keeps_the_handed_over_state():
         add_board(hass, "1a", state=report(first=0))
         unload = await async_setup_board_directory(hass, lambda: RACKS)
         persistence = hass.data["cellar_tracker_boards_store"]
-        real_save = persistence.store.async_save
+        primary = persistence.store._stores[0]
+        real_save = primary.async_save
         release = asyncio.Event()
         entered = asyncio.Event()
         calls = []
@@ -702,7 +711,7 @@ def test_a_reload_during_a_blocked_write_keeps_the_handed_over_state():
                 await release.wait()
             await real_save(data)
 
-        persistence.store.async_save = blocked_save
+        primary.async_save = blocked_save
         status = directory(hass).boards[KEY["1a"]]
         async_board_report_fresh(hass, KEY["1a"], status.report)  # snapshot A
         await entered.wait()  # A is inside async_save now
@@ -728,8 +737,8 @@ def test_a_reload_during_a_blocked_write_keeps_the_handed_over_state():
             await asyncio.sleep(0)
         # B's trusted placements survived: in the directory and in storage
         assert set(statuses(hass).values()) == {"reporting"}
-        stored = hass.storage_backend[STORAGE_KEY]
-        assert {k: stored[k]["location"] for k in KEY.values()} == {
+        boards = stored(hass)
+        assert {k: boards[k]["location"] for k in KEY.values()} == {
             KEY["1a"]: "rack 1",
             KEY["1b"]: "rack 1",
             KEY["r2"]: "rack 2",
@@ -737,3 +746,168 @@ def test_a_reload_during_a_blocked_write_keeps_the_handed_over_state():
         unload_again()
 
     asyncio.run(scenario())
+
+
+# --- Home Assistant's real storage failure semantics (c001f73 review) ----------
+
+
+@pytest.mark.parametrize("error", ["WriteError", "SerializationError"])
+def test_a_write_home_assistant_swallows_is_not_durable(hass, error):
+    """Store.async_save logs WriteError / SerializationError and returns
+    normally: only reading the file back shows the write did not land."""
+    hass.storage_write_fails = True  # either error: logged, swallowed
+    healthy(hass)
+    setup(hass)
+    assert hass.storage_write_failures >= 1
+    assert STORAGE_KEY not in hass.storage_backend
+    assert directory_of(hass).dirty, "still dirty"
+    assert [t[0] for t in hass.later if not t[2] and t[0] != UNPLACED_GRACE] == [10]
+    hass.storage_write_fails = None
+    fire_timers(hass, 10)
+    assert not directory_of(hass).dirty
+    assert stored(hass)[KEY["1b"]]["first_row"] == 7
+
+
+def test_a_mirror_write_that_is_swallowed_is_not_durable_either(hass):
+    hass.storage_write_fails = {MIRROR_KEY}
+    healthy(hass)
+    setup(hass)
+    assert directory_of(hass).dirty
+    hass.storage_write_fails = None
+    fire_timers(hass, 10)
+    assert stored(hass, MIRROR_KEY) == stored(hass)
+
+
+def test_forget_is_not_acknowledged_when_home_assistant_swallows_the_write(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    healthy(hass)
+    setup(hass)
+    _remove_1b(hass)
+    hass.storage_write_fails = True
+    with pytest.raises(HomeAssistantError) as raised:
+        asyncio.run(async_forget_board(hass, KEY["1b"]))
+    assert raised.value.translation_key == "board_forget_not_saved"
+    assert KEY["1b"] in stored(hass)
+
+
+def test_a_corrupt_store_is_recovered_from_its_mirror(hass):
+    healthy(hass)
+    setup(hass)()
+    hass.data.clear()
+    from homeassistant.helpers import device_registry as dr
+
+    dr.async_get(hass).remove("dev_r2")
+    hass.storage_corrupt = {STORAGE_KEY}
+    setup(hass, vouch=False)
+    hass.storage_corrupt = None
+    d = directory(hass)
+    assert d.history_complete
+    assert d.boards[KEY["r2"]].status == "missing"
+    assert not [i for i in issues(hass) if i.startswith("board_history_lost")]
+    assert stored(hass)[KEY["r2"]]["location"] == "rack 2", "primary rewritten"
+
+
+@pytest.mark.parametrize("damage", ["both corrupt", "corrupt, mirror absent"])
+def test_lost_history_is_not_a_first_install(hass, damage):
+    healthy(hass)
+    setup(hass)()
+    hass.data.clear()
+    from homeassistant.helpers import device_registry as dr
+
+    dr.async_get(hass).remove("dev_r2")
+    if damage == "corrupt, mirror absent":
+        del hass.storage_backend[MIRROR_KEY]
+        hass.storage_corrupt = {STORAGE_KEY}
+    else:
+        hass.storage_corrupt = {STORAGE_KEY, MIRROR_KEY}
+    setup(hass)
+    hass.storage_corrupt = None
+    d = directory(hass)
+    assert not d.history_complete and not d.topology_complete
+    assert d.racks["rack 2"].mode == "unknown", "its board may only be absent"
+    assert "board_history_lost_store" in issues(hass)
+    # It survives a restart: what was lost is recorded, not forgotten.
+    hass.data.clear()
+    setup(hass)
+    assert not directory(hass).history_complete
+    assert "board_history_lost_store" in issues(hass)
+    # Only an explicit decision ends it.
+    actions = services(hass)
+    asyncio.run(actions.async_call(DOMAIN, "accept_board_history", {}))
+    hass.settle()
+    assert directory(hass).history_complete
+    assert "board_history_lost_store" not in issues(hass)
+    assert directory(hass).racks["rack 2"].mode == "legacy"
+    hass.data.clear()
+    setup(hass)
+    assert directory(hass).history_complete
+
+
+def test_a_malformed_record_marks_the_history_damaged(hass):
+    healthy(hass)
+    setup(hass)()
+    for key in (STORAGE_KEY, MIRROR_KEY):
+        hass.storage_backend[key]["boards"][KEY["r2"]]["first_row"] = "seven"
+    hass.data.clear()
+    setup(hass, vouch=False)
+    d = directory(hass)
+    assert not d.history_complete
+    assert d.known[KEY["1b"]].first_row == 7, "the valid records are kept"
+    assert "board_history_lost_store" in issues(hass)
+
+
+@pytest.mark.parametrize("payload", [{"boards": []}, {"generation": "x", "boards": {}}, [1]])
+def test_a_store_of_the_wrong_shape_is_damaged(hass, payload):
+    hass.storage_backend = {}
+    for key in (STORAGE_KEY, MIRROR_KEY):
+        hass.storage_backend[key] = payload
+    setup(hass)
+    assert not directory(hass).history_complete
+
+
+def test_a_first_install_is_complete(hass):
+    add_board(hass, "r2", version="0.0.47 (ESPHome 2026.12.0)", entity=False)
+    setup(hass)
+    d = directory(hass)
+    assert d.history_complete and d.topology_complete
+    assert d.racks["rack 2"].mode == "legacy"
+    assert issues(hass) == set()
+
+
+def test_accepting_history_is_refused_while_the_store_is_unreadable(hass):
+    from homeassistant.exceptions import HomeAssistantError
+
+    hass.storage_load_error = OSError("transient")
+    setup(hass)
+    actions = services(hass)
+    with pytest.raises(HomeAssistantError):
+        asyncio.run(actions.async_call(DOMAIN, "accept_board_history", {}))
+
+
+def test_recovering_the_history_alone_is_announced(hass):
+    from homeassistant.helpers import dispatcher
+
+    healthy(hass)
+    setup(hass)()
+    hass.data.clear()
+    hass.storage_load_error = OSError("transient")
+    setup(hass)  # every board seen and vouched for again
+    assert not directory(hass).history_complete
+    before = directory(hass)
+    calls = []
+    dispatcher.async_dispatcher_connect(hass, SIGNAL_BOARDS, lambda: calls.append(1))
+    hass.storage_load_error = None
+    fire_timers(hass, 10)
+    after = directory(hass)
+    assert (before.boards, before.racks, before.unplaced) == (
+        after.boards,
+        after.racks,
+        after.unplaced,
+    )
+    assert after.history_complete
+    assert calls == [1]
+
+
+def directory_of(hass):
+    return hass.data["cellar_tracker_board_directory"]

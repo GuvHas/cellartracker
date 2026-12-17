@@ -42,7 +42,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .analytics import consume_year, drink_status, find_bottles, is_peak
-from .board_directory import async_forget_board
+from .board_directory import async_accept_board_history, async_forget_board
 from .const import (
     DEFAULT_HIGHLIGHT_SECONDS,
     DEFAULT_LOCATE_SECONDS,
@@ -93,6 +93,7 @@ SERVICE_SHOW_OVERVIEW = "show_overview"
 SERVICE_TURN_OFF_RACKS = "turn_off_racks"
 SERVICE_SET_RACK_LIGHTING = "set_rack_lighting"
 SERVICE_FORGET_BOARD = "forget_board"
+SERVICE_ACCEPT_BOARD_HISTORY = "accept_board_history"
 ATTR_BOARD = "board"
 
 ATTR_BIN = "bin"
@@ -186,6 +187,7 @@ SHOW_OVERVIEW_SCHEMA = vol.Schema(
 TURN_OFF_RACKS_SCHEMA = vol.Schema({vol.Optional(ATTR_LOCATION): cv.string})
 
 FORGET_BOARD_SCHEMA = vol.Schema({vol.Required(ATTR_BOARD): cv.string})
+ACCEPT_BOARD_HISTORY_SCHEMA = vol.Schema({})
 
 
 def _loaded_coordinators(hass: HomeAssistant) -> list[WineCellarData]:
@@ -787,6 +789,16 @@ def async_setup_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_REFRESH, handle_refresh, schema=REFRESH_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_FORGET_BOARD, handle_forget_board, schema=FORGET_BOARD_SCHEMA
+    )
+
+    async def handle_accept_board_history(call: ServiceCall) -> None:
+        await async_accept_board_history(hass)
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_ACCEPT_BOARD_HISTORY,
+        handle_accept_board_history,
+        schema=ACCEPT_BOARD_HISTORY_SCHEMA,
     )
     hass.services.async_register(
         DOMAIN,

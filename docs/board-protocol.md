@@ -546,33 +546,73 @@ So removing or disabling 1B while 1A stays online leaves Rack 1 **unknown**
 with rows H-N reserved, and a first start with no Display state entities yet
 leaves every rack unknown, never legacy.
 
-**Persistence.** For every board ever seen the directory stores, in
-`.storage/cellar_tracker.boards`, its name, device id, capability and
-trusted placement. Storage is transactional, like the sequence allocator:
+**Persistence.** For every board ever seen the directory stores its name,
+device id, capability and trusted placement.
 
-* a store that cannot be read is not an empty store. Discovery goes on
-  with `history_complete` false (topology incomplete, no rack legacy),
-  nothing is written, `forget_board` is refused, and the read is retried
-  after 10 s, doubling to 300 s. Once it succeeds the stored records are
-  reconciled with what this run learned: every stored board is kept, a
-  board seen this run keeps its newly vouched placement, else its stored
-  one. Only `forget_board` ever removes a board;
-* the durable snapshot is what the last successful write held; a change is
-  dirty until a write of it succeeds;
-* writes are serialized by one lock that outlives reloads, and each takes
-  its snapshot inside the lock, so the newest state is written last;
-* a failed write is retried after 10 s, doubling to 300 s; never dropped;
-* unload hands a dirty (or not yet reconciled) state to the next directory
-  and queues a last write; a write clears the handover only if it wrote
-  exactly the state handed over, so an older snapshot finishing late inside
-  the store cannot drop it; a directory that is no longer the store's owner
-  never writes, so an older write cannot overwrite a newer directory after a
-  reload;
-* `cellar_tracker.forget_board` (only a missing board) awaits its write and
-  fails with an error if it is not durable; the board stays forgotten in
-  memory and the write is retried.
+Home Assistant's `Store` cannot be taken at its word (helpers/storage.py,
+2026.8 and 2026.12): `async_save` catches `WriteError` and
+`SerializationError`, logs them and returns normally, and while Home
+Assistant stops it only queues the data; a file that is not valid JSON is
+moved aside (`<key>.corrupt.<time>`), a persistent `homeassistant` Repairs
+issue `storage_corruption_<key>_<time>` is raised and the load returns None,
+the same as a store never written. So the records go through
+`board_store.VerifiedStore`:
 
-A storage read failure is logged and never stops discovery.
+* two copies, `.storage/cellar_tracker.boards` and
+  `.storage/cellar_tracker.boards_mirror`, each holding
+  `{"generation": n, "lost": bool, "boards": {...}}`;
+* a write takes the next generation (never reused, even after a failure),
+  saves each copy and **reads it back**; it is durable only when both read
+  back exactly what was written. Anything else (a swallowed error, a write
+  queued during shutdown, an exception) leaves it dirty and retried after
+  10 s, doubling to 300 s;
+* every stored record is validated field by field (types, capability, a
+  placement whole or absent); a payload of the wrong shape or with any
+  unusable record is **damaged**.
+
+On load the two copies are judged together:
+
+| Copies | History | What happens |
+|---|---|---|
+| none, and no corruption issue for either key | complete: a first installation | normal start |
+| at least one valid | complete, from the newest valid generation | the other copy is rewritten if absent, behind, damaged or corrupt |
+| a load raised | unreadable | no writes, `forget_board` refused, the load retried 10 s doubling to 300 s; then reconciled |
+| none valid, one damaged | lost (`damaged`) | the valid records of the newest damaged copy are kept, not trusted as whole |
+| none, and Home Assistant reported one corrupt | lost (`corrupt`) | nothing to salvage |
+| the newest valid copy says `lost` | lost (`earlier`) | a loss stays recorded across restarts |
+
+While the history is not complete (`Directory.history_complete` false),
+the topology is incomplete, no rack settles as legacy and `forget_board` is
+refused, so every board that might exist keeps its maximum. A lost history
+is written back with `lost: true` (writes only add to it) and raises
+`board_history_lost_store`; it ends only when the person restores both
+copies from the same backup (one copy alone loses to the newer `lost` one) or calls `cellar_tracker.accept_board_history`,
+which accepts what is known now as whole. The directory signals
+`SIGNAL_BOARDS` whenever boards, racks, unplaced boards **or
+`history_complete`** change, so a controller learns of a recovery at once.
+
+Writes are ordered across reloads:
+
+* one lock, kept for Home Assistant's run, serializes reads and writes;
+  each write takes its snapshot inside it, so the newest state lands last;
+* unload hands a dirty (or not yet reconciled) state, and what it knew of
+  the history, to the next directory and queues a last write; a write
+  clears the handover only if it wrote exactly the state handed over, so an
+  older snapshot finishing late cannot drop it; a directory that is no
+  longer the store's owner never writes;
+* `cellar_tracker.forget_board` (only a missing board, only with complete
+  history) awaits its verified write and fails with an error if it is not
+  durable; the board stays forgotten in memory and the write is retried.
+
+**Phase 4: the sequence allocator persists the same way.** Its block
+reservation (5.2) is durable only when VerifiedStore has read it back from
+both copies: `saved(snapshot)` is called after a verified write and never
+because `async_save` returned. Until then no number of the new block is
+sent, so a write Home Assistant swallowed can only delay commands, never
+reuse a number. An allocator store that cannot be read, or whose history is
+lost, gives no numbers: every board it covers stays unknown at its maximum
+(8.2) until it is read or the loss is accepted, and on acceptance the next
+block starts above every generation and number either copy ever held.
 
 **Repairs**, each created and deleted by the directory as the condition
 starts and ends, all deleted at unload:
@@ -586,6 +626,7 @@ starts and ends, all deleted at unload:
 | `board_unknown_location_<key>` | its Location is not in the LED racks option |
 | `board_wrong_dimensions_<key>` | its rack size disagrees with the option |
 | `board_unplaced_<key>` | unplaced (unavailable or unverified) 300 s after setup |
+| `board_history_lost_store` | the stored records were lost or damaged, until restored or accepted |
 | `rack_rows_overlap_<rack>` | two boards claim the same rows (duplicates included) |
 | `rack_rows_missing_<rack>` | rows of a rack with members that no board claims |
 
