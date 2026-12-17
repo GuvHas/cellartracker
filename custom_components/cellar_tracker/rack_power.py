@@ -98,6 +98,9 @@ class _Power:
     # A rack of older boards the controller sends to through events: what
     # it last sent, picture and levels (docs 8.6).
     shown: dict[str, tuple[Picture, _Sent]] = field(default_factory=dict)
+    # Its newest send's number: the paint blueprint makes a send's calls
+    # only while it is still this one.
+    send: dict[str, int] = field(default_factory=dict)
     # Something asked for is waiting for room in the budget.
     hold: bool = False
     cancel_step: Callable[[], None] | None = None
@@ -236,6 +239,15 @@ def _shown(hass: HomeAssistant, location: str) -> tuple[Picture, _Sent]:
     return Picture("." * cells, None, 0), _Sent(level=1, locate=1)
 
 
+def legacy_send_number(hass: HomeAssistant, location: str) -> int | None:
+    """The newest send to a rack of older boards (None: none, or not such a
+    rack): the grid sensor's ``send``, checked by the paint blueprint before
+    each call of a send (docs 8.6)."""
+    if rack_driver(hass, location) != "events":
+        return None
+    return _power(hass).send.get(location_key(location))
+
+
 def _rack(state: _Power, key: str) -> Any:
     for rack in getattr(state.coordinator, "racks", ()):
         if location_key(rack.location) == key:
@@ -265,6 +277,7 @@ def _legacy_shown(hass: HomeAssistant, location: str, op: int, actions: list[Leg
                 levels.level, levels.locate, levels.ambient = new
                 levels.revision += 1
     state.shown[key] = (picture, levels)
+    state.send[key] = op
     async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
 
 
@@ -291,7 +304,8 @@ def _prune(state: _Power, coordinator: Any) -> None:
     Kept across an ordinary reload: the boards did not reload with it.
     """
     racks = {location_key(rack.location): rack for rack in getattr(coordinator, "racks", ())}
-    for table in (state.racks, state.displays, state.admitted, state.loads):
+    tables = (state.racks, state.displays, state.admitted, state.loads, state.shown, state.send)
+    for table in tables:
         for key in [key for key in table if key not in racks]:
             del table[key]
     for key in [key for key, d in state.displays.items() if d.last.rack != racks[key]]:

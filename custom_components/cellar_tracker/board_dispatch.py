@@ -9,9 +9,11 @@ the session as a decimal string.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -32,6 +34,17 @@ from .board_protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+#: Seconds a call to a board may take before the dispatcher stops waiting
+#: (its outcome is then unknown: the controller keeps it reserved, and
+#: retries it as for a lost one), so a stalled call holds its board's queue
+#: up no longer than this.
+CALL_TIMEOUT = 10.0
+#: Calls kept per board queue: past it the oldest are dropped (never sent,
+#: so still reserved); commands already superseded go first.
+MAX_QUEUED = 16
+#: Calls remembered for diagnostics.
+HISTORY = 64
 
 
 def _boot(boot: int) -> str:
@@ -176,16 +189,29 @@ class BoardDispatch:
         self._queues: dict[str, list[tuple[Command, float]]] = {}
         self._draining: set[str] = set()
         self.closed = False
-        #: (board, action) of every call made, for diagnostics and tests.
-        self.calls: list[tuple[str, str]] = []
+        #: (board, action) of the newest calls made, for diagnostics.
+        self.calls: deque[tuple[str, str]] = deque(maxlen=HISTORY)
+        self.made = 0
         self.dropped = 0
         self.failed = 0
+        self.timed_out = 0
 
     @callback
     def send(self, key: str, command: Command) -> None:
         if self.closed:
             return
-        self._queues.setdefault(key, []).append((command, self._clock()))
+        queue = self._queues.setdefault(key, [])
+        queue.append((command, self._clock()))
+        if len(queue) > MAX_QUEUED:
+            # Behind a slow board: what is already superseded goes first,
+            # then the oldest. Nothing dropped was sent, so it stays reserved.
+            kept = [item for item in queue[:-1] if self._current(key, item[0])]
+            kept.append(queue[-1])
+            self.dropped += len(queue) - len(kept)
+            while len(kept) > MAX_QUEUED:
+                kept.pop(0)
+                self.dropped += 1
+            self._queues[key] = kept
         if key not in self._draining:
             self._draining.add(key)
             self.hass.async_create_task(self._drain(key))
@@ -225,8 +251,19 @@ class BoardDispatch:
             )
             return
         self.calls.append((key, action))
+        self.made += 1
         try:
-            await self.hass.services.async_call("esphome", service, data, blocking=True)
+            async with asyncio.timeout(CALL_TIMEOUT):
+                await self.hass.services.async_call("esphome", service, data, blocking=True)
+        except TimeoutError:
+            self.timed_out += 1
+            _LOGGER.warning(
+                "Sending %s to rack board %s took over %s s: its outcome is unknown, "
+                "kept reserved, sent again later",
+                action,
+                key,
+                CALL_TIMEOUT,
+            )
         except Exception as err:  # noqa: BLE001 - any failure is the same to us
             self.failed += 1
             _LOGGER.warning(

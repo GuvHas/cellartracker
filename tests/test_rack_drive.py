@@ -188,3 +188,16 @@ def test_a_board_driven_racks_attributes_are_unchanged():
     rack1 = coordinator.racks[0]
     attrs = rack_attributes(hass, rack1, "U" * rack1.cells, 0, NOW)
     assert attrs["picture"] != "." * rack1.cells
+
+
+def test_an_older_racks_grid_sensor_names_its_newest_send():
+    from cellar_tracker.board_protocol import Legacy, Levels
+
+    hass, coordinator, link = make({"Rack 1": "boards", "Rack 2": "events"})
+    call(hass, "show_overview", {})
+    rack1, rack2 = coordinator.racks
+    assert rack_attributes(hass, rack2, "U" * 49, 0, NOW)["send"] is None
+    sent = Levels(40, 90, (255, 140, 40))
+    link.legacy_sink("Rack 2", 41, [Legacy("replace_rack_levels", grid="." * 49, levels=sent)])
+    assert rack_attributes(hass, rack2, "U" * 49, 0, NOW)["send"] == 41
+    assert rack_attributes(hass, rack1, "U" * rack1.cells, 0, NOW)["send"] is None

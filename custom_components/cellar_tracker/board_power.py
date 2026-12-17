@@ -152,6 +152,14 @@ class BoardSpec:
 def board_bounds(
     spec: BoardSpec, grid: str, locator: tuple[Any, ...] | None, levels: Levels
 ) -> tuple[tuple[float, ...], float]:
+    """(mA per strand at the most, the least in total): board_row_bounds."""
+    high, low = board_row_bounds(spec, grid, locator, levels)
+    return high, sum(low)
+
+
+def board_row_bounds(
+    spec: BoardSpec, grid: str, locator: tuple[Any, ...] | None, levels: Levels
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
     """What ``spec``'s strands draw showing ``grid`` (or ``locator``) at
     ``levels``: mA per strand at the most, and the least in total; standing
     current included, each strand at most its limit.
@@ -174,12 +182,13 @@ def board_bounds(
         most = picture_rows(rack, drawn, levels.level, levels.ambient, feeds)
         least = picture_rows(rack, drawn, levels.level, levels.ambient, feeds, least=True)
         high = tuple(min(most[r], cap) for r in mine)
-        return high, sum(min(least[r], floor_cap) for r in mine)
+        return high, tuple(min(least[r], floor_cap) for r in mine)
     cell = parse_bin(locator[0])
     colour = locator[1]
     full = [scale_channel(int(c), levels.locate) for c in colour]
     floor = [0 if v == 0 else max(1, int(v * spec.pulse_floor_pct / 100 + 0.5)) for v in full]
-    high_rows, low_total = [], 0.0
+    high_rows: list[float] = []
+    low_rows: list[float] = []
     for r in mine:
         row_high = row_low = standing
         if cell is not None and cell[0] == r and 0 <= cell[1] < rack.cols:
@@ -187,8 +196,8 @@ def board_bounds(
             row_high += most_leds * MA_PER_FULL_CHANNEL * sum(full) / 255
             row_low += fewest * MA_PER_FULL_CHANNEL * sum(floor) / 255
         high_rows.append(min(row_high, cap))
-        low_total += min(row_low, floor_cap)
-    return tuple(high_rows), low_total
+        low_rows.append(min(row_low, floor_cap))
+    return tuple(high_rows), tuple(low_rows)
 
 
 def board_rows(
@@ -657,22 +666,61 @@ class BoardPower:
             return tuple(dict.fromkeys((g, None, lv) for g, _, lv in op.states))
         return op.states
 
+    def _schedule_rows(
+        self, st: _Board, states: Iterable[tuple[str, Any, Levels]]
+    ) -> tuple[list[tuple[float, ...]], list[tuple[float, ...]]]:
+        """Each state's (most, least) per strand, standing current included."""
+        highs: list[tuple[float, ...]] = []
+        lows: list[tuple[float, ...]] = []
+        spec = st.spec
+        for g, loc, lv in states:
+            if g == UNKNOWN:  # anything, dark included
+                highs.append((spec.strand_cap_ma,) * spec.row_count)
+                lows.append((spec.standing_ma / spec.row_count,) * spec.row_count)
+                continue
+            high_rows, low_rows = board_row_bounds(spec, g, loc, lv)
+            highs.append(high_rows)
+            lows.append(low_rows)
+        return highs, lows
+
     def _schedule_range(self, st: _Board, states: list[tuple[str, Any, Levels]]) -> Range:
         if not states:
             return self._maximum(st)  # nothing sent this run: unknown
-        rows: list[tuple[float, ...]] = []
-        lows: list[float] = []
-        for g, loc, lv in states:
-            if g == UNKNOWN:  # anything, dark included
-                rows.append((st.spec.strand_cap_ma,) * st.spec.row_count)
-                lows.append(st.spec.standing_ma)
-                continue
-            high_rows, low = board_bounds(st.spec, g, loc, lv)
-            rows.append(high_rows)
-            lows.append(low)
-        high = sum(reserve(*rows)) - st.spec.standing_ma
-        low = min(lows) - st.spec.standing_ma
+        highs, lows = self._schedule_rows(st, states)
+        high = sum(reserve(*highs)) - st.spec.standing_ma
+        # Row by row: its boards take a send each when they take it, so one
+        # half may show one state while the other shows another.
+        low = sum(min(rows) for rows in zip(*lows, strict=True)) - st.spec.standing_ma
         return Range(max(0.0, low) / 1000, max(0.0, high) / 1000)
+
+    def _admit_legacy(
+        self,
+        key: str,
+        new_states: list[tuple[str, Any, Levels]],
+        ranges: dict[str, Range],
+        contested: bool,
+    ) -> bool:
+        """A rack of older boards is several boards that each take a send
+        when they take it: while it lands, any row may still show any state
+        it may show now, or the new one. Admitted when every row's most in
+        the new states is within that row's least now (whichever board takes
+        it first, nothing rises), or - not contested - when the reservation
+        over both, row by row, fits the budget."""
+        st = self._boards[key]
+        now_states = self._schedule_states(st)
+        if now_states:
+            new_high, _ = self._schedule_rows(st, new_states)
+            _, now_low = self._schedule_rows(st, now_states)
+            ceiling = [min(rows) for rows in zip(*now_low, strict=True)]
+            most = [max(rows) for rows in zip(*new_high, strict=True)]
+            if all(m <= c + 1e-9 for m, c in zip(most, ceiling, strict=True)):
+                return True
+        if contested:
+            return False
+        both = self._schedule_range(st, [*now_states, *new_states])
+        others = sum(r.high for name, r in ranges.items() if name != key)
+        total = self.standing_a() + self.external_a + others + both.high
+        return total <= self.budget_a + 1e-9
 
     def _prune_schedule(self, st: _Board) -> None:
         if st.schedule and not st.schedule_held and st.online:
@@ -1078,7 +1126,10 @@ class BoardPower:
             # hold sent so far ends it any more.
             st.schedule = [replace(op, hold=0.0) for op in st.schedule]
             st.schedule_sent = (sent[0] if sent else None, sent[1] if sent else None, True)
-            return [Legacy("set_manual_control", manual=True)]
+            # Numbered too (never settled: Manual control keeps everything
+            # reserved), so a blueprint run it supersedes stops calling.
+            self._ops += 1
+            return [Legacy("set_manual_control", manual=True, op=self._ops)]
         if not st.schedule:
             # Whatever it shows from before this run counts until the first
             # action has had its two seconds.
@@ -1095,15 +1146,13 @@ class BoardPower:
         levels_differ = sent is None or sent[1] != want.levels
         if not picture_differs and not levels_differ:
             return []
-        old = ranges[key]
         if picture_differs:
-            new = self._schedule_range(st, states)
+            new_states = states
         else:
             last = st.schedule[-1]
-            new = self._schedule_range(
-                st, [(g, loc, want.levels) for g, loc, _ in self._op_states(last)]
-            )
-        if not self._admit_range(key, old, new, ranges, contested):
+            new_states = [(g, loc, want.levels) for g, loc, _ in self._op_states(last)]
+        new = self._schedule_range(st, new_states)
+        if not self._admit_legacy(key, new_states, ranges, contested):
             dark = "." * st.spec.rack.cells
             others = sum(r.high for name, r in ranges.items() if name != key)
             from_dark = self.standing_a() + self.external_a + others + new.high

@@ -699,6 +699,15 @@ class ReportTracker:
         self._candidate.pop(board, None)
         self._recheck.pop(board, None)
 
+    def probe_pending(self, board: str, boot: int, nonce: int) -> bool:
+        """Whether a probe_v2(boot, nonce) still asks an open question (a
+        queued one that was answered, or replaced, is not worth sending)."""
+        cand = self._candidate.get(board)
+        for chal in (cand.challenge if cand else None, self._recheck.get(board)):
+            if chal is not None and (chal.boot, chal.nonce) == (boot, nonce):
+                return True
+        return False
+
     def probes_due(self, board: str, now: float) -> list[tuple[int, int]]:
         """The probe_v2 calls to send now, (boot, nonce) each; records them."""
         out = []
@@ -907,6 +916,19 @@ class SessionTracker:
         delay = self._contest_delay.get(board, CONTEST_BACKOFF_FIRST)
         self._contest_delay[board] = min(delay * 2, CONTEST_BACKOFF_MAX)
         return delay
+
+    def open_pending(self, board: str, boot: int, nonce: int) -> bool:
+        """Whether an open_v2(boot, nonce) is still this run's current
+        attempt. The board opens a new session for every open it accepts,
+        the same nonce included, so one queued behind the open that made the
+        session this run's would take it away again."""
+        st = self._boards.get(board)
+        return (
+            st is not None
+            and st.boot == boot
+            and st.opening is not None
+            and st.opening.nonce == nonce
+        )
 
     def opens_due(self, board: str, now: float) -> list[tuple[int, int]]:
         """The open_v2 calls to send now, (boot, nonce) each; records them."""

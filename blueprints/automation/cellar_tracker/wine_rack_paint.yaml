@@ -211,7 +211,10 @@ actions:
           # Every board on the rack, every call in order. A call that fails
           # (a board not connected, an action missing) stops the run here:
           # the integration is not told, keeps everything the send may have
-          # lit reserved, and sends it again later.
+          # lit reserved, and sends it again later. Before every call the
+          # send must still be the rack's newest (the grid sensor's "send"):
+          # a run held up while a newer send went out stops, so nothing it
+          # would call can land after the newer send.
           - repeat:
               for_each: "{{ node_names }}"
               sequence:
@@ -220,6 +223,12 @@ actions:
                 - repeat:
                     for_each: "{{ trigger.event.data.actions }}"
                     sequence:
+                      - if:
+                          - condition: template
+                            value_template: >-
+                              {{ state_attr(grid_sensor, 'send') != trigger.event.data.op }}
+                        then:
+                          - stop: "A newer send replaced this one"
                       - action: "esphome.{{ node }}_{{ repeat.item.action }}"
                         data: "{{ repeat.item.data }}"
           # Every call was made: the integration's two seconds start now.

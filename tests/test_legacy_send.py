@@ -165,14 +165,20 @@ def test_the_sink_hears_each_send_before_the_event():
     assert [legacy_call(a) for a in actions] == data["actions"]
 
 
-def test_manual_control_is_sent_unnumbered():
+def test_manual_control_is_numbered_but_its_confirmation_settles_nothing():
+    """Numbered so that a blueprint run it supersedes stops calling; under
+    Manual control everything sent stays reserved whatever is confirmed."""
     cellar = legacy_cellar()
     settled(cellar, ROW2)
+    before = cellar.link.ctrl.range(R2)
     cellar.hass.bus.events.clear()
     ask(cellar, ROW2, manual=True)
     (data,) = sends(cellar)
-    assert data["op"] == 0
+    assert data["op"] > 0
     assert data["actions"] == [legacy_call(Legacy("set_manual_control", manual=True))]
+    confirm(cellar, data)
+    cellar.ticks(10)
+    assert cellar.link.ctrl.range(R2) == before
     assert not math.isnan(cellar.link.ctrl.range(R2).high)
 
 
@@ -217,6 +223,8 @@ class Blueprint:
 
         async def go():
             for data in pending:
+                # rack_power shows the newest send before its event is fired
+                self.world.set_attr("sensor.rack_2_grid", send=data["op"])
                 await self.runner.event(EVENT_RACK_SEND, data)
             for _ in range(50):
                 await asyncio.sleep(0)

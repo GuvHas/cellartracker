@@ -146,7 +146,7 @@ def test_manual_control_needs_no_confirmation_and_holds_everything():
     c.step(t)
     c.want("Rack 2", Want(ONE_ROW, None, FULL, manual=True))
     (manual,) = legacy(c.step(t + 1))
-    assert manual.action == "set_manual_control" and manual.op == 0
+    assert manual.action == "set_manual_control" and manual.op > 0
     high = c.range(SPEC.key).high
     for later in range(2, 40):
         c.step(t + later)
@@ -218,3 +218,66 @@ def test_manual_control_is_sent_once_while_a_send_waits():
     c.want("Rack 2", Want(ONE_ROW, None, FULL, manual=True))
     sent = [a for k in range(1, 200) for a in legacy(c.step(t + k * 0.5))]
     assert [a.action for a in sent] == ["set_manual_control"]
+
+
+# --- a rack of older boards is several boards (Gustav, 19:39Z P1-1) -------------
+
+RACK1 = Rack("Rack 1", 14, 13)
+LEGACY_RACK1 = BoardSpec(
+    "rack:rack 1", RACK1, 0, 14, 1300.0, (150, 120, 0), legacy=True, din_column=1
+)
+WHITE25 = Levels(25, 100, WHITE)
+LOWER = "." * 91 + "W" * 91  # 1B's rows lit
+UPPER = "W" * 91 + "." * 91  # 1A's rows lit
+
+
+def standing_a(spec: BoardSpec) -> float:
+    return spec.standing_ma / 1000
+
+
+def confirm_all(c: BoardPower, sent, t: float) -> None:
+    for key, action in sent:
+        if isinstance(action, Legacy) and action.op:
+            c.dispatched(key, action.op, t)
+
+
+def test_moving_the_light_from_one_half_to_the_other_never_reserves_past_the_budget():
+    """Both pictures cost 9.1 A; with 1A taking the new one before 1B drops
+    the old one, the rack draws 16.9 A. Admission costs every row at its
+    worst over both pictures - here that does not fit, so it goes through
+    dark first."""
+    c = BoardPower([LEGACY_RACK1], 14.0)
+    c.want("Rack 1", Want(LOWER, None, WHITE25))
+    t = 0.0
+    for _ in range(4):
+        confirm_all(c, c.step(t), t)
+        t += 3.0
+    assert standing_a(LEGACY_RACK1) + c.range(LEGACY_RACK1.key).high <= 14.0
+    c.want("Rack 1", Want(UPPER, None, WHITE25))
+    grids = []
+    for _ in range(8):
+        sent = c.step(t)
+        grids += [a.grid for _, a in sent if isinstance(a, Legacy) and a.grid]
+        reserved = standing_a(LEGACY_RACK1) + c.range(LEGACY_RACK1.key).high
+        assert reserved <= 14.0 + 1e-9, (t, reserved)
+        confirm_all(c, sent, t)
+        t += 3.0
+    assert grids == ["." * 182, UPPER], "through dark, then the new half"
+
+
+def test_a_change_within_every_rows_least_is_admitted_whatever_the_budget():
+    """Lights off, or a dimmer picture on the same rows: no row can draw more
+    than it may draw now, whichever board takes it first."""
+    c = BoardPower([LEGACY_RACK1], 14.0)
+    c.want("Rack 1", Want(LOWER, None, WHITE25))
+    t = 0.0
+    for _ in range(4):
+        confirm_all(c, c.step(t), t)
+        t += 3.0
+    c.budget_a = 0.5  # far over budget now
+    c.want("Rack 1", Want(LOWER, None, Levels(10, 100, WHITE)))
+    sent = c.step(t)
+    assert [a.action for _, a in sent] == ["set_levels"]
+    confirm_all(c, sent, t)
+    c.want("Rack 1", Want("." * 182, None, WHITE25))
+    assert [a.grid for _, a in c.step(t + 3.0)] == ["." * 182]

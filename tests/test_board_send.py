@@ -397,3 +397,168 @@ def test_an_outside_action_on_a_driven_board_is_raised_for_ten_minutes():
     assert "board_outside_actions" in issues(cellar.hass)
     cellar.ticks(3)
     assert "board_outside_actions" not in issues(cellar.hass)
+
+
+# --- who drives while the board history is uncertain (Gustav 19:39Z P1-3) -------
+
+
+def unreadable_cellar(monkeypatch, boards=()):
+    import test_board_link
+
+    original = test_board_link.Hass.__init__
+
+    def broken_store(self):
+        original(self)
+        self.storage_load_error = OSError("disk")
+
+    monkeypatch.setattr(test_board_link.Hass, "__init__", broken_store)
+    return Cellar(boards=boards)
+
+
+def test_an_unreadable_history_with_no_board_seen_yet_never_falls_back(monkeypatch):
+    """Home Assistant starting with the board store unreadable and ESPHome
+    not connected yet: no board is known, but that proves nothing. The racks
+    stay with the controller (conservatively reserved), not the 0.0.47 path."""
+    cellar = unreadable_cellar(monkeypatch)
+    from cellar_tracker.board_directory import directory_tracker
+
+    assert not directory_tracker(cellar.hass).history_complete
+    assert cellar.link.driver("Rack 1") == "boards"
+    assert cellar.link.driver("Rack 2") == "boards"
+    assert cellar.link.ctrl.external_a > 14.0, "every row at full white"
+
+
+def test_the_racks_stay_driven_once_the_history_is_read_and_the_boards_appear(monkeypatch):
+    from test_board_directory import add_board
+
+    cellar = unreadable_cellar(monkeypatch)
+    cellar.hass.storage_load_error = None
+    for name in ("1a", "1b", "r2"):
+        from test_board_link import BOOTS, NAMES, model
+
+        cellar.models[name] = model(NAMES[name], BOOTS[name])
+        add_board(cellar.hass, name, state=cellar.models[name].reports[-1])
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "create"})
+    from test_board_directory import fire_timers
+
+    fire_timers(cellar.hass, 10)  # the store is read again
+    cellar.ticks(30)
+    from cellar_tracker.board_directory import directory_tracker
+
+    assert directory_tracker(cellar.hass).history_complete
+    assert cellar.link.driver("Rack 1") == "boards"
+
+
+def test_a_complete_history_with_no_board_keeps_the_0_0_47_path():
+    cellar = Cellar(boards=())
+    from cellar_tracker.board_directory import directory_tracker
+
+    assert directory_tracker(cellar.hass).history_complete
+    assert cellar.link.driver("Rack 1") is None
+
+
+# --- stale handshakes (Gustav 19:39Z P2-1) ---------------------------------------
+
+
+def test_a_delayed_duplicate_open_after_ownership_is_dropped():
+    """The board opens a new session for every open it accepts, the same
+    nonce included: a retry queued behind the open that succeeded would take
+    the session this run just got."""
+    cellar, esphome = live()
+    owned = cellar.link.ctrl.sessions.owned(R2)
+    (opened,) = [c for n, c in esphome.given if n == "r2" and isinstance(c, Open)][-1:]
+    calls = len(esphome.calls)
+    cellar.link.dispatch.send(R2, opened)  # the duplicate, still queued
+    cellar.hass.settle()
+    assert esphome.calls[calls:] == []
+    assert cellar.link.ctrl.sessions.owned(R2) == owned
+    assert cellar.models["r2"].session == owned[1]
+
+
+def test_an_obsolete_probe_is_dropped():
+    cellar, esphome = live()
+    (probe,) = [c for n, c in esphome.given if n == "r2" and isinstance(c, Probe)][-1:]
+    calls = len(esphome.calls)
+    cellar.link.dispatch.send(R2, probe)  # answered long ago
+    cellar.hass.settle()
+    assert esphome.calls[calls:] == []
+
+
+def test_a_pending_open_still_goes():
+    cellar = Cellar(connect=False)
+    esphome = Esphome(cellar)
+    cellar.ticks(1)
+    opens = [c for n, c in esphome.given if isinstance(c, Open)]
+    probes = [c for n, c in esphome.given if isinstance(c, Probe)]
+    assert opens or probes, "handshakes go while they are the current attempt"
+    cellar.owned_all()
+
+
+# --- a call that never returns (Gustav 19:39Z P2-2) -------------------------------
+
+
+def test_a_call_that_never_returns_times_out_and_holds_up_no_other_board(monkeypatch):
+    import asyncio
+
+    from cellar_tracker import board_dispatch
+
+    monkeypatch.setattr(board_dispatch, "CALL_TIMEOUT", 0.2)
+    cellar, esphome = live()
+    loop_times: dict[str, float] = {}
+    hung = esphome._handler
+
+    def handler(name, action):
+        inner = hung(name, action)
+
+        async def handle(call):
+            if name == "r2" and action == "paint_v2":
+                loop_times["r2"] = asyncio.get_running_loop().time()
+                await asyncio.Event().wait()  # never returns
+            if name == "1a" and action == "paint_v2":
+                loop_times["1a"] = asyncio.get_running_loop().time()
+            await inner(call)
+
+        return handle
+
+    for name in ("1a", "r2"):
+        cellar.hass.services.async_register(
+            "esphome", f"winerack{name}led_paint_v2", handler(name, "paint_v2")
+        )
+    cellar.clock.now += 1.0
+    cellar.link.ctrl.want("Rack 2", Want(ROW2, None, LV))
+    cellar.link.ctrl.want("Rack 1", Want("U" * 182, None, LV))
+    cellar.link.send_due()
+    tasks = list(cellar.hass.tasks)
+    cellar.hass.tasks.clear()
+
+    async def together():
+        await asyncio.gather(*tasks)
+
+    asyncio.run(together())
+    assert loop_times["1a"] < loop_times["r2"] + 0.2, "1A was not held up by rack 2"
+    dispatch = cellar.link.dispatch
+    assert dispatch.timed_out == 1
+    assert cellar.link.ctrl.outstanding(R2), "its outcome is unknown: still reserved"
+
+
+def test_the_call_history_is_bounded():
+    from cellar_tracker.board_dispatch import HISTORY
+
+    cellar, esphome = live()
+    for i in range(HISTORY + 20):
+        want_r2(cellar, ROW2 if i % 2 else DARK2)
+        cellar.ticks(1)
+    dispatch = cellar.link.dispatch
+    assert len(dispatch.calls) == HISTORY
+    assert dispatch.made > HISTORY
+
+
+def test_superseded_work_does_not_pile_up_behind_a_slow_board():
+    from cellar_tracker.board_dispatch import MAX_QUEUED
+
+    cellar, esphome = live()
+    for i in range(3 * MAX_QUEUED):
+        queue(cellar, ROW2 if i % 2 else DARK2)
+    assert len(cellar.link.dispatch._queues[R2]) <= MAX_QUEUED
+    cellar.hass.settle()
+    assert given_to(esphome, "r2")[-1].grid == (ROW2 if (3 * MAX_QUEUED - 1) % 2 else DARK2)

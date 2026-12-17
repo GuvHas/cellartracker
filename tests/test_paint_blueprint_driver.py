@@ -53,6 +53,8 @@ def make(driver):
     }
     if driver is not None:
         attrs["driver"] = driver
+    if driver == "events":
+        attrs["send"] = 7  # the newest send (send_data's)
     world.set(GRID, ROW, **attrs)
     runner = Runner(
         world,
@@ -190,3 +192,55 @@ def test_without_a_driver_the_blueprint_paints_as_before(driver):
     world, runner = make(driver)
     asyncio.run(every_trigger(world, runner, send=False))
     assert world.calls, "0.0.47 behaviour"
+
+
+def test_a_run_held_up_while_a_newer_send_went_out_makes_no_more_calls():
+    """Gustav's 19:39Z P1-2: send 6 stalls after its call to 1A; Lights off
+    (send 7) goes out and is confirmed; send 6 must not go on to light 1B."""
+    world, runner = make("events")
+    world.set_attr(GRID, send=6)
+    world.call_latency = lambda call: (
+        10.0 if call.action.startswith("esphome.winerack1aled") else 0.0
+    )
+    dark = "." * CELLS
+
+    async def go():
+        await runner.event(EVENT_RACK_SEND, send_data(op=6))
+        await world.advance(1)  # 1A's call made, the run waits on it
+        world.call_latency = 0.0
+        world.set_attr(GRID, send=7)
+        await runner.event(
+            EVENT_RACK_SEND,
+            send_data(op=7, actions=[Legacy("replace_rack_levels", grid=dark, levels=LV, op=7)]),
+        )
+        await world.advance(20)
+        await runner.settle()
+
+    asyncio.run(go())
+    calls = [(a.split("_", 1)[0], d.get("grid")) for a, d in world.sent()]
+    assert calls == [
+        ("esphome.winerack1aled", ROW),  # send 6, before send 7 existed
+        ("esphome.winerack1aled", dark),
+        ("esphome.winerack1bled", dark),
+    ]
+    assert world.fired == [(EVENT_RACK_SENT, {"location": "Rack 1", "op": 7})]
+
+
+def test_manual_control_stops_a_run_it_replaces():
+    world, runner = make("events")
+    world.set_attr(GRID, send=6)
+    world.call_latency = 5.0
+
+    async def go():
+        await runner.event(EVENT_RACK_SEND, send_data(op=6))
+        await world.advance(1)
+        world.set_attr(GRID, send=8)
+        manual = [Legacy("set_manual_control", manual=True, op=8)]
+        await runner.event(EVENT_RACK_SEND, send_data(op=8, actions=manual))
+        await world.advance(30)
+        await runner.settle()
+
+    asyncio.run(go())
+    sent = [a.rsplit("_", 1)[-1] if "manual" not in a else "manual" for a, _ in world.sent()]
+    assert sent.count("manual") == 2
+    assert len(world.sent()) == 3, "send 6 made only the call it had started"

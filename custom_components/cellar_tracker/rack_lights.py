@@ -354,7 +354,7 @@ def rack_attributes(
     request is still waiting for room.
     """
     # Imported here: the budget reads this module's state.
-    from .rack_power import admitted, levels_attribute, rack_driver
+    from .rack_power import admitted, legacy_send_number, levels_attribute, rack_driver
 
     current = locator(hass, rack.location, now)
     overview = None if grid is None else styled_overview(hass, rack, grid)
@@ -374,6 +374,9 @@ def rack_attributes(
         # Who sends to the rack (docs 8.6): the paint blueprint sends nothing
         # to a rack whose boards the integration drives.
         "driver": rack_driver(hass, rack.location),
+        # A rack of older boards: the newest send. The paint blueprint makes
+        # a send's calls only while this is still its number.
+        "send": legacy_send_number(hass, rack.location),
         "levels": levels_attribute(hass, rack.location),
         "showing": rack_showing(hass, rack.location, idle_off),
         "highlight_grid": highlight_grid(hass, rack.location),

@@ -526,10 +526,15 @@ class BoardLink:
         them; nothing else sends to the rack - an older board sharing it is
         left alone, its rows reserved at full white). ``events``: a legacy
         rack, sent the controller's legacy actions as the events the paint
-        blueprint answers. None: no rack board is known at all, so the racks
-        stay as in 0.0.47."""
+        blueprint answers. None: no rack board is known at all and the board
+        history is complete - only then do the racks stay as in 0.0.47. With
+        the history unreadable or lost, no board known proves nothing (ESPHome
+        may not have registered them yet): the controller keeps the racks,
+        reserved conservatively (Gustav, 2026-12-17 19:39Z P1-3)."""
         tracker = directory_tracker(self.hass)
-        if self.closed or tracker is None or not tracker.result.known:
+        if self.closed or tracker is None:
+            return None
+        if not tracker.result.known and tracker.history_complete:
             return None
         rack = tracker.result.racks.get(location_key(location))
         if rack is None:
@@ -608,12 +613,16 @@ class BoardLink:
         call: the link is open, the board reachable, and - for a sequenced
         command - it targets the board's owned session on its established
         boot and is the newest on at least one channel it carries (the
-        board would ignore it otherwise, docs 4.2). Probes and opens
-        establish boots and sessions, so they need only a reachable board."""
+        board would ignore it otherwise, docs 4.2). A probe or an open must
+        still be the current question to its boot (same boot and nonce): the
+        board opens a new session for every open it accepts, so a duplicate
+        queued behind the one that succeeded would take the session away."""
         if self.closed or key not in self._reachable:
             return False
-        if isinstance(command, (Probe, Open)):
-            return True
+        if isinstance(command, Probe):
+            return self.ctrl.reports.probe_pending(key, command.boot, command.nonce)
+        if isinstance(command, Open):
+            return self.ctrl.sessions.open_pending(key, command.boot, command.nonce)
         session = getattr(command, "session", None)
         if self.ctrl.sessions.owned(key) != (command.boot, session):  # type: ignore[union-attr]
             return False

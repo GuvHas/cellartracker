@@ -660,6 +660,20 @@ action lands, in order, within two seconds - not proven, which is why it is
 never `confirmed`. Its states are costed with the board's feed end like
 any other board's.
 
+A legacy rack is one logical spec, but its boards receive each call on
+their own (rack 1: 1A and 1B), so between two operations any row can show
+either operation's state. Admission is therefore row by row (Gustav's
+review of 888e0d7, P1): an operation is admitted when every row's highest
+draw over the new states is within that row's lowest draw over everything
+still reserved (a provable decrease), or else - not contested - when
+standing + external + the other boards + the rack's reserved range over
+everything still reserved *and* the new states, taken as the per-row union
+(each row at its highest), fits the budget. Otherwise it waits and the rack
+first goes dim or dark. The low side of the reserved range is likewise the
+sum of each row's own lowest, never the whole rack's lowest state. Moving
+light from 1B to 1A at 25 % white (9.116 A at either end, 16.917 A if 1A
+lands first) so goes dark first.
+
 ### 8.4 Discovery, identity and topology
 
 Phase 3 (`board_topology.py`, pure; `board_directory.py`, the Home Assistant
@@ -970,7 +984,12 @@ keeps working out what each rack is asked for - picture, locator, Manual
 control, and the effective levels (one common factor within the budget) - and
 hands each rack to the controller as a `Want`. It no longer sends anything
 itself for a rack the controller drives; its 0.0.47 path stays only for an
-installation with no rack board known at all.
+installation with no rack board known at all, *and* whose board history was
+read completely. With history unreadable, lost or not yet loaded (or
+ESPHome still registering its devices), the controller drives and every
+rack board it cannot see is reserved at the largest board's maximum
+(8.5), so a pending lighting request waits instead of going out unchecked
+(Gustav's review of 888e0d7, P1).
 
 **0.0.48 boards: the integration calls the board.** Each command
 `BoardPower.step` returns goes to the board's own ESPHome action,
@@ -988,10 +1007,19 @@ levels number were decided since: the board would ignore it, 4.2). So an
 all-dark paint (Lights off) queued behind obsolete pictures goes next, while
 a picture still needed goes even if its levels were superseded. A locate
 goes with the hold it has left at that moment, and not at all if its hold
-ran out in the queue: a hold is never restarted by waiting. A call that cannot be made (no such action,
-the board unreachable, an exception, a timeout) changes nothing the
+ran out in the queue: a hold is never restarted by waiting. A probe or an
+open goes only while it is still the current attempt - its boot and nonce
+are the ones the report tracker or session tracker is waiting on - and an
+obsolete one is dropped. A call that cannot be made (no such action,
+the board unreachable, an exception) changes nothing the
 controller holds: the command stays outstanding and reserved until a report
 covers it, and the ordinary retry and recovery (section 6) send it again.
+A call that does not return within 10 s is abandoned the same way: its
+outcome is unknown, so what it may light stays reserved, but the board's
+queue moves on. A board's queue holds at most 16 commands: past that the
+ones no longer current go first, then the oldest; the newest is always
+kept, and every drop is counted (a dropped command stays reserved like a
+failed one). The dispatcher remembers only its last 64 calls.
 Sequenced commands are sent only in a session this run owns on an
 established boot; probes and opens are what establish them.
 
@@ -1019,8 +1047,17 @@ controller's alone:
 - One send at a time per rack (the automation runs in parallel mode, and a
   second send's calls could land between the first's). An unconfirmed send
   is sent again with a new number after 10 s, then 20, 40 and 60 s (cap);
-  a confirmation puts the wait back to 10 s. Manual control is sent once,
-  unnumbered: while it may hold, everything sent stays reserved anyway.
+  a confirmation puts the wait back to 10 s. Manual control is numbered
+  like any send, but its confirmation settles nothing: while it may hold,
+  everything sent stays reserved anyway.
+- The grid sensor names the newest send (attribute `send`). Right before
+  each of its calls the blueprint checks that its run's number is still
+  that one and stops otherwise, so a run held up (a slow board, a stalled
+  call) makes no call after a newer send - a Lights off, a Manual change,
+  a resend - went out. A call already in flight when the newer send goes
+  out can still land; that is why everything an unconfirmed send may light
+  stays reserved until a later send is confirmed (FIFO), and a superseded
+  send never settles anything itself.
 - Each run numbers its sends from a random start, so a confirmation the
   blueprint sends for the run before a reload matches nothing. A
   confirmation that is malformed, for a number this run did not give or for
@@ -1049,8 +1086,15 @@ blueprint makes only the controller's sends; `blueprint` (or none, before
 | 0.0.48 | 0.0.48 | 0.0.48 | the integration only (`driver: boards`) |
 | 0.0.48 | older | 0.0.48 | the blueprint, only the controller's confirmed sends (`driver: events`) |
 | 0.0.48 | 0.0.48 | older | the integration, and the old blueprint too - raised in Repairs, not silent (below) |
-| 0.0.48 | mixed in a rack | 0.0.48 | the integration to the 0.0.48 board; the older one's rows held at full white (8.5) |
+| 0.0.48 | mixed in a rack | 0.0.48 | the integration to the 0.0.48 board; the older one's rows held at full white (8.5) - see below |
 | 0.0.48 | unavailable | any | nothing; every reservation kept (8.5) |
+
+*Mixed in a rack* is safe but not usable: with 1A upgraded and 1B still
+older, 1B's seven rows have no owner the integration can confirm, so they
+are reserved at full white, 7 x 74 x 61 mA = 31.598 A, far over the 14 A
+budget, and every increase on every rack waits. Upgrade all three boards
+before activating the 0.0.48 integration (Gustav approved this
+conservative handling in his review of 888e0d7).
 
 An older blueprint cannot be stopped from Home Assistant, so it is found
 and raised instead:
