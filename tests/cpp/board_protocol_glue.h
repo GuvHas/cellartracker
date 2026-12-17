@@ -17,10 +17,11 @@ inline std::string report(Sim &sim) {
 #include BP_INC(picture_text)
 #include BP_INC(report_text)
   const std::string text =
-      picture_text(sim.cells, sim.sent, sim.located, sim.lit_r, sim.lit_g, sim.lit_b, sim.locate_seq);
+      picture_text(sim.cells, sim.sent, sim.located, sim.lit_r, sim.lit_g, sim.lit_b,
+                   sim.locate_session, sim.locate_seq);
   return report_text(sim.boot, sim.counter, sim.pseq, sim.lseq, report_crc32(text), sim.level,
                      sim.locate_level, sim.amb_r, sim.amb_g, sim.amb_b, sim.manual, sim.legacy,
-                     sim.refused, sim.probe);
+                     sim.refused, sim.probe, sim.session, sim.session_nonce);
 }
 
 /// The publish_display_state script. Returns false where the board restarts.
@@ -55,15 +56,21 @@ inline int v2(Sim &sim, const V2Args &w) {
 #include BP_INC(take_v2)
   const V2Command command{w.kind, w.boot, static_cast<int>(w.pseq), static_cast<int>(w.lseq),
                           w.grid, w.replace, w.bin, w.red, w.green, w.blue, w.seconds, w.level,
-                          w.locate_level, w.amb_r, w.amb_g, w.amb_b, w.manual, w.nonce};
+                          w.locate_level, w.amb_r, w.amb_g, w.amb_b, w.manual, w.nonce,
+                          w.session};
   const V2Board held{sim.boot,  sim.cells,     &sim.sent,         &sim.located,  &sim.lit_r,
                      &sim.lit_g, &sim.lit_b,   &sim.locate_seq,   &sim.started,  &sim.manual,
                      &sim.level, &sim.locate_level, &sim.amb_r,   &sim.amb_g,    &sim.amb_b,
-                     &sim.pseq,  &sim.lseq,    &sim.refused,      &sim.probe};
+                     &sim.pseq,  &sim.lseq,    &sim.refused,      &sim.probe,
+                     &sim.session, &sim.session_nonce, &sim.locate_session};
   int todo = 0;
   const int verdict = take_v2(command, millis(), held, &todo);
   if (todo & kV2StopHold) sim.hold_left = -1;
   if (todo & kV2StartHold) sim.hold_left = held_for(w.seconds);
+  if (todo & kV2Reboot) {
+    sim.must_reboot = true;  // open_v2 restarts the board instead: no report
+    return verdict;
+  }
   (void) kV2Render;
   (void) kV2Applied;
   (void) kV2Idempotent;
@@ -74,6 +81,7 @@ inline int v2(Sim &sim, const V2Args &w) {
   (void) kV2Levels;
   (void) kV2Manual;
   (void) kV2Probe;
+  (void) kV2Open;
   publish(sim);
   return verdict;
 }
@@ -123,6 +131,7 @@ inline bool legacy(Sim &sim, const LegacyArgs &w) {
       start_locate(row * kRackCols + col, locate_colour(w.red, w.green, w.blue), millis(),
                    &sim.located, &sim.lit_r, &sim.lit_g, &sim.lit_b, &sim.started, &sim.manual);
       sim.locate_seq = 0;
+      sim.locate_session = 0;
       sim.hold_left = w.seconds > 0 ? held_for(w.seconds) : -1;
       taken = true;
     }

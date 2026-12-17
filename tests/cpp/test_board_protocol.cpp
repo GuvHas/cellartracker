@@ -28,6 +28,9 @@ struct Sim {
   int located{-1};
   int lit_r{0}, lit_g{0}, lit_b{0};
   uint32_t locate_seq{0};
+  uint32_t locate_session{0};
+  uint32_t session{0}, session_nonce{0};
+  bool must_reboot{false};
   uint32_t started{0};
   bool manual{false};
   int level{100}, locate_level{100};
@@ -49,6 +52,7 @@ struct V2Args {
   int amb_r{0}, amb_g{0}, amb_b{0};
   bool manual{false};
   int nonce{0};
+  std::string session;
 };
 
 struct LegacyArgs {
@@ -176,39 +180,49 @@ std::vector<Result> run_scenarios(int *per_board = nullptr) {
       V2Args w;
       w.kind = 0;
       w.boot = a[1];
-      w.pseq = std::stoll(a[2]);
-      w.lseq = std::stoll(a[3]);
-      w.grid = a[4];
-      w.replace = a[5] == "1";
-      levels(a, 6, w.level, w.locate_level, w.amb_r, w.amb_g, w.amb_b);
+      w.session = a[2];
+      w.pseq = std::stoll(a[3]);
+      w.lseq = std::stoll(a[4]);
+      w.grid = a[5];
+      w.replace = a[6] == "1";
+      levels(a, 7, w.level, w.locate_level, w.amb_r, w.amb_g, w.amb_b);
       verdict = verdict_name(ops->v2(sim, w));
     } else if (word == "locate") {
       V2Args w;
       w.kind = 1;
       w.boot = a[1];
-      w.pseq = std::stoll(a[2]);
-      w.lseq = std::stoll(a[3]);
-      w.grid = a[4];
-      w.bin = a[5];
-      w.red = num(a[6]);
-      w.green = num(a[7]);
-      w.blue = num(a[8]);
-      w.seconds = num(a[9]);
-      levels(a, 10, w.level, w.locate_level, w.amb_r, w.amb_g, w.amb_b);
+      w.session = a[2];
+      w.pseq = std::stoll(a[3]);
+      w.lseq = std::stoll(a[4]);
+      w.grid = a[5];
+      w.bin = a[6];
+      w.red = num(a[7]);
+      w.green = num(a[8]);
+      w.blue = num(a[9]);
+      w.seconds = num(a[10]);
+      levels(a, 11, w.level, w.locate_level, w.amb_r, w.amb_g, w.amb_b);
       verdict = verdict_name(ops->v2(sim, w));
     } else if (word == "levels") {
       V2Args w;
       w.kind = 2;
       w.boot = a[1];
-      w.lseq = std::stoll(a[2]);
-      levels(a, 3, w.level, w.locate_level, w.amb_r, w.amb_g, w.amb_b);
+      w.session = a[2];
+      w.lseq = std::stoll(a[3]);
+      levels(a, 4, w.level, w.locate_level, w.amb_r, w.amb_g, w.amb_b);
       verdict = verdict_name(ops->v2(sim, w));
     } else if (word == "manual") {
       V2Args w;
       w.kind = 3;
       w.boot = a[1];
-      w.pseq = std::stoll(a[2]);
-      w.manual = a[3] == "1";
+      w.session = a[2];
+      w.pseq = std::stoll(a[3]);
+      w.manual = a[4] == "1";
+      verdict = verdict_name(ops->v2(sim, w));
+    } else if (word == "open") {
+      V2Args w;
+      w.kind = 5;
+      w.boot = a[1];
+      w.nonce = static_cast<int>(std::stoll(a[2]));
       verdict = verdict_name(ops->v2(sim, w));
     } else if (word == "probe") {
       V2Args w;
@@ -248,6 +262,28 @@ std::vector<Result> run_scenarios(int *per_board = nullptr) {
 
 }  // namespace
 
+void open_session(Sim &sim, int nonce = 7001) {
+  V2Args w;
+  w.kind = 5;
+  w.boot = "8fa21c04";
+  w.nonce = nonce;
+  REQUIRE(r2::v2(sim, w) == 0);
+}
+
+V2Args dark_paint(const std::string &session, long long seq) {
+  V2Args w;
+  w.kind = 0;
+  w.boot = "8fa21c04";
+  w.session = session;
+  w.pseq = seq;
+  w.lseq = seq;
+  w.grid = std::string(49, '.');
+  w.replace = true;
+  w.level = w.locate_level = 50;
+  w.amb_r = 1;
+  return w;
+}
+
 TEST_SUITE("board protocol") {
   TEST_CASE("every board reproduces the shared scenarios exactly") {
     const auto results = run_scenarios();
@@ -277,8 +313,10 @@ TEST_SUITE("board protocol") {
   TEST_CASE("a bin id with an embedded NUL is refused, not cut short") {
     Sim sim;
     r2::boot(sim, 0x8fa21c04u, 255, 140, 40);
+    open_session(sim);
     V2Args w;
     w.kind = 1;
+    w.session = "1";
     w.boot = "8fa21c04";
     w.pseq = 1;
     w.lseq = 1;
@@ -293,8 +331,10 @@ TEST_SUITE("board protocol") {
   TEST_CASE("a hold longer than an hour is clamped like hold_locator") {
     Sim sim;
     r2::boot(sim, 0x8fa21c04u, 255, 140, 40);
+    open_session(sim);
     V2Args w;
     w.kind = 1;
+    w.session = "1";
     w.boot = "8FA21C04";  // either case
     w.pseq = 1;
     w.lseq = 1;
@@ -305,5 +345,48 @@ TEST_SUITE("board protocol") {
     w.amb_r = 1;
     CHECK(r2::v2(sim, w) == 0);
     CHECK(sim.hold_left == 3600);
+  }
+
+  TEST_CASE("a board restarts rather than wrap its session counter") {
+    Sim sim;
+    r2::boot(sim, 0x8fa21c04u, 255, 140, 40);
+    sim.session = 0xFFFFFFFFu;
+    sim.session_nonce = 9;
+    V2Args w;
+    w.kind = 5;
+    w.boot = "8fa21c04";
+    w.nonce = 10;
+    const size_t reports = sim.reports.size();
+    r2::v2(sim, w);
+    CHECK(sim.must_reboot);
+    CHECK(sim.session == 0xFFFFFFFFu);
+    CHECK(sim.reports.size() == reports);
+  }
+
+  TEST_CASE("a session is a plain decimal of the current session, nothing else") {
+    Sim sim;
+    r2::boot(sim, 0x8fa21c04u, 255, 140, 40);
+    for (int i = 0; i < 12; i++) open_session(sim, 100 + i);  // session 12
+    for (const char *bad : {"", "0", "012", "12 ", "+12", "-12", "1a", "4294967308", "11", "13",
+                            "99999999999"}) {
+      CAPTURE(bad);
+      CHECK(r2::v2(sim, dark_paint(bad, 1)) == 3);
+    }
+    CHECK(sim.pseq == 0);
+    CHECK(r2::v2(sim, dark_paint("12", 1)) == 0);
+  }
+
+  TEST_CASE("the longest report fits the board's buffer") {
+    Sim sim;
+    r2::boot(sim, 0xffffffffu, 255, 255, 255);
+    sim.counter = 0xFFFFFFFEu;
+    sim.pseq = sim.lseq = 2147483647u;
+    sim.legacy = sim.refused = 0xFFFFFFFFu;
+    sim.probe = 2147483647u;
+    sim.session = 0xFFFFFFFFu;
+    sim.session_nonce = 2147483647u;
+    sim.manual = true;
+    r2::publish(sim);
+    CHECK(sim.reports.back().find("|q2147483647|e4294967295.2147483647") != std::string::npos);
   }
 }

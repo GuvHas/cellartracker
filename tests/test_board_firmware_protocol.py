@@ -36,6 +36,7 @@ PUBLISH = {"script.execute": "publish_display_state"}
 V2_ACTIONS = {
     "paint_v2": {
         "boot": "string",
+        "session": "string",
         "pseq": "int",
         "lseq": "int",
         "grid": "string",
@@ -48,6 +49,7 @@ V2_ACTIONS = {
     },
     "locate_v2": {
         "boot": "string",
+        "session": "string",
         "pseq": "int",
         "lseq": "int",
         "grid": "string",
@@ -64,6 +66,7 @@ V2_ACTIONS = {
     },
     "levels_v2": {
         "boot": "string",
+        "session": "string",
         "lseq": "int",
         "level": "int",
         "locate_level": "int",
@@ -71,8 +74,9 @@ V2_ACTIONS = {
         "ambient_g": "int",
         "ambient_b": "int",
     },
-    "manual_v2": {"boot": "string", "pseq": "int", "manual": "bool"},
+    "manual_v2": {"boot": "string", "session": "string", "pseq": "int", "manual": "bool"},
     "probe_v2": {"boot": "string", "nonce": "int"},
+    "open_v2": {"boot": "string", "nonce": "int"},
 }
 
 LEGACY_ACTIONS = (
@@ -123,8 +127,8 @@ def test_each_sequenced_action_decides_through_take_v2_and_always_answers(name, 
     assert "${take_v2}" in body
     assert "take_v2(" in body
     assert steps[-1] == PUBLISH
-    # a probe changes nothing, so it has nothing to render or time
-    assert ({"script.execute": "after_v2"} in steps) == (action != "probe_v2")
+    # a probe or an open changes nothing drawn: nothing to render or time
+    assert ({"script.execute": "after_v2"} in steps) == (action not in ("probe_v2", "open_v2"))
     for variable in V2_ACTIONS[action]:
         assert variable in body
 
@@ -162,6 +166,9 @@ def test_the_display_state_sensor_is_diagnostic(name):
         ("picture_sent", "bool", "false"),
         ("locate_seq", "uint32_t", "0"),
         ("probe_nonce", "uint32_t", "0"),
+        ("session_id", "uint32_t", "0"),
+        ("session_nonce", "uint32_t", "0"),
+        ("locate_session", "uint32_t", "0"),
     ],
 )
 def test_the_protocol_state_starts_over_with_each_boot(name, gid, kind, initial):
@@ -197,6 +204,9 @@ def test_the_report_is_built_by_the_tested_lambdas(name):
         "id(legacy_count)",
         "id(refused_count)",
         "id(probe_nonce)",
+        "id(session_id)",
+        "id(session_nonce)",
+        "id(locate_session)",
         "id(display_state).publish_state",
         "safe_reboot",
     ):
@@ -213,3 +223,17 @@ def test_a_hold_that_runs_out_is_reported(name):
 def test_a_legacy_locate_is_not_mistaken_for_a_sequenced_one(name):
     body = _text(_actions(NODES[name])["light_bin"]["then"])
     assert "id(locate_seq) = 0" in body
+    assert "id(locate_session) = 0" in body
+
+
+@pytest.mark.parametrize("name", sorted(NODES))
+def test_a_full_session_counter_restarts_the_board(name):
+    body = _text(_actions(NODES[name])["open_v2"]["then"])
+    assert "kV2Reboot" in body and "App.safe_reboot()" in body
+
+
+@pytest.mark.parametrize("name", sorted(NODES))
+@pytest.mark.parametrize("action", ["paint_v2", "locate_v2", "levels_v2", "manual_v2"])
+def test_every_sequenced_command_hands_its_session_to_take_v2(name, action):
+    body = _text(_actions(NODES[name])[action]["then"])
+    assert "session};" in "".join(body.split()), "the command carries the session"

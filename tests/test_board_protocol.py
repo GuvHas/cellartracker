@@ -38,6 +38,7 @@ from cellar_tracker.board_protocol import (
     Levels,
     Locate,
     Manual,
+    Open,
     Paint,
     Probe,
     Range,
@@ -70,8 +71,9 @@ L50 = Levels(50, 70, AMBIENT)
 VECTORS = Path(__file__).with_name("board_protocol_vectors.txt")
 
 
-def rack2(boot: int = BOOT) -> BoardModel:
-    return BoardModel(
+def rack2(boot: int = BOOT, *, opened: bool = True) -> BoardModel:
+    """Rack 2's board, with session 1 open unless ``opened`` is False."""
+    board = BoardModel(
         location="Rack 2",
         first_row=0,
         row_count=7,
@@ -81,14 +83,20 @@ def rack2(boot: int = BOOT) -> BoardModel:
         ambient=AMBIENT,
         locate_default=LOCATE_DEFAULT,
     )
+    if opened:
+        assert board.accept(Open(boot=boot, nonce=7001)) == Verdict.APPLIED
+    return board
 
 
-def paint(pseq, lseq, grid=GRID, levels=L50, replace_=True, boot=BOOT):
-    return Paint(boot=boot, pseq=pseq, lseq=lseq, grid=grid, replace=replace_, levels=levels)
+def paint(pseq, lseq, grid=GRID, levels=L50, replace_=True, boot=BOOT, session=1):
+    return Paint(
+        boot=boot, pseq=pseq, lseq=lseq, grid=grid, replace=replace_, levels=levels, session=session
+    )
 
 
-def locate(pseq, lseq, bin_id="C5", seconds=120, grid=GRID, levels=L50, boot=BOOT):
+def locate(pseq, lseq, bin_id="C5", seconds=120, grid=GRID, levels=L50, boot=BOOT, session=1):
     return Locate(
+        session=session,
         boot=boot,
         pseq=pseq,
         lseq=lseq,
@@ -104,10 +112,10 @@ def locate(pseq, lseq, bin_id="C5", seconds=120, grid=GRID, levels=L50, boot=BOO
 
 
 def test_a_board_reports_the_boot_picture_once_at_boot():
-    board = rack2()
+    board = rack2(opened=False)
     assert board.reports == [
         "v1|Rack 2|0.7.7.7|b8fa21c04|s0|c0.0|p"
-        f"{fingerprint('-', None):08x}|l100.100.255.140.40|m0|x0.0|q0"
+        f"{fingerprint('-', None):08x}|l100.100.255.140.40|m0|x0.0|q0|e0.0"
     ]
 
 
@@ -115,8 +123,8 @@ def test_the_report_carries_what_the_board_holds():
     board = rack2()
     board.accept(locate(3, 2, levels=L25))
     report = parse_report(board.reports[-1])
-    assert (report.pseq, report.lseq, report.counter) == (3, 2, 1)
-    assert report.picture == fingerprint(GRID, ("C5", LOCATE_DEFAULT, 3))
+    assert (report.pseq, report.lseq, report.counter) == (3, 2, 2)  # s1 was the open
+    assert report.picture == fingerprint(GRID, ("C5", LOCATE_DEFAULT, 1, 3))
     assert (report.level, report.locate, report.ambient) == (25, 100, AMBIENT)
 
 
@@ -154,19 +162,19 @@ def test_levels_alone_never_touch_the_picture_or_its_locator():
     board = rack2()
     board.accept(locate(5, 5, seconds=120))
     board.tick(30)
-    assert board.accept(SetLevels(boot=BOOT, lseq=6, levels=L25)) == Verdict.APPLIED
+    assert board.accept(SetLevels(boot=BOOT, session=1, lseq=6, levels=L25)) == Verdict.APPLIED
     assert board.locator is not None and board.locator.pseq == 5
     assert board.hold_left == 90
-    assert board.accept(SetLevels(boot=BOOT, lseq=6, levels=L100)) == Verdict.IDEMPOTENT
+    assert board.accept(SetLevels(boot=BOOT, session=1, lseq=6, levels=L100)) == Verdict.IDEMPOTENT
     assert board.levels == L25
 
 
 def test_a_late_brightness_never_throws_away_a_newer_picture():
     """25 % -> 100 % -> 25 %, run in any order: the board ends at the newest."""
     commands = [
-        SetLevels(boot=BOOT, lseq=8, levels=L25),
-        SetLevels(boot=BOOT, lseq=9, levels=L100),
-        SetLevels(boot=BOOT, lseq=10, levels=L25),
+        SetLevels(boot=BOOT, session=1, lseq=8, levels=L25),
+        SetLevels(boot=BOOT, session=1, lseq=9, levels=L100),
+        SetLevels(boot=BOOT, session=1, lseq=10, levels=L25),
         paint(7, 10, DARK, L25),
     ]
     for order in itertools.permutations(commands):
@@ -179,18 +187,18 @@ def test_a_late_brightness_never_throws_away_a_newer_picture():
 def test_under_manual_control_pictures_and_levels_are_kept_not_shown():
     board = rack2()
     board.accept(paint(1, 1))
-    board.accept(Manual(boot=BOOT, pseq=2, manual=True))
+    board.accept(Manual(boot=BOOT, session=1, pseq=2, manual=True))
     board.accept(paint(3, 2, DARK, L25, replace_=False))
     assert board.manual and not board.drawing
     assert (board.grid, board.levels) == (DARK, L25)
-    board.accept(Manual(boot=BOOT, pseq=4, manual=False))
+    board.accept(Manual(boot=BOOT, session=1, pseq=4, manual=False))
     assert board.drawing and (board.grid, board.levels) == (DARK, L25)
 
 
 def test_a_picture_asked_for_on_purpose_ends_manual_and_the_locator():
     board = rack2()
     board.accept(locate(1, 1))
-    board.accept(Manual(boot=BOOT, pseq=2, manual=True))
+    board.accept(Manual(boot=BOOT, session=1, pseq=2, manual=True))
     board.accept(paint(3, 1, DARK, replace_=True))
     assert not board.manual and board.locator is None and board.hold_left is None
 
@@ -201,7 +209,7 @@ def test_a_background_picture_keeps_the_locator_under_it():
     board.accept(paint(2, 1, DARK, replace_=False))
     assert board.locator is not None and board.locator.pseq == 1
     report = parse_report(board.reports[-1])
-    assert report.picture == fingerprint(DARK, ("C5", LOCATE_DEFAULT, 1))
+    assert report.picture == fingerprint(DARK, ("C5", LOCATE_DEFAULT, 1, 1))
 
 
 def test_a_locator_that_runs_out_changes_the_fingerprint_once():
@@ -243,8 +251,8 @@ def test_a_locator_with_no_hold_stays():
         paint(0, 1),
         paint(1, 0),
         paint(MAX_SEQ + 1, 1),
-        SetLevels(boot=BOOT, lseq=0, levels=L50),
-        Manual(boot=BOOT, pseq=0, manual=True),
+        SetLevels(boot=BOOT, session=1, lseq=0, levels=L50),
+        Manual(boot=BOOT, session=1, pseq=0, manual=True),
     ],
 )
 def test_a_bad_command_is_refused_whole_and_uses_no_sequence_number(command):
@@ -280,23 +288,31 @@ def _reachable_by_brute_force(start: BoardModel, outstanding) -> set:
 
 
 OUTSTANDING_SETS = [
-    [paint(2, 2, DARK, L100), SetLevels(boot=BOOT, lseq=3, levels=L25)],
-    [SetLevels(boot=BOOT, lseq=2, levels=L100), paint(2, 2, DARK, L100), paint(3, 2, GRID, L100)],
+    [paint(2, 2, DARK, L100), SetLevels(boot=BOOT, session=1, lseq=3, levels=L25)],
+    [
+        SetLevels(boot=BOOT, session=1, lseq=2, levels=L100),
+        paint(2, 2, DARK, L100),
+        paint(3, 2, GRID, L100),
+    ],
     [locate(2, 2, seconds=5, levels=L100), paint(3, 1, DARK, replace_=False)],
-    [paint(2, 1, DARK, replace_=False), SetLevels(boot=BOOT, lseq=2, levels=L100)],
+    [paint(2, 1, DARK, replace_=False), SetLevels(boot=BOOT, session=1, lseq=2, levels=L100)],
     [
         locate(2, 3, "A1", 5, DARK, L25),
-        SetLevels(boot=BOOT, lseq=2, levels=L100),
+        SetLevels(boot=BOOT, session=1, lseq=2, levels=L100),
         paint(3, 3, GRID, L25),
     ],
     # a finite locator that stays across several later commands, Manual between
     [
         locate(2, 2, "B2", 60, GRID, L50),
         paint(3, 2, DARK, replace_=False),
-        Manual(boot=BOOT, pseq=4, manual=True),
-        SetLevels(boot=BOOT, lseq=3, levels=L100),
+        Manual(boot=BOOT, session=1, pseq=4, manual=True),
+        SetLevels(boot=BOOT, session=1, lseq=3, levels=L100),
     ],
-    [Manual(boot=BOOT, pseq=2, manual=True), paint(3, 1, DARK, replace_=False), locate(4, 2)],
+    [
+        Manual(boot=BOOT, session=1, pseq=2, manual=True),
+        paint(3, 1, DARK, replace_=False),
+        locate(4, 2),
+    ],
 ]
 
 
@@ -304,8 +320,8 @@ def test_the_brute_force_keeps_a_locator_across_later_commands():
     start = rack2()
     start.accept(paint(1, 1))
     seen = _reachable_by_brute_force(start, OUTSTANDING_SETS[5])
-    held = ("C5", LOCATE_DEFAULT, 2)
-    assert any(pic == (DARK, ("B2", LOCATE_DEFAULT, 2)) and lv == L100 for pic, lv, _ in seen)
+    held = ("C5", LOCATE_DEFAULT, 1, 2)
+    assert any(pic == (DARK, ("B2", LOCATE_DEFAULT, 1, 2)) and lv == L100 for pic, lv, _ in seen)
     assert held not in seen  # (sanity: the tuple shape is (picture, levels, manual))
 
 
@@ -341,6 +357,8 @@ def test_a_rebooted_board_starts_dark_at_zero_and_rejects_the_old_boot():
     board.reboot(OTHER_BOOT)
     assert (board.grid, board.pseq, board.lseq, board.locator) == ("-", 0, 0, None)
     assert board.accept(paint(10, 10)) == Verdict.REFUSED
+    assert board.accept(paint(1, 1, boot=OTHER_BOOT)) == Verdict.REFUSED, "no session yet"
+    assert board.accept(Open(boot=OTHER_BOOT, nonce=5)) == Verdict.APPLIED
     assert board.accept(paint(1, 1, boot=OTHER_BOOT)) == Verdict.APPLIED
 
 
@@ -578,7 +596,7 @@ def test_a_delayed_matching_echo_never_rolls_back_what_was_seen():
     assert fresh != nonce, "a fresh challenge replaces the overtaken one"
     board.accept(Probe(boot=BOOT, nonce=fresh))
     assert tracker.observe("rack2", _report(board)) == "adopted"
-    assert (tracker.current("rack2").counter, tracker.current("rack2").pseq) == (4, 1)
+    assert (tracker.current("rack2").counter, tracker.current("rack2").pseq) == (5, 1)
 
 
 def test_a_stale_candidate_is_cleared_once_the_running_boot_answers():
@@ -738,6 +756,7 @@ def expect_for(board: BoardModel, pseq, lseq, legacy=0) -> Expected:
         levels=board.levels,
         manual=board.manual,
         legacy=legacy,
+        session=board.session,
     )
 
 
@@ -782,7 +801,7 @@ def test_a_retry_of_a_locate_the_board_took_restarts_nothing():
     assert board.hold_left == 115
     assert board.locate_started == 0, "the breathing keeps its phase"
     report = _report(board)
-    assert report.counter == 2, "the board answers again"
+    assert report.counter == 3, "the board answers again"
 
 
 def test_a_retry_of_a_lost_locate_holds_only_what_is_left():
@@ -988,11 +1007,11 @@ def test_the_reservation_canonicalises_bins_like_the_board():
 
 def test_a_lost_locator_still_recovers_after_a_brightness_change():
     lost = locate(41, 9, seconds=120)
-    again = retry_command(lost, newest_pseq=41, newest_lseq=10, remaining=115)
+    again = retry_command(lost, newest_pseq=41, newest_lseq=10, remaining=115, session=1)
     assert again == replace(lost, seconds=115)
     board = rack2()
     board.accept(paint(40, 9))
-    board.accept(SetLevels(boot=BOOT, lseq=10, levels=L25))
+    board.accept(SetLevels(boot=BOOT, session=1, lseq=10, levels=L25))
     board.accept(again)
     assert board.locator is not None and board.locator.pseq == 41
     assert board.levels == L25 and board.lseq == 10
@@ -1000,23 +1019,25 @@ def test_a_lost_locator_still_recovers_after_a_brightness_change():
 
 def test_a_superseded_picture_retries_only_its_levels():
     lost = locate(41, 9, seconds=120)
-    assert retry_command(lost, newest_pseq=42, newest_lseq=9, remaining=115) == SetLevels(
-        boot=BOOT, lseq=9, levels=L50
-    )
+    assert retry_command(
+        lost, newest_pseq=42, newest_lseq=9, remaining=115, session=1
+    ) == SetLevels(boot=BOOT, session=1, lseq=9, levels=L50)
 
 
 def test_nothing_is_retried_once_both_channels_moved_on():
-    assert retry_command(paint(5, 5), newest_pseq=6, newest_lseq=6, remaining=0) is None
-    assert retry_command(SetLevels(boot=BOOT, lseq=5, levels=L50), 9, 6, 0) is None
-    assert retry_command(Manual(boot=BOOT, pseq=5, manual=True), 6, 1, 0) is None
+    assert retry_command(paint(5, 5), newest_pseq=6, newest_lseq=6, remaining=0, session=1) is None
+    assert retry_command(SetLevels(boot=BOOT, session=1, lseq=5, levels=L50), 9, 6, 0, 1) is None
+    assert retry_command(Manual(boot=BOOT, session=1, pseq=5, manual=True), 6, 1, 0, 1) is None
 
 
 def test_a_locator_whose_hold_ended_is_never_resent():
     lost = locate(41, 9, seconds=120)
-    assert retry_command(lost, 41, 9, remaining=0) == SetLevels(boot=BOOT, lseq=9, levels=L50)
-    assert retry_command(lost, 41, 10, remaining=0) is None
+    assert retry_command(lost, 41, 9, remaining=0, session=1) == SetLevels(
+        boot=BOOT, session=1, lseq=9, levels=L50
+    )
+    assert retry_command(lost, 41, 10, remaining=0, session=1) is None
     endless = locate(41, 9, seconds=0)
-    assert retry_command(endless, 41, 9, remaining=0) == endless
+    assert retry_command(endless, 41, 9, remaining=0, session=1) == endless
 
 
 # --- The shared scenarios ---------------------------------------------------

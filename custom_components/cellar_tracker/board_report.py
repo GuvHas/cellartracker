@@ -3,21 +3,25 @@
 A board on 0.0.48 firmware has one diagnostic text sensor, *Display state*,
 that it publishes whenever what it holds changes::
 
-    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0
+    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e3.1849302211
 
 protocol version | rack Location | first row.row count.rack rows.columns |
-boot session id | report counter | last accepted picture.levels sequence |
-picture fingerprint | overview %.locator %.Ambient r.g.b | Manual control |
-unsequenced (legacy) actions taken.sequenced commands refused, this boot |
-the challenge of the last probe this boot answered (0 for none).
+boot id | report counter | last accepted picture.levels sequence (this
+session) | picture fingerprint | overview %.locator %.Ambient r.g.b |
+Manual control | unsequenced (legacy) actions taken.sequenced commands
+refused, this boot | the challenge of the last probe this boot answered (0
+for none) | the board's current session and the nonce of the open that made
+it (0.0 before the first open).
 
 docs/board-protocol.md is the full specification.
 
 The picture fingerprint is CRC-32/ISO-HDLC (zlib's ``crc32``) over
-``<grid>|<bin or ->|<r>.<g>.<b>|<locate pseq or 0>``: the grid upper case
-and whole (``-`` for the empty picture a board boots with), and the located
-bin with the colour the board draws and the sequence number of the command
-that lit it. The boards compute the same in C++ (``report_crc32`` in the
+``<grid>|<bin or ->|<r>.<g>.<b>|<locator id>``: the grid upper case and
+whole (``-`` for the empty picture a board boots with), and the located bin
+with the colour the board draws and the identity of the command that lit
+it: ``<session>.<pseq>`` for a ``locate_v2`` (sequence numbers restart in
+every session, so the session is part of it), ``0`` for a legacy
+``light_bin`` or no locator. The boards compute the same in C++ (``report_crc32`` in the
 node YAML); tests/board_report_vectors.txt holds the vectors both are tested
 against.
 
@@ -39,9 +43,9 @@ MAX_LOCATION = 32
 #: Highest sequence number: ESPHome action ints are signed 32-bit.
 MAX_SEQ = 2**31 - 1
 
-#: A located bin as fingerprinted: bin id, the colour drawn, the pseq of the
-#: locate command that lit it.
-Located = tuple[str, tuple[int, int, int], int]
+#: A located bin as fingerprinted: bin id, the colour drawn, and the session
+#: and pseq of the locate command that lit it (0, 0 for a legacy light_bin).
+Located = tuple[str, tuple[int, int, int], int, int]
 
 _HEX8 = re.compile(r"[0-9a-f]{8}")
 _UINT = re.compile(r"0|[1-9][0-9]{0,9}")
@@ -74,6 +78,10 @@ class Report:
     legacy: int = 0
     refused: int = 0
     probe: int = 0
+    #: The board's current session (0: none opened this boot) and the nonce
+    #: of the open_v2 that made it (0 with no session).
+    session: int = 0
+    session_nonce: int = 0
 
 
 def crc32(text: str) -> int:
@@ -100,8 +108,9 @@ def fingerprint_text(grid: str, located: Located | None) -> str:
     picture = grid.upper()
     if located is None:
         return f"{picture}|-|0.0.0|0"
-    bin_id, (r, g, b), pseq = located
-    return f"{picture}|{bin_id.upper()}|{r}.{g}.{b}|{pseq}"
+    bin_id, (r, g, b), session, pseq = located
+    ident = f"{session}.{pseq}" if pseq else "0"
+    return f"{picture}|{bin_id.upper()}|{r}.{g}.{b}|{ident}"
 
 
 def fingerprint(grid: str, located: Located | None) -> int:
@@ -145,9 +154,12 @@ def parse_report(text: str | None) -> Report:
     if not isinstance(text, str):
         raise ReportError("fields")
     fields = text.split("|")
-    if len(fields) != 11:
+    if len(fields) != 12:
         raise ReportError("fields", str(len(fields)))
-    version, location, shape, boot, counter, seq, picture, levels, manual, extra, probe = fields
+    (
+        version, location, shape, boot, counter, seq, picture, levels, manual, extra, probe,
+        opened,
+    ) = fields  # fmt: skip
     if version != f"v{PROTOCOL}":
         raise ReportError("version", version)
     if not _location_ok(location):
@@ -177,6 +189,11 @@ def parse_report(text: str | None) -> Report:
         for part in _ints(_prefixed(extra, "x", "unsequenced"), 2, "unsequenced")
     )
     challenge = _uint(_prefixed(probe, "q", "probe"), "probe", 0, MAX_SEQ)
+    session_text, nonce_text = _ints(_prefixed(opened, "e", "session"), 2, "session")
+    session = _uint(session_text, "session")
+    session_nonce = _uint(nonce_text, "session", 0, MAX_SEQ)
+    if (session == 0) != (session_nonce == 0):
+        raise ReportError("session", opened)  # no session has no nonce, and back
     return Report(
         location=location,
         first_row=first,
@@ -195,6 +212,8 @@ def parse_report(text: str | None) -> Report:
         legacy=legacy,
         refused=refused,
         probe=challenge,
+        session=session,
+        session_nonce=session_nonce,
     )
 
 
@@ -209,5 +228,5 @@ def format_report(report: Report) -> str:
         f"|b{report.boot:08x}|s{report.counter}|c{report.pseq}.{report.lseq}"
         f"|p{report.picture:08x}|l{report.level}.{report.locate}.{r}.{g}.{b}"
         f"|m{1 if report.manual else 0}|x{report.legacy}.{report.refused}"
-        f"|q{report.probe}"
+        f"|q{report.probe}|e{report.session}.{report.session_nonce}"
     )

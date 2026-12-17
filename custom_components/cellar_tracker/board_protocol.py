@@ -24,7 +24,7 @@ import copy
 import secrets
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -90,10 +90,14 @@ class Levels:
 class Locator:
     bin: str
     colour: tuple[int, int, int]
-    pseq: int  # 0 for a locator lit by the legacy light_bin
+    #: The session and pseq of the locate_v2 that lit it; 0, 0 for a locator
+    #: lit by the legacy light_bin. Numbers restart in every session, so the
+    #: session is part of the locator's identity (5.5).
+    session: int
+    pseq: int
 
-    def key(self) -> tuple[str, tuple[int, int, int], int]:
-        return (self.bin, self.colour, self.pseq)
+    def key(self) -> tuple[str, tuple[int, int, int], int, int]:
+        return (self.bin, self.colour, self.session, self.pseq)
 
 
 # --- Commands -------------------------------------------------------------
@@ -109,6 +113,7 @@ class Paint:
     grid: str
     replace: bool
     levels: Levels
+    session: int = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -128,6 +133,7 @@ class Locate:
     colour: tuple[int, int, int]
     seconds: int
     levels: Levels
+    session: int = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -137,6 +143,7 @@ class SetLevels:
     boot: int
     lseq: int
     levels: Levels
+    session: int = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -146,6 +153,18 @@ class Manual:
     boot: int
     pseq: int
     manual: bool
+    session: int = field(kw_only=True)
+
+
+@dataclass(frozen=True)
+class Open:
+    """open_v2: a new session on this boot (5.5). The board raises its session
+    counter by one - every open, the same nonce again included - records
+    ``nonce`` as the session's, and starts both channels again at 0. Nothing
+    it holds or draws changes."""
+
+    boot: int
+    nonce: int
 
 
 @dataclass(frozen=True)
@@ -176,7 +195,8 @@ class Legacy:
     states: str = ""
 
 
-Command = Paint | Locate | SetLevels | Manual | Probe | Legacy
+Command = Paint | Locate | SetLevels | Manual | Probe | Open | Legacy
+Sequenced = Paint | Locate | SetLevels | Manual
 
 LEGACY_ACTIONS = frozenset(
     {
@@ -262,6 +282,8 @@ class BoardModel:
     legacy: int = 0
     refused: int = 0
     probe: int = 0
+    session: int = 0
+    session_nonce: int = 0
     now: float = 0.0
     reports: list[str] = field(default_factory=list)
     _booted: bool = field(default=False, repr=False)
@@ -281,7 +303,7 @@ class BoardModel:
         """Whether the strands show the picture (not under Manual control)."""
         return not self.manual
 
-    def locator_key(self) -> tuple[str, tuple[int, int, int], int] | None:
+    def locator_key(self) -> tuple[str, tuple[int, int, int], int, int] | None:
         return self.locator.key() if self.locator else None
 
     def held_picture(self) -> tuple[str, Any]:
@@ -312,6 +334,8 @@ class BoardModel:
             legacy=self.legacy,
             refused=self.refused,
             probe=self.probe,
+            session=self.session,
+            session_nonce=self.session_nonce,
         )
 
     def _publish(self, first: bool = False) -> None:
@@ -354,7 +378,7 @@ class BoardModel:
             return _seq_ok(command.lseq) and command.levels.valid()
         if isinstance(command, Manual):
             return _seq_ok(command.pseq)
-        if isinstance(command, Probe):
+        if isinstance(command, (Probe, Open)):
             return _seq_ok(command.nonce)
         return False
 
@@ -363,10 +387,21 @@ class BoardModel:
     def accept(self, command: Command) -> Verdict:
         if isinstance(command, Legacy):
             return self._legacy(command)
-        if command.boot != self.boot or not self._content_ok(command):
+        other_session = not isinstance(command, (Probe, Open)) and (
+            self.session == 0 or command.session != self.session
+        )
+        if command.boot != self.boot or other_session or not self._content_ok(command):
             self.refused = min(self.refused + 1, MAX_COUNT)
             self._publish()
             return Verdict.REFUSED
+        if isinstance(command, Open):
+            if self.session >= MAX_COUNT:
+                raise BoardMustReboot(self.location)  # never wraps (5.5)
+            self.session += 1
+            self.session_nonce = command.nonce
+            self.pseq = self.lseq = 0
+            self._publish()
+            return Verdict.APPLIED
         if isinstance(command, Probe):
             verdict = Verdict.IDEMPOTENT if command.nonce == self.probe else Verdict.APPLIED
             self.probe = command.nonce
@@ -399,16 +434,19 @@ class BoardModel:
                 self.manual = False
         elif isinstance(command, Locate):
             self.grid = command.grid.upper()
-            self._start_locator(command.bin, command.colour, command.seconds, command.pseq)
+            self._start_locator(
+                command.bin, command.colour, command.seconds, command.session, command.pseq
+            )
         elif isinstance(command, Manual):
             self.manual = command.manual
 
     def _start_locator(
-        self, bin_id: str, colour: tuple[int, int, int], seconds: int, pseq: int
+        self, bin_id: str, colour: tuple[int, int, int], seconds: int, session: int, pseq: int
     ) -> None:
         canonical = self._bin(bin_id)
         assert canonical is not None
-        self.locator = Locator(canonical, locate_colour(colour, self.locate_default), pseq)
+        colour = locate_colour(colour, self.locate_default)
+        self.locator = Locator(canonical, colour, session, pseq)
         self.hold_left = float(min(seconds, MAX_HOLD)) if seconds > 0 else None
         self.locate_started = self.now
         self.manual = False
@@ -450,7 +488,7 @@ class BoardModel:
         if action == "light_bin":
             if self._bin(c.bin) is None:
                 return False
-            self._start_locator(c.bin, c.colour, max(0, c.seconds), 0)
+            self._start_locator(c.bin, c.colour, max(0, c.seconds), 0, 0)
             return True
         if action == "clear_all":
             self.grid = "." * self.cells
@@ -526,7 +564,8 @@ def reachable_pictures(
             if parsed is None:
                 continue  # refused by the board: shows nothing new
             canonical = f"{chr(ord('A') + parsed[0])}{parsed[1] + 1}"
-            locators.add((canonical, locate_colour(command.colour, locate_default), command.pseq))
+            colour = locate_colour(command.colour, locate_default)
+            locators.add((canonical, colour, command.session, command.pseq))
     return {(grid, locator) for grid in grids for locator in locators}
 
 
@@ -820,6 +859,239 @@ class ReportTracker:
         return "candidate"
 
 
+# --- Sessions (5.5) ---------------------------------------------------------
+
+#: An open is sent at once, then this often until a report shows it, this
+#: many times per nonce; then a fresh nonce after a back-off.
+OPEN_INTERVAL = 5.0
+OPEN_SENDS = 3
+OPEN_BACKOFF_FIRST = 10.0
+OPEN_BACKOFF_MAX = 60.0
+#: Contention: this many sessions opened by someone else within the window
+#: make a board contested; it stays contested until this run has held a
+#: session for CONTEST_CLEAR seconds with no further one. While contested,
+#: the back-off starts and ends higher, so two controllers never take a
+#: board from each other more than a few times an hour.
+CONTEST_EVENTS = 3
+CONTEST_WINDOW = 600.0
+CONTEST_CLEAR = 600.0
+CONTEST_BACKOFF_FIRST = 60.0
+CONTEST_BACKOFF_MAX = 900.0
+#: Nonces this run sent to a board, remembered to tell its own late opens
+#: from someone else's.
+OWN_NONCES_KEPT = 16
+
+
+class NotOwned(RuntimeError):
+    """This run owns no session on the board: no sequenced command may go."""
+
+
+@dataclass
+class _Opening:
+    nonce: int
+    #: The highest session seen from this boot when this round began: only
+    #: a session above it can be the one this open made (amendment 1).
+    baseline: int
+    next_at: float
+    sends: int = 0
+    backoff: float = OPEN_BACKOFF_FIRST
+
+
+@dataclass
+class _BoardSession:
+    boot: int
+    highest_counter: int
+    highest_session: int
+    opening: _Opening | None = None
+    owned: int | None = None
+    owned_since: float = 0.0
+    next_p: int = 1
+    next_l: int = 1
+
+
+class SessionTracker:
+    """Which session of each board's established boot this run owns, and the
+    numbers it hands out in it (5.5).
+
+    Fed with the reports ReportTracker believed (accepted, confirmed or
+    adopted: the established boot, newer counters only); it checks both
+    again itself. A session is owned only when a report shows all of:
+
+    * the established boot,
+    * a counter above every one seen from it,
+    * the nonce of the open this run has outstanding, and
+    * a session above the highest seen from that boot when the open round
+      began - so a nonce that happens to equal the board's current
+      session's never claims a session someone else made (amendment 1).
+
+    Numbers live in memory, per session, from 1. A newer report showing
+    another session means the owned one is gone: everything sent in it is
+    either in that report or will be refused. Sessions opened by someone
+    else are counted; repeated ones make the board contested (amendment 3).
+    """
+
+    def __init__(self, nonce: Callable[[], int] | None = None) -> None:
+        self._boards: dict[str, _BoardSession] = {}
+        self._ours: dict[str, deque[int]] = {}
+        self._events: dict[str, deque[float]] = {}
+        self._contested: dict[str, bool] = {}
+        self._last_event: dict[str, float] = {}
+        self._seen_foreign: dict[str, deque[tuple[int, int]]] = {}
+        self._nonce = nonce or (lambda: secrets.randbelow(MAX_SEQ) + 1)
+
+    # -- state
+
+    def owned(self, board: str) -> tuple[int, int] | None:
+        """(boot, session) this run owns on ``board``, or None."""
+        st = self._boards.get(board)
+        if st is None or st.owned is None:
+            return None
+        return (st.boot, st.owned)
+
+    def opening(self, board: str) -> tuple[int, int, int] | None:
+        """(boot, nonce, baseline) of the open outstanding, or None."""
+        st = self._boards.get(board)
+        if st is None or st.opening is None:
+            return None
+        return (st.boot, st.opening.nonce, st.opening.baseline)
+
+    def contested(self, board: str, now: float) -> bool:
+        """Repeated sessions opened by someone else (amendment 3)."""
+        self._update_contest(board, now)
+        return self._contested.get(board, False)
+
+    # -- events
+
+    def established(self, board: str, report: Report, now: float) -> None:
+        """ReportTracker established ``report.boot`` for ``board``: any session
+        owned on another boot is gone; open one on this boot."""
+        st = _BoardSession(report.boot, report.counter, report.session)
+        self._boards[board] = st
+        self._start_opening(board, st, now)
+
+    def forget(self, board: str) -> None:
+        self._boards.pop(board, None)
+
+    def _fresh_nonce(self, board: str) -> int:
+        ours = self._ours.setdefault(board, deque(maxlen=OWN_NONCES_KEPT))
+        while True:
+            value = self._nonce()
+            if 1 <= value <= MAX_SEQ and value not in ours:
+                ours.append(value)
+                return value
+
+    def _start_opening(self, board: str, st: _BoardSession, now: float) -> None:
+        contested = self.contested(board, now)
+        first = CONTEST_BACKOFF_FIRST if contested else OPEN_BACKOFF_FIRST
+        # Contested: wait a back-off before taking the board again.
+        start = now + first if contested else now
+        st.opening = _Opening(self._fresh_nonce(board), st.highest_session, start, 0, first)
+        st.owned = None
+        st.next_p = st.next_l = 1
+
+    def opens_due(self, board: str, now: float) -> list[tuple[int, int]]:
+        """The open_v2 calls to send now, (boot, nonce) each; records them."""
+        st = self._boards.get(board)
+        if st is None or st.opening is None or now < st.opening.next_at:
+            return []
+        op = st.opening
+        if op.sends >= OPEN_SENDS:
+            # A fresh round: a new nonce, and a baseline from what is seen now.
+            op.nonce = self._fresh_nonce(board)
+            op.baseline = st.highest_session
+            op.sends = 0
+        op.sends += 1
+        if op.sends < OPEN_SENDS:
+            op.next_at = now + OPEN_INTERVAL
+        else:
+            op.next_at = now + op.backoff
+            top = CONTEST_BACKOFF_MAX if self.contested(board, now) else OPEN_BACKOFF_MAX
+            op.backoff = min(op.backoff * 2, top)
+        return [(st.boot, op.nonce)]
+
+    def observe(self, board: str, report: Report, now: float) -> str:
+        """owned (this report made the open's session this run's), kept (the
+        owned session goes on), lost (another session replaced the owned
+        one: drop everything outstanding in it, reconcile), waiting, or
+        ignored (another boot, or not newer than what was seen)."""
+        st = self._boards.get(board)
+        if st is None or report.boot != st.boot or report.counter <= st.highest_counter:
+            return "ignored"
+        st.highest_counter = report.counter
+        st.highest_session = max(st.highest_session, report.session)
+        # A session someone else opened since this run's own (or since its
+        # open round began) is a contention event, counted once each.
+        mark = st.owned if st.owned is not None else st.opening.baseline if st.opening else 0
+        seen = self._seen_foreign.setdefault(board, deque(maxlen=64))
+        if (
+            report.session > mark
+            and report.session_nonce not in self._ours.get(board, ())
+            and (report.boot, report.session) not in seen
+        ):
+            seen.append((report.boot, report.session))
+            self._contest_event(board, now)
+        if st.owned is not None:
+            if report.session == st.owned:
+                return "kept"
+            self._start_opening(board, st, now)
+            return "lost"
+        op = st.opening
+        if (
+            op is not None
+            and op.sends > 0
+            and report.session_nonce == op.nonce
+            and report.session > op.baseline
+        ):
+            st.owned = report.session
+            st.owned_since = now
+            st.opening = None
+            st.next_p = st.next_l = 1
+            return "owned"
+        return "waiting"
+
+    def _contest_event(self, board: str, now: float) -> None:
+        events = self._events.setdefault(board, deque())
+        events.append(now)
+        self._last_event[board] = now
+        self._update_contest(board, now)
+        st = self._boards.get(board)
+        if self._contested.get(board) and st is not None and st.opening is not None:
+            # Contested while opening: the next attempt waits the longer back-off.
+            op = st.opening
+            op.next_at = max(op.next_at, now + CONTEST_BACKOFF_FIRST)
+            op.backoff = max(op.backoff, CONTEST_BACKOFF_FIRST)
+
+    def _update_contest(self, board: str, now: float) -> None:
+        events = self._events.get(board)
+        if events is None:
+            return
+        while events and events[0] < now - CONTEST_WINDOW:
+            events.popleft()
+        if len(events) >= CONTEST_EVENTS:
+            self._contested[board] = True
+            return
+        if self._contested.get(board):
+            st = self._boards.get(board)
+            quiet = now - self._last_event.get(board, now) >= CONTEST_CLEAR
+            held = st is not None and st.owned is not None and now - st.owned_since >= CONTEST_CLEAR
+            if quiet and held:
+                self._contested[board] = False
+
+    # -- numbers
+
+    def take(self, board: str, channel: str) -> tuple[int, int, int]:
+        """(boot, session, number) for the next command in ``channel``."""
+        st = self._boards.get(board)
+        if st is None or st.owned is None:
+            raise NotOwned(board)
+        attr = "next_p" if channel == "p" else "next_l"
+        number = getattr(st, attr)
+        if number > MAX_SEQ:
+            raise SequenceExhausted(board)
+        setattr(st, attr, number + 1)
+        return (st.boot, st.owned, number)
+
+
 # --- Confirmation ----------------------------------------------------------
 
 
@@ -850,10 +1122,14 @@ class Expected:
     #: changed), so a fresh picture alone confirms nothing.
     baseline_pseq: int = 0
     baseline_lseq: int = 0
+    #: The session the numbers were sent in: a command's identity is (board,
+    #: boot, session, channel, number), and numbers restart every session.
+    session: int = field(kw_only=True)
 
 
 def confirm(expected: Expected, report: Report) -> Confirmation:
-    if report.boot != expected.boot:
+    if report.boot != expected.boot or report.session != expected.session:
+        # Another boot or session: equal numbers there are other commands.
         return Confirmation.STALE
     if report.legacy != expected.legacy:
         return Confirmation.DIVERGED
@@ -923,7 +1199,7 @@ def admissible(
 
 
 def retry_command(
-    command: Command, newest_pseq: int, newest_lseq: int, remaining: float
+    command: Command, newest_pseq: int, newest_lseq: int, remaining: float, session: int
 ) -> Command | None:
     """What to resend for a command not confirmed in time, per channel.
 
@@ -933,8 +1209,10 @@ def retry_command(
     ends). A picture part that is superseded or whose hold ended leaves its
     levels part, resent as levels_v2 under the same lseq and values.
     """
-    if isinstance(command, (Probe, Legacy)):
+    if isinstance(command, (Probe, Open, Legacy)):
         return None
+    if command.session != session:
+        return None  # its session is gone: the board refuses it (5.5)
     picture = getattr(command, "pseq", None)
     levels = getattr(command, "lseq", None)
     keep_p = picture is not None and picture >= newest_pseq
@@ -943,14 +1221,11 @@ def retry_command(
         if remaining <= 0:
             keep_p = False
         elif keep_p:
-            command = Locate(
-                command.boot, command.pseq, command.lseq, command.grid, command.bin,
-                command.colour, max(1, int(remaining + 0.999)), command.levels,
-            )  # fmt: skip
+            command = replace(command, seconds=max(1, int(remaining + 0.999)))
     if keep_p:
         return command
     if keep_l and isinstance(command, (Paint, Locate)):
-        return SetLevels(command.boot, command.lseq, command.levels)
+        return SetLevels(command.boot, command.lseq, command.levels, session=command.session)
     if keep_l and isinstance(command, SetLevels):
         return command
     return None
@@ -965,21 +1240,26 @@ def _levels(parts: list[str]) -> Levels:
 
 
 def _command(word: str, args: list[str]) -> Command | None:
-    if word == "paint":
-        boot, p, l_, grid, rep = args[:5]
-        return Paint(int(boot, 16), int(p), int(l_), grid, rep == "1", _levels(args[5:10]))
-    if word == "locate":
-        boot, p, l_, grid, bin_id, r, g, b, sec = args[:9]
-        return Locate(
-            int(boot, 16), int(p), int(l_), grid, bin_id,
-            (int(r), int(g), int(b)), int(sec), _levels(args[9:14]),
-        )  # fmt: skip
-    if word == "levels":
-        return SetLevels(int(args[0], 16), int(args[1]), _levels(args[2:7]))
-    if word == "manual":
-        return Manual(int(args[0], 16), int(args[1]), args[2] == "1")
+    if word in ("paint", "locate", "levels", "manual"):
+        boot, session, args = int(args[0], 16), int(args[1]), args[2:]
+        if word == "paint":
+            p, l_, grid, rep = args[:4]
+            return Paint(
+                boot, int(p), int(l_), grid, rep == "1", _levels(args[4:9]), session=session
+            )
+        if word == "locate":
+            p, l_, grid, bin_id, r, g, b, sec = args[:8]
+            return Locate(
+                boot, int(p), int(l_), grid, bin_id, (int(r), int(g), int(b)), int(sec),
+                _levels(args[8:13]), session=session,
+            )  # fmt: skip
+        if word == "levels":
+            return SetLevels(boot, int(args[0]), _levels(args[1:6]), session=session)
+        return Manual(boot, int(args[0]), args[1] == "1", session=session)
     if word == "probe":
         return Probe(int(args[0], 16), int(args[1]))
+    if word == "open":
+        return Open(int(args[0], 16), int(args[1]))
     if word == "legacy":
         action, rest = args[0], args[1:]
         if action in ("light_rack", "replace_rack"):
@@ -1061,6 +1341,9 @@ __all__ = [
     "retry_command",
     "MAX_SEQ",
     "PROTOCOL",
+    "NotOwned",
+    "Open",
+    "SessionTracker",
     "BoardModel",
     "BoardMustReboot",
     "Confirmation",

@@ -4,7 +4,9 @@
 # One vector per line: the fingerprint text, a tab, the CRC-32/ISO-HDLC in
 # lower-case hex (8 digits). Lines starting with # are comments.
 #
-# The text is "<grid>|<bin or ->|<r>.<g>.<b>|<locate pseq or 0>", the grid
+# The text is "<grid>|<bin or ->|<r>.<g>.<b>|<locator id>" (session.pseq of
+# the locate_v2, "0" for light_bin or none; older lines here fingerprint
+# plain texts and stay as CRC checks), the grid
 # upper case and whole, "-" for the empty picture a board boots with.
 # The first line is the standard check value of CRC-32/ISO-HDLC.
 123456789	cbf43926
@@ -14,3 +16,5 @@ RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|-|0.0.0|0	54b0ef49
 RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|150.120.0|41	6845237a
 RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|150.120.0|42	f14c72c0
 RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|255.255.255|42	be325063
+RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|150.120.0|7.41	d95522da
+RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW|C5|150.120.0|8.41	8136328c
