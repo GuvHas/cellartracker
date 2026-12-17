@@ -19,9 +19,8 @@ is stopping, when async_save only queues the data for the final write.
 On load it tells a first installation (no copy, no corruption reported)
 from lost history (a corrupt copy and nothing usable) and from damaged
 history (a copy that is not entirely valid), and picks the newest valid copy
-when one survives. docs/board-protocol.md, sections 5.2 and 8.4: the phase 4
-sequence allocator persists through its own VerifiedStore, with its own
-recovery rules.
+when one survives. docs/board-protocol.md, section 8.4. (Sequence numbers
+are not stored at all: boards enforce sessions, section 5.2.)
 """
 
 from __future__ import annotations

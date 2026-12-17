@@ -6,14 +6,16 @@ form, pure Python with no Home Assistant imports:
 * ``BoardModel`` is what a board running 0.0.48 firmware does with each
   command - the boards' C++ must agree with it on every scenario in
   tests/board_protocol_vectors.txt (``run_scenarios``).
-* ``SequenceAllocator``, ``ReportTracker``, ``confirm``,
-  ``reachable_pictures`` and ``reachable_levels`` are the integration's half:
-  numbering commands safely across restarts, ignoring stale reports, deciding
-  when a report confirms what was sent, and what a board might be showing
-  while commands are outstanding.
+* ``ReportTracker``, ``SessionTracker``, ``confirm``, ``reachable_pictures``
+  and ``reachable_levels`` are the integration's half: ignoring stale
+  reports, owning a session on each board and numbering commands in it,
+  deciding when a report confirms what was sent, and what a board might be
+  showing while commands are outstanding.
 
-Two channels: pseq for anything that changes what a board holds or whether it
-is under Manual control, lseq for its levels. A board applies a channel's part
+A board takes sequenced commands only in its current session, which it makes
+itself on open_v2 (docs/board-protocol.md 5.2). Two channels: pseq for
+anything that changes what a board holds or whether it is under Manual
+control, lseq for its levels. A board applies a channel's part
 of a command only if its number is above the last that channel accepted, so
 a command can never undo a newer one, in whatever order they arrive.
 """
@@ -61,10 +63,6 @@ class BoardMustReboot(RuntimeError):
 
 class SequenceExhausted(RuntimeError):
     """A board boot has used every sequence number; it must restart."""
-
-
-class AllocationPending(RuntimeError):
-    """The next number lies above the saved block: save, then take again."""
 
 
 @dataclass(frozen=True)
@@ -576,116 +574,6 @@ def reachable_levels(held: Levels, outstanding: list[Command]) -> set[Levels]:
         if isinstance(command, (Paint, Locate, SetLevels)):
             out.add(command.levels)
     return out
-
-
-# --- Numbering commands --------------------------------------------------
-
-
-class SequenceAllocator:
-    """Sequence numbers per board boot, safe across Home Assistant restarts.
-
-    ``saved`` is what was last written to the integration's Store: per board
-    the boot and, per channel, the top of the block of numbers that may have
-    been handed out. A number is handed out only once a saved block holds it;
-    otherwise ``take`` raises AllocationPending and the caller saves:
-
-        snapshot = allocator.begin_save()      # None while a save is running
-        await store.async_save(snapshot)        # on failure: save_failed()
-        allocator.saved(snapshot)               # acknowledges exactly that
-
-    One save runs at a time; ``saved`` only marks durable what the snapshot
-    written held, so a block reserved while it was being written stays
-    pending. After a restart numbering resumes above the saved block or
-    above what the board reports, whichever is higher, so it is above
-    anything that might still be in flight.
-    """
-
-    def __init__(self, saved: dict[str, dict[str, int]], block: int = 64) -> None:
-        self._durable = copy.deepcopy(saved)
-        self._block = block
-        self._boards: dict[str, dict[str, int]] = {}
-        self._doubt: dict[str, dict[str, tuple[int, int]]] = {}
-        self._saving = False
-
-    @property
-    def needs_save(self) -> bool:
-        return self._pending() != {}
-
-    def _pending(self) -> dict[str, dict[str, int]]:
-        out = {}
-        for board, state in self._boards.items():
-            entry = {"boot": state["boot"], "p": state["p"], "l": state["l"]}
-            if self._durable.get(board) != entry:
-                out[board] = entry
-        return out
-
-    def start(self, board: str, boot: int, reported_pseq: int, reported_lseq: int) -> None:
-        """Begin numbering for a board's current boot, from its report."""
-        previous = self._durable.get(board)
-        same_boot = previous is not None and previous.get("boot") == boot
-        doubt: dict[str, tuple[int, int]] = {}
-        state = {"boot": boot}
-        for channel, reported in (("p", reported_pseq), ("l", reported_lseq)):
-            top = previous[channel] if same_boot and previous else 0
-            if top > reported:
-                doubt[channel] = (reported + 1, top)
-            base = max(top, reported)
-            state[f"next_{channel}"] = base + 1
-            state[channel] = min(base + self._block, MAX_SEQ)
-        self._boards[board] = state
-        self._doubt[board] = doubt
-
-    def possibly_outstanding(self, board: str, channel: str) -> tuple[int, int] | None:
-        """Numbers low..high (inclusive) that may be in flight from before a
-        restart, content unknown: the board's reservation stays at its maximum
-        until a report shows a number above ``high`` (one handed out since)."""
-        return self._doubt.get(board, {}).get(channel)
-
-    def saved_block(self, board: str) -> dict[str, int] | None:
-        """The durable record of ``board`` (boot and each channel's top)."""
-        saved = self._durable.get(board)
-        return None if saved is None else dict(saved)
-
-    def _durable_top(self, board: str, channel: str) -> int:
-        saved = self._durable.get(board)
-        if saved is None or saved.get("boot") != self._boards[board]["boot"]:
-            return 0
-        return saved[channel]
-
-    def take(self, board: str, channel: str) -> int:
-        state = self._boards[board]
-        nxt = state[f"next_{channel}"]
-        if nxt > MAX_SEQ:
-            raise SequenceExhausted(board)
-        if nxt > state[channel]:
-            state[channel] = min(nxt - 1 + self._block, MAX_SEQ)
-        if nxt > self._durable_top(board, channel):
-            raise AllocationPending(board)
-        state[f"next_{channel}"] = nxt + 1
-        return nxt
-
-    def snapshot(self) -> dict[str, dict[str, int]]:
-        """Everything to save: what is durable plus every pending block."""
-        out = copy.deepcopy(self._durable)
-        out.update(self._pending())
-        return out
-
-    def begin_save(self) -> dict[str, dict[str, int]] | None:
-        """The snapshot to write, or None while a save is running or nothing
-        is pending."""
-        if self._saving or not self.needs_save:
-            return None
-        self._saving = True
-        return self.snapshot()
-
-    def saved(self, snapshot: dict[str, dict[str, int]]) -> None:
-        """The write of ``snapshot`` completed: exactly that is durable."""
-        self._saving = False
-        self._durable = copy.deepcopy(snapshot)
-
-    def save_failed(self) -> None:
-        """The write failed: nothing more is durable; blocks stay pending."""
-        self._saving = False
 
 
 # --- Reports ---------------------------------------------------------------
@@ -1332,7 +1220,6 @@ def run_scenarios(text: str) -> list[tuple[str, int, str, str]]:
 __all__ = [
     "MAX_COUNT",
     "MAX_HOLD",
-    "AllocationPending",
     "Probe",
     "Range",
     "admissible",
@@ -1355,7 +1242,6 @@ __all__ = [
     "Manual",
     "Paint",
     "ReportTracker",
-    "SequenceAllocator",
     "SequenceExhausted",
     "SetLevels",
     "Verdict",

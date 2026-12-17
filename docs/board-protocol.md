@@ -739,6 +739,7 @@ starts and ends, all deleted at unload:
 | `board_wrong_dimensions_<key>` | its rack size disagrees with the option |
 | `board_unplaced_<key>` | unplaced (unavailable or unverified) 300 s after setup |
 | `board_history_lost_store` | the stored records were lost or damaged, until restored or accepted |
+| `board_session_contested_<key>` | another controller keeps opening sessions on the board (5.2), until it is held 10 minutes; raised by the session tracker, not the directory |
 | `rack_rows_overlap_<rack>` | two boards claim the same rows (duplicates included) |
 | `rack_rows_missing_<rack>` | rows of a rack with members that no board claims |
 

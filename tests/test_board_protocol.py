@@ -5,9 +5,9 @@ model in cellar_tracker.board_protocol to it:
 
 1. the picture (pseq) and levels (lseq) channels are accepted independently,
    and the power controller can reserve every state a board can reach;
-2. every sequenced command names the board boot it is meant for, sequence
-   numbers survive a Home Assistant restart above anything outstanding, stale
-   reports are ignored and nothing wraps;
+2. every sequenced command names the board boot and session it is meant
+   for, stale reports are ignored and nothing wraps (sessions themselves:
+   tests/test_board_session_protocol.py);
 3. a retry reuses its sequence number and changes nothing on a board that
    already took it: no hold restart, no breathing reset, never new content;
 4. the unsequenced (legacy) actions still work, but a board that takes one can
@@ -29,7 +29,6 @@ import pytest
 from cellar_tracker.board_protocol import (
     MAX_COUNT,
     MAX_SEQ,
-    AllocationPending,
     BoardModel,
     BoardMustReboot,
     Confirmation,
@@ -43,8 +42,6 @@ from cellar_tracker.board_protocol import (
     Probe,
     Range,
     ReportTracker,
-    SequenceAllocator,
-    SequenceExhausted,
     SetLevels,
     Verdict,
     admissible,
@@ -367,112 +364,6 @@ def test_the_report_counter_never_wraps_the_board_reboots():
     board.counter = MAX_COUNT
     with pytest.raises(BoardMustReboot):
         board.accept(paint(1, 1))
-
-
-def durable(alloc: SequenceAllocator) -> dict:
-    """What the integration does before sending: save the pending blocks."""
-    snapshot = alloc.begin_save()
-    assert snapshot is not None
-    alloc.saved(snapshot)
-    return snapshot
-
-
-def take(alloc: SequenceAllocator, board: str, channel: str) -> int:
-    try:
-        return alloc.take(board, channel)
-    except AllocationPending:
-        durable(alloc)
-        return alloc.take(board, channel)
-
-
-def test_sequence_numbers_start_at_one_for_each_boot():
-    alloc = SequenceAllocator({})
-    alloc.start("rack2", BOOT, reported_pseq=0, reported_lseq=0)
-    assert take(alloc, "rack2", "p") == 1
-    assert take(alloc, "rack2", "l") == 1
-    assert take(alloc, "rack2", "p") == 2
-    alloc.start("rack2", OTHER_BOOT, reported_pseq=0, reported_lseq=0)
-    assert take(alloc, "rack2", "p") == 1
-
-
-def test_no_number_is_handed_out_before_its_block_is_saved():
-    alloc = SequenceAllocator({}, block=4)
-    alloc.start("rack2", BOOT, 0, 0)
-    assert alloc.needs_save
-    with pytest.raises(AllocationPending):
-        alloc.take("rack2", "p")
-    saved = durable(alloc)
-    assert saved["rack2"]["p"] == 4
-    assert not alloc.needs_save
-    assert [alloc.take("rack2", "p") for _ in range(4)] == [1, 2, 3, 4]
-    with pytest.raises(AllocationPending):
-        alloc.take("rack2", "p")  # number 5 lies above the saved block
-    assert alloc.needs_save
-    assert take(alloc, "rack2", "p") == 5
-
-
-def test_a_save_acknowledges_exactly_the_snapshot_written():
-    """1A's block is being written when 1B starts: the write completing must
-    not mark 1B's block saved."""
-    alloc = SequenceAllocator({})
-    alloc.start("1a", BOOT, 0, 0)
-    snapshot = alloc.begin_save()
-    alloc.start("1b", OTHER_BOOT, 0, 0)
-    assert alloc.begin_save() is None, "one save at a time"
-    alloc.saved(snapshot)
-    assert alloc.needs_save
-    assert alloc.take("1a", "p") == 1
-    with pytest.raises(AllocationPending):
-        alloc.take("1b", "p")
-    durable(alloc)
-    assert alloc.take("1b", "p") == 1
-
-
-def test_a_failed_save_keeps_the_block_pending():
-    alloc = SequenceAllocator({})
-    alloc.start("rack2", BOOT, 0, 0)
-    alloc.begin_save()
-    alloc.save_failed()
-    assert alloc.needs_save
-    with pytest.raises(AllocationPending):
-        alloc.take("rack2", "p")
-    assert take(alloc, "rack2", "p") == 1
-
-
-def test_after_a_restart_numbers_start_above_anything_possibly_outstanding():
-    """The board reports pseq 3, but HA had numbered up to 7 before it
-    restarted (4-7 may still be in flight). The saved block says 8."""
-    alloc = SequenceAllocator({}, block=8)
-    alloc.start("rack2", BOOT, 0, 0)
-    for _ in range(7):
-        take(alloc, "rack2", "p")
-    assert not alloc.needs_save
-    saved = alloc.snapshot()
-    restarted = SequenceAllocator(saved, block=8)
-    restarted.start("rack2", BOOT, reported_pseq=3, reported_lseq=0)
-    assert take(restarted, "rack2", "p") > 8
-    assert restarted.possibly_outstanding("rack2", "p") == (4, 8)
-
-
-def test_after_a_restart_a_board_ahead_of_the_saved_numbers_wins():
-    restarted = SequenceAllocator({"rack2": {"boot": BOOT, "p": 4, "l": 4}})
-    restarted.start("rack2", BOOT, reported_pseq=40, reported_lseq=2)
-    assert take(restarted, "rack2", "p") == 41
-    assert take(restarted, "rack2", "l") == 5
-
-
-def test_a_saved_block_for_an_older_boot_is_dropped():
-    restarted = SequenceAllocator({"rack2": {"boot": OTHER_BOOT, "p": 90, "l": 90}})
-    restarted.start("rack2", BOOT, reported_pseq=0, reported_lseq=0)
-    assert take(restarted, "rack2", "p") == 1
-    assert restarted.possibly_outstanding("rack2", "p") is None
-
-
-def test_sequence_numbers_never_wrap():
-    alloc = SequenceAllocator({"rack2": {"boot": BOOT, "p": MAX_SEQ, "l": 0}})
-    alloc.start("rack2", BOOT, reported_pseq=MAX_SEQ, reported_lseq=0)
-    with pytest.raises(SequenceExhausted):
-        alloc.take("rack2", "p")
 
 
 def _report(board: BoardModel):
@@ -815,13 +706,6 @@ def test_a_retry_with_different_content_under_the_same_number_is_ignored():
     board.accept(paint(4, 4, GRID, L50))
     assert board.accept(paint(4, 4, DARK, L100)) == Verdict.IDEMPOTENT
     assert (board.grid, board.levels) == (GRID, L50)
-
-
-def test_the_allocator_hands_out_each_number_once():
-    alloc = SequenceAllocator({})
-    alloc.start("rack2", BOOT, 0, 0)
-    numbers = [take(alloc, "rack2", "p") for _ in range(200)]
-    assert numbers == sorted(set(numbers))
 
 
 # --- 4. Legacy actions ------------------------------------------------------

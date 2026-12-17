@@ -398,9 +398,9 @@
       "title": "Rack board records were lost",
       "description": "What cellartracker knew about the rack boards could not be read back in full ({reason}). A board that is absent right now may still exist, so no rack falls back to the old 2 s settling and unplaced boards stay reserved at a full board's current. Restore both `.storage/cellar_tracker.boards` and `.storage/cellar_tracker.boards_mirror` from the same backup and restart, or, if that is not possible, call the `cellar_tracker.accept_board_history` action. This notice stays until one of the two is done."
     },
-    "board_numbering_lost": {
-      "title": "Restart rack board {board}",
-      "description": "cellartracker cannot prove which command numbers rack board `{board}` has already been sent (its numbering records are missing, were restored from an older backup, or were lost). To be sure no old command can be taken for a new one, it sends this board nothing until it starts again. Restart the board: power it off and on, press its Restart button in Home Assistant, or re-flash it. Until then its rack stays reserved at the board's full current. This notice goes away once the board is back with a new start."
+    "board_session_contested": {
+      "title": "Another controller keeps taking rack board {board}",
+      "description": "Rack board {board} was taken over by another controller several times in the last few minutes: something other than this Home Assistant (a second instance, a test system, a restored copy left running) is sending it commands. Commands from the other controller cannot land on this one's session, but two controllers cannot share one power budget, so while this lasts the board is held at its maximum power reservation and no rack is made brighter. Stop the other controller; this issue clears once the board has been held for 10 minutes without being taken. See docs/board-protocol.md, section 5.2."
     }
   },
   "selector": {

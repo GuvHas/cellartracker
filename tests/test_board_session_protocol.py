@@ -36,6 +36,7 @@ from cellar_tracker.board_protocol import (
     Paint,
     Probe,
     ReportTracker,
+    SequenceExhausted,
     SessionTracker,
     SetLevels,
     Verdict,
@@ -312,6 +313,17 @@ def test_numbers_restart_at_1_in_every_owned_session():
     b.accept(Open(boot, nonce))
     assert tracker.observe("rack2", report(b), 2.0) == "owned"
     assert tracker.take("rack2", "p") == (BOOT, 3, 1)
+
+
+def test_numbers_never_wrap_in_a_session():
+    b = board()
+    tracker = SessionTracker(Nonces(1))
+    own(tracker, b)
+    tracker._boards["rack2"].next_p = 2**31 - 1
+    assert tracker.take("rack2", "p")[2] == 2**31 - 1
+    with pytest.raises(SequenceExhausted):
+        tracker.take("rack2", "p")
+    assert tracker.take("rack2", "l")[2] == 1, "the other channel goes on"
 
 
 def test_a_new_boot_needs_a_new_session():
