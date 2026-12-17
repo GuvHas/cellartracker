@@ -40,9 +40,12 @@ boot is established and no session opened yet.
 from __future__ import annotations
 
 import logging
+import math
 import random
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -107,8 +110,44 @@ def full_white_row_ma(cols: int) -> float:
     return leds * (3 * MA_PER_FULL_CHANNEL + IDLE_MA_PER_LED)
 
 
+@dataclass
+class Accounting:
+    """board_specs with its parts (docs 8.7): what each board held outside
+    the controller and each rack's uncovered rows are reserved at (A)."""
+
+    specs: list[BoardSpec]
+    external_a: float
+    #: Board key -> A, for boards reserved outside the controller.
+    held: dict[str, float] = field(default_factory=dict)
+    #: location_key -> (uncovered row indexes, A).
+    uncovered: dict[str, tuple[list[int], float]] = field(default_factory=dict)
+
+
+def _rows_text(rows: list[int]) -> str:
+    """Row indexes as letters: [0..6] -> "A-G", gaps as commas."""
+    runs: list[list[int]] = []
+    for row in rows:
+        if runs and row == runs[-1][-1] + 1:
+            runs[-1].append(row)
+        else:
+            runs.append([row])
+
+    def letter(i: int) -> str:
+        return chr(ord("A") + i)
+
+    return ",".join(
+        letter(r[0]) if len(r) == 1 else f"{letter(r[0])}-{letter(r[-1])}" for r in runs
+    )
+
+
 def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], float]:
-    """The controller's boards, and what is reserved outside them (A).
+    """The controller's boards and what is reserved outside them (A)."""
+    found = board_accounting(result, racks)
+    return found.specs, found.external_a
+
+
+def board_accounting(result: Directory, racks: list[Rack]) -> Accounting:
+    """The controller's boards, and what is reserved outside them, by part.
 
     One rule (docs/board-protocol.md 8.5): a reporting board with a trusted
     placement on a current rack is a spec of its rows, its strand limit and
@@ -152,6 +191,8 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
         )
         covered.setdefault(location_key(rack.location), set()).update(rows)
     external_ma = 0.0
+    held: dict[str, float] = {}
+    uncovered_parts: dict[str, tuple[list[int], float]] = {}
     for loc, rack in sorted(by_key.items()):
         rack_status = result.racks.get(loc)
         if rack_status is not None and rack_status.mode == "legacy":
@@ -169,7 +210,9 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
             )
             continue
         uncovered = set(range(rack.rows)) - covered.get(loc, set())
-        external_ma += len(uncovered) * full_white_row_ma(rack.cols)
+        ma = len(uncovered) * full_white_row_ma(rack.cols)
+        external_ma += ma
+        uncovered_parts[loc] = (sorted(uncovered), ma / 1000)
     largest = max((r.rows * full_white_row_ma(r.cols) for r in racks), default=0.0)
     for key in sorted(unsure):
         record = result.known.get(key)
@@ -179,7 +222,8 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
         else:
             mine = 0.0
         external_ma += max(largest, mine)
-    return specs, external_ma / 1000
+        held[key] = max(largest, mine) / 1000
+    return Accounting(specs, external_ma / 1000, held, uncovered_parts)
 
 
 class BoardLink:
@@ -241,6 +285,10 @@ class BoardLink:
         self._raised: dict[str, str] = {}
         #: The estimate the rack current sensor last showed (docs 8.6).
         self._estimated: tuple[Any, ...] | None = None
+        self._accounting = Accounting([], 0.0)
+        #: The controller's clock as wall time, fixed once so a timestamp
+        #: never moves while nothing happens (docs 8.7).
+        self._epoch = time.time() - clock()
 
     # --- lifecycle
 
@@ -291,7 +339,8 @@ class BoardLink:
         if tracker is None:
             return
         result = tracker.result
-        specs, external_a = board_specs(result, self._racks())
+        self._accounting = board_accounting(result, self._racks())
+        specs, external_a = self._accounting.specs, self._accounting.external_a
         self.ctrl.reconfigure(specs, budget_a=self._budget_a(), external_a=external_a)
         self._entities = dict(tracker.entities)
         self._status = {key: status.status for key, status in result.boards.items()}
@@ -580,6 +629,83 @@ class BoardLink:
         if shown != self._estimated:
             self._estimated = shown
             async_dispatcher_send(self.hass, SIGNAL_RACK_LIGHTS)
+
+    # --- diagnostics (docs 8.7)
+
+    def stamp(self, t: float | None) -> str | None:
+        """A controller time as an ISO timestamp (whole seconds, UTC)."""
+        if t is None or t in (math.inf, -math.inf):
+            return None
+        return datetime.fromtimestamp(round(self._epoch + t), UTC).isoformat()
+
+    def board_health(self, key: str) -> dict[str, Any]:
+        """One spec's health with timestamps for times."""
+        found = self.ctrl.health(key, self._clock())
+        for name, value in list(found.items()):
+            if name.endswith(("_at", "_since")):
+                found[name] = self.stamp(value)
+        return found
+
+    def inventory(self) -> dict[str, Any]:
+        """Every board the directory knows, enriched by the controller, and
+        each rack's uncovered rows: the parts of the estimate (docs 8.7)."""
+        tracker = directory_tracker(self.hass)
+        racks = {location_key(r.location): r for r in self._racks()}
+        placed = set(self.ctrl.board_keys())
+        boards: list[dict[str, Any]] = []
+        result = tracker.result if tracker is not None else Directory()
+        for key, status in sorted(result.boards.items()):
+            rack = racks.get(status.location or "")
+            older = status.capability == LEGACY
+            entry: dict[str, Any] = {
+                "key": key,
+                "name": status.name,
+                "firmware": "older" if older else "reporting",
+                "older": older,
+                "status": status.status,
+                "suspect": status.suspect,
+                "rack": None if older or rack is None else rack.location,
+                "rows": _rows_text(sorted(status.rows)) if not older else "",
+                "held_outside": key in self._accounting.held,
+            }
+            if key in placed:
+                entry.update(self.board_health(key))
+            elif older:
+                entry.update(delivery=None, pending_reason=None, reserved_a=0.0)
+            else:
+                offline = status.status in OFFLINE
+                entry.update(
+                    delivery="offline" if offline else "unknown",
+                    pending_reason=None if offline else "topology_incomplete",
+                    reserved_a=self._accounting.held.get(key, 0.0),
+                )
+            boards.append(entry)
+        rack_list: list[dict[str, Any]] = []
+        for loc, rack in sorted(racks.items()):
+            rows, amps = self._accounting.uncovered.get(loc, ([], 0.0))
+            legacy_key = f"rack:{loc}"
+            older_health = self.board_health(legacy_key) if legacy_key in placed else None
+            rack_list.append(
+                {
+                    "location": rack.location,
+                    "driver": self.driver(rack.location),
+                    "uncovered_rows": _rows_text(rows),
+                    "uncovered_a": amps,
+                    "older": older_health,
+                    "older_reserved_a": None
+                    if older_health is None
+                    else older_health["reserved_a"],
+                }
+            )
+        reserved, uncertain, unseen = self.estimate()
+        return {
+            "boards": boards,
+            "racks": rack_list,
+            "reserved_a": reserved,
+            "external_a": unseen,
+            "uncertain_racks": uncertain,
+            "budget_a": self._budget_a(),
+        }
 
     def want(self, location: str, want: Want) -> None:
         """What rack_power asks the rack to show now (its picture, locator,
