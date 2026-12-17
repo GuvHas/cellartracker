@@ -623,7 +623,7 @@ class RackCurrentSensor(CoordinatorEntity[WineCellarData], SensorEntity):
 DELIVERY_STATES = ["confirmed", "pending", "unknown", "unconfirmed", "offline"]
 
 #: Inventory fields that are the sensor's identity or state, not attributes.
-_NOT_ATTRIBUTES = frozenset({"key", "name", "delivery", "older"})
+_NOT_ATTRIBUTES = frozenset({"key", "name", "delivery", "older", "first_row"})
 
 
 def _delivery_uid(entry_id: str, key: str) -> str:

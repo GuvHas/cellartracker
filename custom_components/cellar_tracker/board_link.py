@@ -705,6 +705,7 @@ class BoardLink:
                 "suspect": status.suspect,
                 "rack": None if older or rack is None else rack.location,
                 "rows": _rows_text(sorted(status.rows)) if not older else "",
+                "first_row": min(status.rows) if status.rows and not older else None,
                 "held_outside": key in self._accounting.held,
             }
             if key in placed:
@@ -722,6 +723,7 @@ class BoardLink:
         rack_list: list[dict[str, Any]] = []
         for loc, rack in sorted(racks.items()):
             rows, amps = self._accounting.uncovered.get(loc, ([], 0.0))
+            starts = [r for i, r in enumerate(rows) if i == 0 or rows[i - 1] != r - 1]
             legacy_key = f"rack:{loc}"
             older_health = self.board_health(legacy_key) if legacy_key in placed else None
             rack_list.append(
@@ -729,6 +731,7 @@ class BoardLink:
                     "location": rack.location,
                     "driver": self.driver(rack.location),
                     "uncovered_rows": _rows_text(rows),
+                    "uncovered_starts": starts,
                     "uncovered_a": amps,
                     "older": older_health,
                     "older_reserved_a": None
@@ -844,6 +847,87 @@ class BoardLink:
         newest_p, newest_l = self.ctrl.newest(key)
         pseq, lseq = getattr(command, "pseq", None), getattr(command, "lseq", None)
         return (pseq is not None and pseq >= newest_p) or (lseq is not None and lseq >= newest_l)
+
+
+#: What the dashboard shows of a board (docs 8.7 section 5), besides its
+#: chip label and name.
+CHIP_FIELDS = (
+    "firmware",
+    "rows",
+    "status",
+    "suspect",
+    "held_outside",
+    "delivery",
+    "pending_reason",
+    "reserved_a",
+    "behind",
+    "failing_since",
+    "last_report_at",
+    "last_confirmed_at",
+    "last_failure_at",
+    "last_failure_reason",
+    "last_confirmation_ms",
+    "slowest_confirmation_ms",
+    "slow_confirmations",
+    "sent",
+    "retried",
+    "failed",
+    "timed_out",
+    "dropped",
+    "awaiting_since",
+    "next_resend_at",
+    "manual_delivery",
+)
+
+
+def _chip(entry: dict[str, Any], label: str, name: str) -> dict[str, Any]:
+    chip: dict[str, Any] = {name_: entry.get(name_) for name_ in CHIP_FIELDS}
+    chip.update(label=label, name=name)
+    return chip
+
+
+def rack_boards(hass: HomeAssistant) -> dict[str, Any]:
+    """Each rack's boards as dashboard chips, from the link's published
+    inventory (reading it sends nothing). A board covering the whole rack,
+    or a rack of older boards, is labelled with the rack's name; boards
+    sharing a rack by number and letter in row order (1A, 1B), rows no
+    board covers taking their place in that order. Boards on no rack are
+    listed apart."""
+    link = board_link(hass)
+    if link is None:
+        return {"racks": {}, "unplaced": []}
+    inventory = link.snapshot()
+    on_rack: dict[str, list[dict[str, Any]]] = {}
+    unplaced: list[dict[str, Any]] = []
+    for board in inventory["boards"]:
+        if board["older"]:
+            continue
+        if board["rack"] is None:
+            unplaced.append(_chip(board, board["name"], board["name"]))
+        else:
+            on_rack.setdefault(board["rack"], []).append(board)
+    racks: dict[str, Any] = {}
+    for rack in inventory["racks"]:
+        location = rack["location"]
+        boards = sorted(on_rack.get(location, []), key=lambda b: b["first_row"] or 0)
+        chips: list[dict[str, Any]] = []
+        if rack["older"] is not None:
+            older = {**rack["older"], "firmware": "older", "rows": "", "status": None}
+            chips.append(_chip(older, location, location))
+        elif len(boards) == 1 and not rack["uncovered_starts"]:
+            chips.append(_chip(boards[0], location, boards[0]["name"]))
+        else:
+            order = sorted([*(b["first_row"] or 0 for b in boards), *rack["uncovered_starts"]])
+            digits = "".join(c for c in location if c.isdigit()) or location
+            for board in boards:
+                letter = chr(ord("A") + order.index(board["first_row"] or 0))
+                chips.append(_chip(board, f"{digits}{letter}", board["name"]))
+        racks[location] = {
+            "boards": chips,
+            "uncovered_rows": rack["uncovered_rows"],
+            "uncovered_a": rack["uncovered_a"],
+        }
+    return {"racks": racks, "unplaced": unplaced}
 
 
 def board_link(hass: HomeAssistant) -> BoardLink | None:
