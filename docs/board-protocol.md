@@ -556,8 +556,14 @@ the commands sent in that session that no report has covered.
 
 * **Range.** Every state the board may be in (the reported picture and
   levels, each outstanding command's, a hold running out) is costed on the
-  board's own rows, each row at most the strand limit; the range is the most
-  per row (high) and the least in total (low), standing current aside. The
+  board's own rows, each row at most the strand limit, as the firmware draws
+  it (`compose_cells`): a lit locator blacks out every other bin, so a state
+  with a locator lights its bin alone - and nothing at all on the other half
+  of rack 1 - and the picture under it is a separate state (the hold may
+  end). The upper bound takes the locator's bin at full, the lower bound at
+  the breath's floor (`locate_pulse_floor_pct`, 20 %). The range is the most
+  per row over all states (high) and the least total of any state (low),
+  standing current aside. The
   reported picture is costed from its fingerprint, which this run knows for
   every picture it asks for or sends; an unknown fingerprint is an unknown
   board.
@@ -570,12 +576,15 @@ the commands sent in that session that no report has covered.
   fits (all standing current + the other boards' highs + max(old high, new
   high) within budget), or if it is a provable decrease (destination high
   at most the current low). While any board is contested only decreases go,
-  on every board. Each board gets at most one new command per step, and the
+  on every board, retries included: a retry that would not be a decrease
+  waits, its command still outstanding and reserved, and goes once the
+  contest is over. Each board gets at most one new command per step, and the
   ranges are updated before the next board is decided, so 1A, 1B and rack 2
   never spend the same room twice.
 * **Dark.** A change that is refused goes through an all-dark replace paint
-  when the board is unknown, or when the destination would fit from dark
-  (the transition, not the result, was too much).
+  when the board is unknown, or - not while contested, when the picture
+  could not follow anyway - when the destination would fit from dark (the
+  transition, not the result, was too much).
 * **Settlement.** A command leaves the range only when a report of the same
   boot and session shows its numbers reached in both its channels. A
   channel whose newest number is reached with other content (a later
@@ -593,23 +602,39 @@ the commands sent in that session that no report has covered.
   command sent meanwhile included; they stay reserved while Manual control
   may be on. A board found under Manual control in a new session is unknown.
 
-`tests/test_board_power_model.py` drives it against three `BoardModel`s on
+`tests/test_board_power_model.py` checks it against its own copy of the
+firmware's rendering (palette, `scale_colour`, `compose_cells`, the pulse
+floor, the strand limit), not against `board_power`'s costing, and drives it
+against three `BoardModel`s on
 a network that loses, delays and reorders both ways, with boards going
 offline and rebooting, Home Assistant restarting while the old run's
 commands are still on their way, legacy actions and an older-firmware rack
-2. After every single delivery, tick and step, each board's actual draw is
-within its range and the total within 14 A; once the network is quiet every
-board shows what it is asked and says `confirmed`.
+2. After every single delivery, tick and step, each board's actual draw,
+both ends of its breath, is within its range (the low end excepted only
+while a change is unknown to the controller: an outside legacy action not yet
+reported, a restart not yet seen), and the total within the budget (14 A,
+or one near the 1.9 A floor, less any external reservation). After an
+outside legacy action the total may only fall until the controller has
+reconciled the board, then the budget holds again. Once the network is quiet
+every board shows what it is asked and says `confirmed` (or, left under
+Manual control, says so); a plan that cannot fit must leave the controller
+quiet rather than looping.
 
 ### 8.3 Older firmware
 
 A board without the Display state sensor (0.0.47 firmware) gets the legacy
 actions as in 0.0.47 and its delivery is `unconfirmed`, settled by the 2 s
-schedule as before, clearly marked so: everything sent in the last two
-seconds and the last thing sent before them stay reserved; from before this
-run's first action, the board's maximum; while it is offline, everything
-sent, and when it is back it is sent the last again and the two seconds
-start over; under Manual control, everything sent. The schedule assumes each
+schedule as before, clearly marked so. What is sent is kept as ordered
+operations, each with every state it may leave (a locate: the picture, and
+the bin over it). Reserved: the newest operation whose two seconds have
+passed and every one after it - ordered by sending, not by timestamp, so
+operations sent in the same instant settle to the later. Before this run's
+first action the board counts at its maximum; while it is offline,
+everything sent; when it is back, everything sent before (and dark, in case
+it restarted) becomes one operation and the last request is sent again right
+after it, so two seconds later only that resend is reserved; a levels
+change applies to the states the newest operation left; under Manual
+control, everything sent. The schedule assumes each
 action lands, in order, within two seconds - not proven, which is why it is
 never `confirmed`.
 

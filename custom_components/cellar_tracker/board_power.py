@@ -62,7 +62,15 @@ from .board_protocol import (
     retry_command,
 )
 from .board_report import BOOT_PICTURE, Report, fingerprint, locate_colour
-from .power import IDLE_MA_PER_LED, locator_rows, picture_rows, reserve, row_leds
+from .power import (
+    IDLE_MA_PER_LED,
+    MA_PER_FULL_CHANNEL,
+    bin_leds,
+    picture_rows,
+    reserve,
+    row_leds,
+    scale_channel,
+)
 from .racks import Rack, parse_bin
 
 #: A command no report has covered is resent once, this long after it went.
@@ -91,10 +99,13 @@ class BoardSpec:
     row_count: int
     #: The firmware's per-strand limit (strand_max_current_ma), one strand a row.
     strand_ma: float
-    locate_default: tuple[int, int, int] = (255, 255, 255)
+    #: The firmware's colour_locate, for a locate that asks for 0, 0, 0.
+    locate_default: tuple[int, int, int] = (150, 120, 0)
     #: Older firmware without the Display state sensor (spec 8.3): legacy
     #: actions, settled by the 2 s schedule as in 0.0.47, never confirmed.
     legacy: bool = False
+    #: locate_pulse_floor_pct: the dimmest point of a locator's breath.
+    pulse_floor_pct: int = 20
 
     @property
     def standing_ma(self) -> float:
@@ -110,29 +121,53 @@ class BoardSpec:
 
 
 @lru_cache(maxsize=8192)
+def board_bounds(
+    spec: BoardSpec, grid: str, locator: tuple[Any, ...] | None, levels: Levels
+) -> tuple[tuple[float, ...], float]:
+    """What ``spec``'s strands draw showing ``grid`` (or ``locator``) at
+    ``levels``: mA per strand at the most, and the least in total; standing
+    current included, each strand at most its limit.
+
+    As the firmware draws it (compose_cells): a locator blacks out every
+    other bin, so while it is lit the picture under it is not drawn at all,
+    and a locator on the rack's other half leaves every row of this board
+    dark. Its bin breathes, from full down to the pulse floor. The picture
+    the board shows again when the hold runs out is a state of its own."""
+    rack = spec.rack
+    mine = range(spec.first_row, spec.first_row + spec.row_count)
+    standing = row_leds(rack) * IDLE_MA_PER_LED
+    if locator is None:
+        drawn = "." * rack.cells if grid == BOOT_PICTURE else grid
+        rows = picture_rows(rack, drawn, levels.level, levels.ambient)
+        high = tuple(min(rows[r], spec.strand_ma) for r in mine)
+        return high, sum(high)
+    cell = parse_bin(locator[0])
+    colour = locator[1]
+    full = [scale_channel(int(c), levels.locate) for c in colour]
+    floor = [0 if v == 0 else max(1, int(v * spec.pulse_floor_pct / 100 + 0.5)) for v in full]
+    high_rows, low_total = [], 0.0
+    for r in mine:
+        row_high = row_low = standing
+        if cell is not None and cell[0] == r and 0 <= cell[1] < rack.cols:
+            leds = bin_leds(cell[1])
+            row_high += leds * MA_PER_FULL_CHANNEL * sum(full) / 255
+            row_low += leds * MA_PER_FULL_CHANNEL * sum(floor) / 255
+        high_rows.append(min(row_high, spec.strand_ma))
+        low_total += min(row_low, spec.strand_ma)
+    return tuple(high_rows), low_total
+
+
 def board_rows(
     spec: BoardSpec, grid: str, locator: tuple[Any, ...] | None, levels: Levels
 ) -> tuple[float, ...]:
-    """mA per strand of ``spec`` showing ``grid`` (and ``locator``) at
-    ``levels``, standing current included, each at most the strand limit.
-
-    With a locator the bin alone or the picture under it: the hold may run
-    out at any moment. A locator on the rack's other half lights none of this
-    board's rows."""
-    rack = spec.rack
-    drawn = "." * rack.cells if grid == BOOT_PICTURE else grid
-    rows = picture_rows(rack, drawn, levels.level, levels.ambient)
-    if locator is not None:
-        cell = parse_bin(locator[0])
-        if cell is not None:
-            rows = reserve(rows, locator_rows(rack, cell, levels.locate))
-    mine = rows[spec.first_row : spec.first_row + spec.row_count]
-    return tuple(min(row, spec.strand_ma) for row in mine)
+    """mA per strand at the most (board_bounds)."""
+    return board_bounds(spec, grid, locator, levels)[0]
 
 
 def board_illumination_ma(
     spec: BoardSpec, grid: str, locator: tuple[Any, ...] | None, levels: Levels
 ) -> float:
+    """The most illumination current, standing current aside."""
     return sum(board_rows(spec, grid, locator, levels)) - spec.standing_ma
 
 
@@ -164,6 +199,18 @@ class _Out:
     retried: bool = False
 
 
+@dataclass(frozen=True)
+class _Op:
+    """One logical action sent to an older board (a picture with its locator,
+    new levels, a reconnect) and every state it may leave the board in. Ops
+    are ordered by ``number``: under the FIFO assumption the board has taken
+    every op up to the newest one whose two seconds have passed."""
+
+    number: int
+    at: float
+    states: tuple[tuple[str, Any, Levels], ...]
+
+
 @dataclass
 class _Board:
     spec: BoardSpec
@@ -187,7 +234,7 @@ class _Board:
     recovered_at: float = -math.inf
     #: Older firmware: every (grid, locator, levels) sent, with when; and
     #: what was last sent (picture key, levels, Manual).
-    schedule: list[tuple[tuple[str, Any, Levels], float]] = field(default_factory=list)
+    schedule: list[_Op] = field(default_factory=list)
     schedule_sent: tuple[Any, ...] | None = None
     schedule_held: bool = False
 
@@ -238,6 +285,7 @@ class BoardPower:
         self._known: OrderedDict[int, PictureKey] = OrderedDict()
         self.dark_recoveries = 0
         self.retries = 0
+        self._ops = 0
         self._now = 0.0
         for st in self._boards.values():
             self._learn(BOOT_PICTURE, None)
@@ -258,7 +306,12 @@ class BoardPower:
             # what it was last sent again, as 0.0.47's recovery paint did;
             # anything sent before may be what it shows until that settles.
             st.schedule_sent = None
-            st.schedule = [(state, self._now) for state, _ in st.schedule]
+            if st.schedule:
+                # It may show anything sent before, or have restarted dark:
+                # one op, so the resend that follows settles over all of it.
+                states = [state for op in st.schedule for state in op.states]
+                boot = (BOOT_PICTURE, None, st.schedule[-1].states[0][2])
+                self._schedule_op(st, (*states, boot), self._now)
         st.online = up
 
     # --- reports
@@ -394,9 +447,9 @@ class BoardPower:
             lows.append(st.frozen[1])
         if drawing:
             for (grid, locator), levels in states:
-                drawn = board_rows(spec, grid, locator, levels)
-                rows.append(drawn)
-                lows.append(sum(drawn))
+                high_rows, low = board_bounds(spec, grid, locator, levels)
+                rows.append(high_rows)
+                lows.append(low)
         if not rows:
             return Range(0.0, 0.0)
         high = sum(reserve(*rows)) - spec.standing_ma
@@ -419,45 +472,54 @@ class BoardPower:
 
     # --- older firmware (spec 8.3)
 
+    def _schedule_op(
+        self, st: _Board, states: Iterable[tuple[str, Any, Levels]], at: float
+    ) -> None:
+        self._ops += 1
+        st.schedule.append(_Op(self._ops, at, tuple(dict.fromkeys(states))))
+
+    def _schedule_base(self, st: _Board) -> int:
+        """Index of the newest op whose two seconds have passed: what the
+        board shows by now, under the FIFO assumption (0: none has)."""
+        since = self._now - SETTLE_SECONDS
+        base = 0
+        for i, op in enumerate(st.schedule):
+            if op.at <= since:
+                base = i
+        return base
+
     def _schedule_states(self, st: _Board) -> list[tuple[str, Any, Levels]]:
-        """What an older board may show: everything sent in the last two
-        seconds and the last thing sent; all of it while Manual control
-        holds what it drew."""
+        """What an older board may show: the newest op that has had its two
+        seconds and every op after it; every op while Manual control holds
+        what it drew or while the board is unreachable (it may have missed
+        anything sent)."""
         if not st.schedule:
             return []
-        if st.schedule_held or not st.online:
-            # Manual control holds what it drew; an unreachable board may
-            # have missed anything sent since (it gets it all again when it
-            # is back, then the two seconds start over).
-            return [state for state, _ in st.schedule]
-        since = self._now - SETTLE_SECONDS
-        recent = [state for state, at in st.schedule if at > since]
-        settled = [state for state, at in st.schedule if at <= since]
-        # What was sent in the last two seconds, and what it was sent over:
-        # the last thing sent before them, which counts as shown by now.
-        # Both parts of a locate (picture, then bin) were sent together.
-        before: list[tuple[str, Any, Levels]] = []
-        if settled:
-            last_at = max(at for _, at in st.schedule if at <= since)
-            before = [s for s, at in st.schedule if at == last_at]
-        out = list(dict.fromkeys([*before, *recent]))
-        return out
+        ops = st.schedule
+        if not (st.schedule_held or not st.online):
+            ops = ops[self._schedule_base(st) :]
+        return list(dict.fromkeys(state for op in ops for state in op.states))
 
     def _schedule_range(self, st: _Board, states: list[tuple[str, Any, Levels]]) -> Range:
         if not states:
             return self._maximum(st)  # nothing sent this run: unknown
-        unknown = (st.spec.strand_ma,) * st.spec.row_count
-        rows = [
-            unknown if g == UNKNOWN else board_rows(st.spec, g, loc, lv) for g, loc, lv in states
-        ]
+        rows: list[tuple[float, ...]] = []
+        lows: list[float] = []
+        for g, loc, lv in states:
+            if g == UNKNOWN:  # anything, dark included
+                rows.append((st.spec.strand_ma,) * st.spec.row_count)
+                lows.append(st.spec.standing_ma)
+                continue
+            high_rows, low = board_bounds(st.spec, g, loc, lv)
+            rows.append(high_rows)
+            lows.append(low)
         high = sum(reserve(*rows)) - st.spec.standing_ma
-        low = min(sum(r) for r in rows) - st.spec.standing_ma
+        low = min(lows) - st.spec.standing_ma
         return Range(max(0.0, low) / 1000, max(0.0, high) / 1000)
 
     def _prune_schedule(self, st: _Board) -> None:
         if st.schedule and not st.schedule_held and st.online:
-            keep = set(self._schedule_states(st))
-            st.schedule = [(state, at) for state, at in st.schedule if state in keep]
+            st.schedule = st.schedule[self._schedule_base(st) :]
 
     def _freeze(self, st: _Board) -> None:
         """While a Manual(True) of this run may still land, the rows it would
@@ -468,8 +530,9 @@ class BoardPower:
             st.frozen = None
             return
         states, _, _ = self._states(st, [o.command for o in st.outstanding])
-        rows = [board_rows(st.spec, g, loc, lv) for (g, loc), lv in states]
-        lows = [sum(r) for r in rows]
+        bounds = [board_bounds(st.spec, g, loc, lv) for (g, loc), lv in states]
+        rows = [high for high, _ in bounds]
+        lows = [low for _, low in bounds]
         if st.frozen is not None:
             rows.append(st.frozen[0])
             lows.append(st.frozen[1])
@@ -548,10 +611,17 @@ class BoardPower:
         want = self._wants.get(st.spec.rack.location)
         obs = st.observed
         assert obs is not None
-        if want is None or st.outstanding or st.last_p == 0 or st.last_l == 0:
+        if want is None or st.outstanding or st.last_p == 0:
             return "pending"
         if want.manual:
-            return "confirmed" if obs.manual and st.sent_manual else "pending"
+            # Manual control sent in this session and reported on.
+            return (
+                "confirmed"
+                if obs.manual and st.sent_manual and obs.pseq == st.last_p
+                else "pending"
+            )
+        if st.last_l == 0:
+            return "pending"
         held = self._held(st)
         assert held is not None
         grid, locator = held
@@ -610,7 +680,7 @@ class BoardPower:
         contested = self.contested(now)
         for key, st in self._boards.items():
             if st.online and not st.spec.legacy and not self._unknown_session(key):
-                out.extend((key, c) for c in self._retries(st, now))
+                out.extend((key, c) for c in self._retries(st, now, contested))
             if st.spec.legacy:
                 self._prune_schedule(st)
         ranges = {key: self.range(key) for key in self._boards}
@@ -636,21 +706,30 @@ class BoardPower:
             or self.reports.candidate(key) is not None
         )
 
-    def _retries(self, st: _Board, now: float) -> list[Sequenced]:
+    def _retries(self, st: _Board, now: float, contested: bool) -> list[Sequenced]:
         owned = self._owned(st.spec.key)
         assert owned is not None
         out: list[Sequenced] = []
         for o in st.outstanding:
             if o.retried or now < o.sent_at + RETRY_AFTER:
                 continue
-            o.retried = True
             remaining = 0.0
             if isinstance(o.command, Locate) and o.command.seconds > 0:
                 remaining = o.command.seconds - (now - o.sent_at)
-            again = retry_command(o.command, st.last_p, st.last_l, remaining, owned[1])
+            found = retry_command(o.command, st.last_p, st.last_l, remaining, owned[1])
+            again = found if isinstance(found, (Paint, Locate, SetLevels, Manual)) else None
+            if (
+                again is not None
+                and contested
+                and self._destination(st.spec.key, again).high > self.range(st.spec.key).low + 1e-9
+            ):
+                # Contested: only decreases go, a retry too. It stays
+                # outstanding (reserved) and goes once the contest is over.
+                continue
+            o.retried = True
             if again is not None:
                 self.retries += 1
-                out.append(again)  # type: ignore[arg-type]
+                out.append(again)
         if now >= st.recovered_at + RECOVER_AFTER:
             late = [
                 o
@@ -698,7 +777,7 @@ class BoardPower:
             elif command.replace:
                 st.sent_locator = None
             self._learn(command.grid.upper(), None)
-            if isinstance(command, Paint) and not command.replace:
+            if isinstance(command, Paint) and not command.replace and self._held(st) is not None:
                 states, _, _ = self._states(st, self.outstanding(key))
                 for (grid, locator), _ in states:
                     self._learn(grid, locator)
@@ -759,7 +838,9 @@ class BoardPower:
         dark = "." * st.spec.rack.cells
         if self._sent_key(st, now) == (dark, None, None) and st.sent_levels is not None:
             return None  # already on its way through dark
-        if self._unknown(key) or self._fits_from_dark(key, picture, ranges):
+        # While contested the picture cannot follow, so a known board is left
+        # as it is rather than taken through dark for nothing.
+        if self._unknown(key) or (not contested and self._fits_from_dark(key, picture, ranges)):
             self.dark_recoveries += 1
             command = Paint(boot, p, lv, dark, True, want.levels, session=session)
             return self._send(st, command, now, (dark, None, None))
@@ -788,7 +869,7 @@ class BoardPower:
         if not st.schedule:
             # Whatever it shows from before this run counts until the first
             # action has had its two seconds.
-            st.schedule.append(((UNKNOWN, None, want.levels), -math.inf))
+            self._schedule_op(st, [(UNKNOWN, None, want.levels)], -math.inf)
         grid = want.grid.upper()
         located = None
         if target[1] is not None and want.locator is not None:
@@ -805,8 +886,8 @@ class BoardPower:
         if picture_differs:
             new = self._schedule_range(st, states)
         else:
-            current = self._schedule_states(st)
-            new = self._schedule_range(st, [(g, loc, want.levels) for g, loc, _ in current])
+            last = st.schedule[-1]
+            new = self._schedule_range(st, [(g, loc, want.levels) for g, loc, _ in last.states])
         if not self._admit_range(key, old, new, ranges, contested):
             dark = "." * st.spec.rack.cells
             others = sum(r.high for name, r in ranges.items() if name != key)
@@ -817,13 +898,13 @@ class BoardPower:
                 and not already
                 and (
                     any(g == UNKNOWN for g, _, _ in self._schedule_states(st))
-                    or from_dark <= self.budget_a + 1e-9
+                    or (not contested and from_dark <= self.budget_a + 1e-9)
                 )
             ):
                 # Unknown since this run started, or the change cannot go
                 # straight from what is shown: through dark first.
                 self.dark_recoveries += 1
-                st.schedule.append(((dark, None, want.levels), now))
+                self._schedule_op(st, [(dark, None, want.levels)], now)
                 st.schedule_held = False
                 st.schedule_sent = ((dark, None, None), want.levels, False)
                 return [Legacy("replace_rack_levels", grid=dark, levels=want.levels)]
@@ -831,7 +912,6 @@ class BoardPower:
         actions: list[Legacy] = []
         if picture_differs:
             actions.append(Legacy("replace_rack_levels", grid=grid, levels=want.levels))
-            st.schedule.append(((grid, None, want.levels), now))
             if located is not None and want.locator is not None:
                 until = want.locator.until
                 seconds = 0 if until is None else max(1, math.ceil(until - now))
@@ -843,12 +923,14 @@ class BoardPower:
                         seconds=seconds,
                     )
                 )
-                st.schedule.append(((grid, located, want.levels), now))
+            self._schedule_op(st, states, now)
             st.schedule_held = False
         else:
             actions.append(Legacy("set_levels", levels=want.levels))
-            for g, loc, _ in self._schedule_states(st):
-                st.schedule.append(((g, loc, want.levels), now))
+            # They land on whatever the newest op left (FIFO): each op holds
+            # every state the board may be in once it has landed.
+            last = st.schedule[-1]
+            self._schedule_op(st, [(g, loc, want.levels) for g, loc, _ in last.states], now)
         st.schedule_sent = (target, want.levels, False)
         return actions
 

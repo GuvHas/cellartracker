@@ -24,6 +24,7 @@ import math
 import random
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import pytest
 
@@ -34,6 +35,7 @@ from cellar_tracker.board_power import (
     BoardSpec,
     Want,
     WantLocator,
+    board_bounds,
     board_illumination_ma,
 )
 from cellar_tracker.board_protocol import (
@@ -50,19 +52,21 @@ from cellar_tracker.board_protocol import (
     SetLevels,
     Verdict,
 )
-from cellar_tracker.board_report import BOOT_PICTURE, parse_report
+from cellar_tracker.board_report import BOOT_PICTURE, locate_colour, parse_report
 from cellar_tracker.power import RackLoad, effective_levels
 from cellar_tracker.racks import Rack, parse_bin
 
 BUDGET_A = 14.0
 AMBIENT = (255, 140, 40)
 WHITE = (255, 255, 255)
+#: The boards' colour_locate, used when a locate asks for r=g=b=0.
+LOCATE_DEFAULT = (150, 120, 0)
 RACK1 = Rack("Rack 1", 14, 13)
 RACK2 = Rack("Rack 2", 7, 7)
 SPECS = [
-    BoardSpec("1A", RACK1, 0, 7, 1300.0),
-    BoardSpec("1B", RACK1, 7, 7, 1300.0),
-    BoardSpec("R2", RACK2, 0, 7, 750.0),
+    BoardSpec("1A", RACK1, 0, 7, 1300.0, LOCATE_DEFAULT),
+    BoardSpec("1B", RACK1, 7, 7, 1300.0, LOCATE_DEFAULT),
+    BoardSpec("R2", RACK2, 0, 7, 750.0, LOCATE_DEFAULT),
 ]
 RACKS = {"Rack 1": RACK1, "Rack 2": RACK2}
 EPS = 1e-6
@@ -78,6 +82,89 @@ def test_board_maxima_and_standing_current_are_the_spec_figures():
     assert by["R2"].max_ma == pytest.approx(5250)
     assert [spec.standing_ma for spec in SPECS] == [518, 518, 280]
     assert standing_a() == pytest.approx(1.316)
+
+
+# --- what a board actually draws: the firmware, written out again ----------
+#
+# Independent of board_power and power.py on purpose: what compose_cells,
+# scale_colour, the pulsing locator (pulse_level / pulse_colour) and the
+# strands' power limit do, from the board YAML. Only the LED geometry (each
+# bin's share of a 95 mm bin at 60 LEDs/m) is the same arithmetic.
+
+FIRMWARE_PALETTE = {
+    "R": (0, 110, 0),  # colour_ready
+    "U": (150, 55, 0),  # colour_urgent
+    "P": (140, 0, 0),  # colour_past
+    "A": (0, 45, 120),  # colour_aging
+    "N": (35, 35, 35),  # colour_no_window
+}
+PULSE_FLOOR = 0.20  # locate_pulse_floor_pct
+MA_PER_CHANNEL = 20.0  # led_ma_per_channel
+IDLE_MA = 1.0
+
+
+def firmware_scale(colour: tuple[int, int, int], level: int) -> tuple[int, ...]:
+    at = min(100, max(1, level))
+    return tuple(0 if v == 0 else max(1, (v * at + 50) // 100) for v in colour)
+
+
+def firmware_pulse(colour: tuple[int, ...], level: float) -> tuple[int, ...]:
+    return tuple(0 if v == 0 else min(255, max(1, int(v * level + 0.5))) for v in colour)
+
+
+def bin_led_count(rack: Rack, col: int) -> int:
+    def first(k: int) -> int:
+        return (2 * k * 95 * 60 + 999) // 2000
+
+    return first(col + 1) - first(col)
+
+
+@lru_cache(maxsize=65536)
+def firmware_draw(
+    spec: BoardSpec, grid: str, locator, levels: Levels, breathing: bool = True
+) -> tuple[float, float]:
+    """(least, most) illumination mA the board's strands draw showing this:
+    a locator blacks out every other bin, its own bin breathes between the
+    pulse floor and full; the other half of rack 1 is dark while it is lit."""
+    rack = spec.rack
+    cells = "." * rack.cells if grid == BOOT_PICTURE else grid.upper()
+    least = most = 0.0
+    for row in range(spec.first_row, spec.first_row + spec.row_count):
+        leds = sum(bin_led_count(rack, c) for c in range(rack.cols))
+        low = high = leds * IDLE_MA
+        for col in range(rack.cols):
+            n = bin_led_count(rack, col)
+            if locator is not None:
+                cell = parse_bin(locator[0])
+                if cell != (row, col):
+                    continue
+                full = firmware_scale(locator[1], levels.locate)
+                dim = firmware_pulse(full, PULSE_FLOOR) if breathing else full
+                low += n * MA_PER_CHANNEL * sum(dim) / 255
+                high += n * MA_PER_CHANNEL * sum(full) / 255
+                continue
+            state = cells[row * rack.cols + col]
+            colour = levels.ambient if state == "W" else FIRMWARE_PALETTE.get(state)
+            if colour is not None:
+                lit = n * MA_PER_CHANNEL * sum(firmware_scale(colour, levels.level)) / 255
+                low += lit
+                high += lit
+        # The strand's power limit scales the whole row down past it.
+        least += min(low, spec.strand_ma) - leds * IDLE_MA
+        most += min(high, spec.strand_ma) - leds * IDLE_MA
+    return least, most
+
+
+def test_the_oracle_blanks_the_other_half_while_locating():
+    levels = Levels(25, 100, AMBIENT)
+    overview = "U" * RACK1.cells
+    on_1a = ("A1", WHITE)
+    low_1b, high_1b = firmware_draw(SPECS[1], overview, on_1a, levels)
+    assert low_1b == high_1b == 0.0
+    plain_low, plain_high = firmware_draw(SPECS[1], overview, None, levels)
+    assert plain_low == plain_high > 2000  # about 2.1 A of overview on 1B
+    low_1a, high_1a = firmware_draw(SPECS[0], overview, on_1a, levels)
+    assert 0 < low_1a < high_1a  # the bin breathes
 
 
 # --- the world ----------------------------------------------------------------
@@ -118,7 +205,9 @@ class World:
     events: Counter = field(default_factory=Counter)
     # What each rack is asked for: grid, locator (bin, colour, until), brightness, manual.
     asks: dict[str, dict] = field(default_factory=dict)
-    legacy_seen: bool = False
+    budget: float = BUDGET_A
+    external_a: float = 0.0
+    external_peak_at_action: float = 0.0
     # Commands the network drops on purpose: (board, command type name).
     blocked: set[tuple[str, str]] = field(default_factory=set)
     _asked: str = ""
@@ -142,7 +231,7 @@ class World:
                 cols=spec.rack.cols,
                 boot=self._boot(),
                 ambient=AMBIENT,
-                locate_default=WHITE,
+                locate_default=LOCATE_DEFAULT,
             )
             self.online[spec.key] = True
             self.sent[spec.key] = 0
@@ -167,35 +256,54 @@ class World:
         rng = self.rng
         return BoardPower(
             self.specs,
-            BUDGET_A,
+            self.budget,
+            external_a=self.external_a,
             reports=ReportTracker(nonce=lambda: rng.randrange(1, 2**31)),
             sessions=SessionTracker(nonce=lambda: rng.randrange(1, 2**31)),
         )
 
     # -- what is asked
 
+    def _manual_reserved(self) -> float:
+        """What the boards of racks under Manual control keep reserved, as
+        rack_power works the others' levels out: their standing current and
+        their highest illumination."""
+        return sum(
+            spec.standing_ma / 1000 + self.ctrl.range(spec.key).high
+            for spec in self.specs
+            if self.asks[spec.rack.location]["manual"]
+        )
+
     def targets(self) -> dict[str, Levels]:
+        """Each rack's levels: one common factor over the automatic racks in
+        what the Manual racks and the external reservation leave (power.py);
+        a rack under Manual control keeps the levels it had."""
         loads = {}
         for location, ask in self.asks.items():
-            rack = RACKS[location]
+            if ask["manual"]:
+                continue
             cell = None
             if ask["locator"] is not None:
                 cell = parse_bin(ask["locator"][0])
             loads[location] = RackLoad(
-                rack, ask["grid"], ask["brightness"], cell, ask["locate"], fixed=None
+                RACKS[location], ask["grid"], ask["brightness"], cell, ask["locate"], fixed=None
             )
-        levels = effective_levels(loads, AMBIENT, BUDGET_A)
-        return {
-            location: Levels(levels[location], self.asks[location]["locate"], AMBIENT)
-            for location in loads
-        }
+        room = self.budget - self.external_a - self._manual_reserved()
+        levels = effective_levels(loads, AMBIENT, room) if loads else {}
+        out = {}
+        for location, ask in self.asks.items():
+            if location in levels:
+                out[location] = Levels(levels[location], ask["locate"], AMBIENT)
+            else:
+                out[location] = self._targets.get(location, Levels(100, ask["locate"], AMBIENT))
+        return out
 
     def push_wants(self, force: bool = False) -> None:
         for ask in self.asks.values():
             locator = ask["locator"]
             if locator is not None and locator[2] is not None and locator[2] <= self.now:
                 ask["locator"] = None
-        asked = repr(self.asks)
+        asked = repr(self.asks) + repr(round(self._manual_reserved(), 3))
         if asked == self._asked and not force:
             return
         self._asked = asked
@@ -265,6 +373,9 @@ class World:
         if id(message.payload) in self.outside:
             # Outside the controller: contained only once it has seen it.
             self.legacy_pending[key] = (board.boot, board.counter)
+            drawn = sum(self.actual(k)[1] for k in self.boards)
+            total = (standing_a() + self.external_a) * 1000 + drawn
+            self.external_peak_at_action = max(self.external_peak_at_action, total)
         self.verdicts[(type(message.payload).__name__, verdict.value)] += 1
         if board.manual and not was_manual:
             self.frozen[key] = before
@@ -347,34 +458,63 @@ class World:
         """An older blueprint or an automation paints one board."""
         rack = RACKS[self.boards[key].location]
         grid = "".join(self.rng.choice("RUPAN.W") for _ in range(rack.cells))
-        self.legacy_seen = True
         action = Legacy("light_rack", grid=grid)
         self.outside.add(id(action))
         self._send(True, key, action)
 
     # -- the invariants
 
-    def actual_ma(self, key: str) -> float:
+    def actual(self, key: str) -> tuple[float, float]:
+        """(least, most) the board draws now, over the breath of a locator.
+        Under Manual control the strands keep what they showed when it began
+        (a locator held at whatever point of its breath it was)."""
         board = self.boards[key]
-        spec = self.spec[key]
         grid, locator, levels = self.frozen.get(key, self._drawn(board))
-        if grid == BOOT_PICTURE:
-            grid = "." * spec.rack.cells
-        return board_illumination_ma(spec, grid, locator, levels)
+        located = None if locator is None else (locator[0], locator[1])
+        return firmware_draw(self.spec[key], grid, located, levels)
+
+    def actual_ma(self, key: str) -> float:
+        return self.actual(key)[1]
+
+    def _unreported(self, key: str) -> bool:
+        """An outside legacy action the controller has not had a report of."""
+        pending = self.legacy_pending.get(key)
+        seen = self.ctrl.reports.current(key)
+        return bool(pending) and (seen is None or (seen.boot, seen.counter) < pending)
+
+    def _unseen_reboot(self, key: str) -> bool:
+        """The board restarted (dark) and the controller has not seen it yet:
+        it can only draw less than the controller thinks."""
+        if self.spec[key].legacy:
+            # No reports: a restart is seen only when it is reachable again.
+            return not self.online[key]
+        seen = self.ctrl.reports.current(key)
+        return seen is not None and seen.boot != self.boards[key].boot
 
     def check(self, where: str) -> None:
-        total = standing_a() * 1000
+        total = standing_a() * 1000 + self.external_a * 1000
         for key in self.boards:
-            drawn = self.actual_ma(key)
-            total += drawn
+            least, most = self.actual(key)
+            total += most
+            if self._unreported(key):
+                continue  # explicitly unknown to the controller, for now
             reserved = self.ctrl.range(key)
-            pending = self.legacy_pending.get(key)
-            seen = self.ctrl.reports.current(key)
-            if pending and (seen is None or (seen.boot, seen.counter) < pending):
-                continue
-            assert drawn <= reserved.high * 1000 + EPS, (where, key, drawn, reserved)
-        if not self.legacy_seen:
-            assert total <= BUDGET_A * 1000 + EPS, (where, total)
+            assert most <= reserved.high * 1000 + EPS, (where, key, most, reserved)
+            if not self._unseen_reboot(key):
+                assert least >= reserved.low * 1000 - EPS, (where, key, least, reserved)
+        budget = self.budget * 1000 + EPS
+        for key in list(self.legacy_pending):
+            # Reconciled: the controller has the report and its own
+            # picture and levels confirmed above it.
+            if not self._unreported(key) and self.ctrl.delivery(key) in ("pending", "confirmed"):
+                del self.legacy_pending[key]
+        if self.legacy_pending:
+            # An outside action may have taken the racks over budget before
+            # the controller could know; it may only bring them back down.
+            assert total <= max(budget, self.external_peak_at_action) + EPS, (where, total)
+            return
+        self.external_peak_at_action = 0.0
+        assert total <= budget, (where, total)
 
     # -- random requests
 
@@ -420,11 +560,12 @@ class World:
 
     # -- quiet
 
-    def settle(self, seconds: float = 2400.0) -> None:
+    def settle(self, seconds: float = 2400.0, keep_manual: bool = False) -> None:
         """Every board back, a perfect network, Manual off, time passes."""
         self.faults = Faults()
         for location in self.asks:
-            self.asks[location]["manual"] = False
+            if not keep_manual:
+                self.asks[location]["manual"] = False
         for key in self.boards:
             if not self.online[key]:
                 self.come_back(key)
@@ -436,6 +577,13 @@ class World:
         for spec in self.specs:
             board = self.boards[spec.key]
             ask = self.asks[spec.rack.location]
+            expected = "unconfirmed" if spec.legacy else "confirmed"
+            if ask["manual"]:
+                # Left under Manual control: it says so, and nothing was
+                # repainted over the rows set by hand.
+                assert board.manual, spec.key
+                assert self.ctrl.delivery(spec.key) == expected, spec.key
+                continue
             assert board.grid == ask["grid"].upper(), spec.key
             if ask["locator"] is None:
                 assert board.locator is None, spec.key
@@ -443,18 +591,32 @@ class World:
                 assert board.locator is not None and board.locator.bin == ask["locator"][0]
             assert board.levels == targets[spec.rack.location], spec.key
             assert not board.manual
-            expected = "unconfirmed" if spec.legacy else "confirmed"
             assert self.ctrl.delivery(spec.key) == expected, spec.key
 
 
-def run(seed: int, steps: int, faults: Faults, specs: list[BoardSpec] | None = None) -> World:
-    world = World(random.Random(seed), faults, specs=specs or list(SPECS))
+def run(
+    seed: int,
+    steps: int,
+    faults: Faults,
+    specs: list[BoardSpec] | None = None,
+    *,
+    budget: float = BUDGET_A,
+    external_a: float = 0.0,
+    keep_manual: bool = False,
+) -> World:
+    world = World(
+        random.Random(seed),
+        faults,
+        specs=specs or list(SPECS),
+        budget=budget,
+        external_a=external_a,
+    )
     world.advance(30)
     for _ in range(steps):
         world.random_ask()
         world.random_fault()
         world.advance(world.rng.choice([0.1, 0.5, 2.0, 6.0, 16.0]))
-    world.settle()
+    world.settle(keep_manual=keep_manual)
     return world
 
 
@@ -813,3 +975,181 @@ def test_mixed_firmware_rack2_on_older_firmware(seed):
     world = run(500 + seed, 120, faults, MIXED)
     world.reached()
     assert world.ctrl.delivery("R2") == "unconfirmed"
+
+
+def test_cancelling_a_locator_is_not_a_decrease_on_the_half_it_blanked():
+    """Review P1: a locator on A1 blanks all of 1B (rows H-N), though the
+    overview is still stored. Cancelling it lights 1B's seven rows: never a
+    provable decrease, so it must wait while a board is contested."""
+    world = World(random.Random(21))
+    world.asks["Rack 1"].update(grid="U" * RACK1.cells, brightness=25)
+    world.advance(60)
+    world.asks["Rack 1"]["locator"] = ("A1", WHITE, None)
+    world.asks["Rack 1"]["ident"] += 1
+    world.advance(30)
+    world.reached()
+    assert world.actual("1B") == (0.0, 0.0)
+    # The overview is not drawn: the least 1B may draw is nothing. (The most
+    # still counts the overview, which the hold ending would bring back.)
+    assert world.ctrl.range("1B").low == 0.0
+    contest(world, "R2")
+    assert world.ctrl.contested(world.now)
+    world.asks["Rack 1"]["locator"] = None
+    world.advance(30)
+    assert world.ctrl.contested(world.now)
+    assert world.boards["1B"].locator is not None
+    assert world.actual("1B")[1] == 0.0
+    # Once the contest is over it goes.
+    world.advance(1800)
+    world.reached()
+
+
+def test_no_brighter_retry_while_contested():
+    """Review P2: a brighter picture lost on its way, then a board becomes
+    contested: its retry is an increase too and waits, its reservation
+    kept, and goes once the contest is over."""
+    world = owned_world()
+    dark = "." * RACK1.cells
+    world.asks["Rack 1"]["grid"] = dark
+    world.advance(30)
+    world.reached()
+    world.blocked = {("1A", "Paint")}
+    world.asks["Rack 1"]["grid"] = "W" * RACK1.cells
+    world.advance(0.5)
+    pending = [c for c in world.ctrl.outstanding("1A") if isinstance(c, Paint)]
+    assert pending and pending[-1].grid == "W" * RACK1.cells
+    reserved = world.ctrl.range("1A").high
+    world.blocked = set()
+    sent: list = []
+    original = world._send
+
+    def spy(to_board, board, payload):
+        if world.ctrl.contested(world.now):
+            sent.append((board, payload))
+        original(to_board, board, payload)
+
+    world._send = spy
+    contest(world, "R2")
+    world.advance(20)
+    assert world.ctrl.contested(world.now)
+    brighter = [p for b, p in sent if b == "1A" and getattr(p, "grid", dark) != dark]
+    assert brighter == []
+    assert world.ctrl.range("1A").high == pytest.approx(reserved)  # still reserved
+    assert world.boards["1A"].grid == dark
+    world._send = original
+    world.advance(1800)
+    world.reached()
+
+
+# --- more of the space (review round 2) -------------------------------------
+
+
+def plan_fits(world: World) -> bool:
+    """Whether what every rack is asked for fits the budget at its planned
+    levels, as each board would show it (the locator or the picture)."""
+    targets = world.targets()
+    total = standing_a() + world.external_a
+    for spec in world.specs:
+        ask = world.asks[spec.rack.location]
+        if ask["manual"]:
+            total += world.ctrl.range(spec.key).high
+            continue
+        levels = targets[spec.rack.location]
+        states = [board_bounds(spec, ask["grid"].upper(), None, levels)[0]]
+        if ask["locator"] is not None:
+            bin_id, colour, _ = ask["locator"]
+            located = (bin_id, locate_colour(colour, LOCATE_DEFAULT), 0, 0)
+            states.append(board_bounds(spec, ask["grid"].upper(), located, levels)[0])
+        total += (sum(max(rows) for rows in zip(*states, strict=True)) - spec.standing_ma) / 1000
+    return total <= world.budget + EPS
+
+
+def settled_or_quiet(world: World) -> None:
+    """Either everything is reached, or - when the plan cannot fit - the
+    controller has stopped sending: no endless waiting loop through dark."""
+    if plan_fits(world):
+        world.reached()
+        return
+    before = sum(n for kind, n in world.events.items() if kind in ("Paint", "Locate", "SetLevels"))
+    world.advance(600)
+    after = sum(n for kind, n in world.events.items() if kind in ("Paint", "Locate", "SetLevels"))
+    assert after - before <= 3, "still sending with nothing able to change"
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_budgets_near_the_floor(seed):
+    rng = random.Random(600 + seed)
+    budget = rng.choice([1.9, 2.0, 2.5, 3.0, 4.0, 6.0])
+    world = run(600 + seed, 100, Faults(loss=0.1, max_delay=3.0, reboot=0.03), budget=budget)
+    settled_or_quiet(world)
+
+
+MIXED_1B = [SPECS[0], BoardSpec("1B", RACK1, 7, 7, 1300.0, LOCATE_DEFAULT, legacy=True), SPECS[2]]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_mixed_firmware_within_rack_1(seed):
+    """1A reports, 1B still runs 0.0.47: only 1B is settled by the schedule."""
+    faults = Faults(loss=0.15, max_delay=3.0, offline=0.05, reboot=0.05, restart=0.03)
+    world = run(700 + seed, 100, faults, MIXED_1B)
+    world.reached()
+    assert world.ctrl.delivery("1A") == "confirmed"
+    assert world.ctrl.delivery("1B") == "unconfirmed"
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_manual_control_left_on_at_the_end(seed):
+    world = run(800 + seed, 100, Faults(loss=0.1, max_delay=3.0, reboot=0.03), keep_manual=True)
+    settled_or_quiet(world)
+
+
+@pytest.mark.parametrize("external", [0.8, 2.5, 6.0])
+def test_external_reservations_always_count(external):
+    world = run(
+        900 + int(external * 10),
+        100,
+        Faults(loss=0.1, max_delay=3.0, offline=0.04, reboot=0.03),
+        external_a=external,
+    )
+    settled_or_quiet(world)
+    assert world.ctrl.reserved_a() <= BUDGET_A + EPS
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_repeated_restarts_while_locators_run_out(seed):
+    world = World(random.Random(1000 + seed), Faults(loss=0.1, max_delay=4.0))
+    world.advance(30)
+    for _ in range(25):
+        location = world.rng.choice(sorted(RACKS))
+        rack = RACKS[location]
+        bin_id = f"{chr(65 + world.rng.randrange(rack.rows))}{world.rng.randrange(rack.cols) + 1}"
+        world.asks[location]["locator"] = (bin_id, WHITE, world.now + world.rng.uniform(1, 8))
+        world.asks[location]["ident"] += 1
+        world.advance(world.rng.uniform(0.5, 6))
+        world.restart()
+        world.advance(world.rng.uniform(0.5, 6))
+    world.settle()
+    world.reached()
+
+
+def test_older_board_reconnect_and_resend_at_the_same_instant():
+    """Review P2: Rack 2 (0.0.47) bright, unreachable, asked to go dark,
+    back: the reconnect and the resend share one instant. Once the resend has
+    had its two seconds, only dark stays reserved - for good."""
+    world = World(random.Random(31), specs=MIXED)
+    world.asks["Rack 2"].update(grid="W" * RACK2.cells, brightness=100)
+    world.advance(60)
+    assert world.ctrl.range("R2").high > 3.0
+    world.go_offline("R2")
+    world.asks["Rack 2"]["grid"] = "." * RACK2.cells
+    world.advance(5)
+    assert world.ctrl.range("R2").high > 3.0  # unreachable: everything kept
+    world.come_back("R2")
+    world.advance(0.0)
+    world.advance(300)
+    assert world.ctrl.range("R2").high == 0.0
+    assert world.boards["R2"].grid == "." * RACK2.cells
+    # And a levels change alone does not bring old pictures back.
+    world.asks["Rack 2"]["brightness"] = 40
+    world.advance(300)
+    assert world.ctrl.range("R2").high == 0.0
