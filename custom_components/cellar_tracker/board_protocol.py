@@ -25,7 +25,7 @@ from __future__ import annotations
 import copy
 import secrets
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -545,7 +545,7 @@ PictureKey = tuple[str, Any]
 
 def reachable_pictures(
     held: PictureKey,
-    outstanding: list[Command],
+    outstanding: Sequence[Command],
     locate_default: tuple[int, int, int],
 ) -> set[PictureKey]:
     """Every picture a board holding ``held`` can show while any of the
@@ -567,7 +567,7 @@ def reachable_pictures(
     return {(grid, locator) for grid in grids for locator in locators}
 
 
-def reachable_levels(held: Levels, outstanding: list[Command]) -> set[Levels]:
+def reachable_levels(held: Levels, outstanding: Sequence[Command]) -> set[Levels]:
     """The observed levels and every outstanding command's."""
     out = {held}
     for command in outstanding:

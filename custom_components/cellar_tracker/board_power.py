@@ -1,0 +1,909 @@
+"""The power budget per board, settled by what the boards report (0.0.48).
+
+docs/board-protocol.md 4.3 and 8.2. Pure: no Home Assistant here; rack_power
+feeds it and sends what it returns. For each board (1A, 1B, rack 2) it keeps
+
+* what the board last reported in the session this run owns on it,
+* the commands sent in that session that no report has covered yet,
+* and from both, every state the board may be in: the reported picture and
+  levels, each outstanding command's, a locator's hold running out.
+
+A board's **range** is the illumination current (standing current aside) it
+may draw: the most per row over all of those states, and the least in total.
+A board is **unknown**, and reserved at its maximum (strand limit times
+strands), with no boot established, no session owned on it, no report in that
+session, a picture whose fingerprint this run cannot cost, a legacy action
+since the last confirmed sequenced picture and levels, or Manual control it
+did not see start. Standing current, 1 mA per LED, is always reserved.
+
+A command goes when the worst case fits (every board's standing current, the
+other boards' highs, and the larger of this board's old and new highs within
+budget) or when it is a provable decrease (what it takes the board to costs no
+more than the least the board may draw now). While any board is contested,
+only provable decreases go, on every rack. An unknown board under automatic
+control, or a picture that cannot go straight from the one shown, goes
+through dark: an all-dark replace paint always lowers the draw.
+
+Nothing expires: an outstanding command leaves the reservation only when a
+report from the same boot and session shows its numbers reached. A command is
+resent once (``RETRY_AFTER``) under its own numbers; one still not covered
+``RECOVER_AFTER`` later is sent again as a new request with new numbers. A
+session that is lost takes its outstanding commands and their retries with
+it, and the board is at its maximum until a session is owned again; the
+first report in the new session is costed from what it shows (its picture is
+known if it is one this run asks for), and the asked picture and levels are
+sent again in it - an open never counts as confirmation.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import OrderedDict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Any
+
+from .board_protocol import (
+    Legacy,
+    Levels,
+    Locate,
+    Manual,
+    Open,
+    Paint,
+    Probe,
+    Range,
+    ReportTracker,
+    Sequenced,
+    SessionTracker,
+    SetLevels,
+    reachable_levels,
+    reachable_pictures,
+    retry_command,
+)
+from .board_report import BOOT_PICTURE, Report, fingerprint, locate_colour
+from .power import IDLE_MA_PER_LED, locator_rows, picture_rows, reserve, row_leds
+from .racks import Rack, parse_bin
+
+#: A command no report has covered is resent once, this long after it went.
+RETRY_AFTER = 5.0
+#: Still not covered this long after its retry: sent again with new numbers.
+RECOVER_AFTER = 10.0
+#: Older firmware: what is sent counts as shown this long after (0.0.47's
+#: schedule, not an acknowledgement).
+SETTLE_SECONDS = 2.0
+#: An older board's state from before this run: costed at its maximum.
+UNKNOWN = "?"
+#: Pictures this run can cost from a fingerprint, newest kept.
+KNOWN_PICTURES = 512
+
+PictureKey = tuple[str, Any]
+Command = Sequenced | Probe | Open | Legacy
+
+
+@dataclass(frozen=True)
+class BoardSpec:
+    """One board: its rack, the rows it draws, its strands' current limit."""
+
+    key: str
+    rack: Rack
+    first_row: int
+    row_count: int
+    #: The firmware's per-strand limit (strand_max_current_ma), one strand a row.
+    strand_ma: float
+    locate_default: tuple[int, int, int] = (255, 255, 255)
+    #: Older firmware without the Display state sensor (spec 8.3): legacy
+    #: actions, settled by the 2 s schedule as in 0.0.47, never confirmed.
+    legacy: bool = False
+
+    @property
+    def standing_ma(self) -> float:
+        return row_leds(self.rack) * IDLE_MA_PER_LED * self.row_count
+
+    @property
+    def max_ma(self) -> float:
+        return self.strand_ma * self.row_count
+
+    @property
+    def max_illumination_ma(self) -> float:
+        return self.max_ma - self.standing_ma
+
+
+@lru_cache(maxsize=8192)
+def board_rows(
+    spec: BoardSpec, grid: str, locator: tuple[Any, ...] | None, levels: Levels
+) -> tuple[float, ...]:
+    """mA per strand of ``spec`` showing ``grid`` (and ``locator``) at
+    ``levels``, standing current included, each at most the strand limit.
+
+    With a locator the bin alone or the picture under it: the hold may run
+    out at any moment. A locator on the rack's other half lights none of this
+    board's rows."""
+    rack = spec.rack
+    drawn = "." * rack.cells if grid == BOOT_PICTURE else grid
+    rows = picture_rows(rack, drawn, levels.level, levels.ambient)
+    if locator is not None:
+        cell = parse_bin(locator[0])
+        if cell is not None:
+            rows = reserve(rows, locator_rows(rack, cell, levels.locate))
+    mine = rows[spec.first_row : spec.first_row + spec.row_count]
+    return tuple(min(row, spec.strand_ma) for row in mine)
+
+
+def board_illumination_ma(
+    spec: BoardSpec, grid: str, locator: tuple[Any, ...] | None, levels: Levels
+) -> float:
+    return sum(board_rows(spec, grid, locator, levels)) - spec.standing_ma
+
+
+@dataclass(frozen=True)
+class WantLocator:
+    """A located bin: canonical id, colour, when its hold ends (None: no
+    end), and what tells one request from another (the rack's revision)."""
+
+    bin: str
+    colour: tuple[int, int, int]
+    until: float | None
+    ident: object
+
+
+@dataclass(frozen=True)
+class Want:
+    """What a rack is asked to show, at the levels it is given."""
+
+    grid: str
+    locator: WantLocator | None
+    levels: Levels
+    manual: bool = False
+
+
+@dataclass
+class _Out:
+    command: Sequenced
+    sent_at: float
+    retried: bool = False
+
+
+@dataclass
+class _Board:
+    spec: BoardSpec
+    online: bool = True
+    #: The newest report of the session this run owns on the board.
+    observed: Report | None = None
+    outstanding: list[_Out] = field(default_factory=list)
+    #: What was last sent in this session, per channel; None: nothing yet.
+    sent_picture: tuple[str, object, float | None] | None = None
+    sent_locator: tuple[Any, ...] | None = None
+    sent_levels: Levels | None = None
+    sent_manual: bool | None = None
+    last_p: int = 0
+    last_l: int = 0
+    legacy: int = 0
+    #: A legacy action was seen: (pseq, lseq) both must be confirmed above.
+    diverged: tuple[int, int] | None = None
+    #: What the board may have been drawing when Manual control began:
+    #: rows (mA, standing included) and the least in total.
+    frozen: tuple[tuple[float, ...], float] | None = None
+    recovered_at: float = -math.inf
+    #: Older firmware: every (grid, locator, levels) sent, with when; and
+    #: what was last sent (picture key, levels, Manual).
+    schedule: list[tuple[tuple[str, Any, Levels], float]] = field(default_factory=list)
+    schedule_sent: tuple[Any, ...] | None = None
+    schedule_held: bool = False
+
+    def clear(self) -> None:
+        """No session owned: nothing known, nothing outstanding."""
+        self.observed = None
+        self.outstanding = []
+        self.sent_picture = self.sent_locator = None
+        self.sent_levels = None
+        self.sent_manual = None
+        self.last_p = self.last_l = 0
+        self.diverged = None
+        self.frozen = None
+        self.recovered_at = -math.inf
+
+
+def _covered(command: Sequenced, report: Report) -> bool:
+    pseq = getattr(command, "pseq", None)
+    lseq = getattr(command, "lseq", None)
+    return (pseq is None or report.pseq >= pseq) and (lseq is None or report.lseq >= lseq)
+
+
+def _ends_manual(command: Sequenced) -> bool:
+    if isinstance(command, Manual):
+        return not command.manual
+    return isinstance(command, Locate) or (isinstance(command, Paint) and command.replace)
+
+
+class BoardPower:
+    """Reservations and admission for every board, from their reports."""
+
+    def __init__(
+        self,
+        boards: Iterable[BoardSpec],
+        budget_a: float,
+        *,
+        reports: ReportTracker | None = None,
+        sessions: SessionTracker | None = None,
+        external_a: float = 0.0,
+    ) -> None:
+        self.budget_a = budget_a
+        #: Reserved outside these boards (legacy racks, unplaced boards).
+        self.external_a = external_a
+        self.reports = reports or ReportTracker()
+        self.sessions = sessions or SessionTracker()
+        self._boards = {spec.key: _Board(spec) for spec in boards}
+        self._wants: dict[str, Want] = {}
+        self._known: OrderedDict[int, PictureKey] = OrderedDict()
+        self.dark_recoveries = 0
+        self.retries = 0
+        self._now = 0.0
+        for st in self._boards.values():
+            self._learn(BOOT_PICTURE, None)
+            self._learn("." * st.spec.rack.cells, None)
+
+    # --- what is asked
+
+    def want(self, location: str, want: Want) -> None:
+        self._wants[location] = want
+        self._learn(want.grid.upper(), None)
+
+    def online(self, key: str, up: bool, now: float | None = None) -> None:
+        if now is not None:
+            self._now = max(self._now, now)
+        st = self._boards[key]
+        if up and not st.online and st.spec.legacy:
+            # Back after being unreachable (perhaps restarted, dark): it gets
+            # what it was last sent again, as 0.0.47's recovery paint did;
+            # anything sent before may be what it shows until that settles.
+            st.schedule_sent = None
+            st.schedule = [(state, self._now) for state, _ in st.schedule]
+        st.online = up
+
+    # --- reports
+
+    def report(self, key: str, report: Report, now: float) -> None:
+        self._now = max(self._now, now)
+        st = self._boards[key]
+        verdict = self.reports.observe(key, report, now)
+        if verdict == "adopted":
+            self.sessions.established(key, report, now)
+            st.clear()
+            return
+        if verdict not in ("accepted", "confirmed"):
+            return
+        seen = self.sessions.observe(key, report, now)
+        if seen == "owned":
+            st.clear()
+            st.observed = report
+            st.legacy = report.legacy
+        elif seen == "lost":
+            st.clear()
+        elif seen == "kept":
+            self._kept(st, report, now)
+
+    def _kept(self, st: _Board, report: Report, now: float) -> None:
+        st.observed = report
+        if report.legacy != st.legacy:
+            # Anything may have changed: unknown until a new picture and new
+            # levels, both numbered above everything sent so far, confirm.
+            st.legacy = report.legacy
+            st.diverged = (st.last_p, st.last_l)
+            st.sent_picture = st.sent_locator = None
+            st.sent_levels = None
+            st.sent_manual = None
+        if st.diverged is not None and (
+            report.pseq > st.diverged[0] and report.lseq > st.diverged[1]
+        ):
+            st.diverged = None
+        if report.pseq > st.last_p or report.lseq > st.last_l:
+            # Numbers this run never sent: another controller (unsupported).
+            st.diverged = (report.pseq, report.lseq)
+        st.outstanding = [o for o in st.outstanding if not _covered(o.command, report)]
+        self._diverged_content(st, report, now)
+        if not report.manual and not any(
+            isinstance(o.command, Manual) and o.command.manual for o in st.outstanding
+        ):
+            st.frozen = None
+
+    def _diverged_content(self, st: _Board, report: Report, now: float) -> None:
+        """A channel whose newest number is reached but whose content is not
+        what was sent (a later command in the channel overtook a lost one:
+        a Manual switch over a locate, a paint keeping a locator that never
+        landed) is asked again, as a new request with new numbers."""
+        if st.diverged is not None:
+            return
+        if report.pseq == st.last_p and st.sent_picture is not None:
+            held = self._known.get(report.picture)
+            grid, locator, until = st.sent_picture[0], st.sent_locator, st.sent_picture[2]
+            ran_out = until is not None and until <= now
+            if (
+                held is None
+                or held[0] != grid
+                or (held[1] != locator and not (held[1] is None and ran_out))
+            ):
+                st.sent_picture = st.sent_locator = None
+            if st.sent_manual is not None and report.manual != st.sent_manual:
+                st.sent_manual = None
+        reported = Levels(report.level, report.locate, report.ambient)
+        if report.lseq == st.last_l and st.sent_levels not in (None, reported):
+            st.sent_levels = None
+
+    # --- what each board may draw
+
+    def _learn(self, grid: str, locator: tuple[Any, ...] | None) -> None:
+        print_ = fingerprint(grid, locator)
+        self._known[print_] = (grid, locator)
+        self._known.move_to_end(print_)
+        while len(self._known) > KNOWN_PICTURES:
+            self._known.popitem(last=False)
+
+    def _owned(self, key: str) -> tuple[int, int] | None:
+        return self.sessions.owned(key)
+
+    def _held(self, st: _Board) -> PictureKey | None:
+        """The reported picture, if this run can cost it."""
+        if st.observed is None:
+            return None
+        return self._known.get(st.observed.picture)
+
+    def _unknown(self, key: str) -> bool:
+        st = self._boards[key]
+        owned = self._owned(key)
+        obs = st.observed
+        return (
+            self.reports.candidate(key) is not None
+            or owned is None
+            or obs is None
+            or (obs.boot, obs.session) != owned
+            or st.diverged is not None
+            or self._held(st) is None
+        )
+
+    def _states(
+        self, st: _Board, commands: list[Sequenced]
+    ) -> tuple[set[tuple[PictureKey, Levels]], bool, bool]:
+        """Every (picture, levels) the board may hold, whether it may be
+        under Manual control, and whether it may be drawing them."""
+        obs = st.observed
+        assert obs is not None
+        held = self._held(st)
+        assert held is not None
+        pictures = reachable_pictures(held, commands, st.spec.locate_default)
+        levels = reachable_levels(Levels(obs.level, obs.locate, obs.ambient), commands)
+        manual = obs.manual or any(isinstance(c, Manual) and c.manual for c in commands)
+        drawing = not obs.manual or any(_ends_manual(c) for c in commands)
+        return {(p, lv) for p in pictures for lv in levels}, manual, drawing
+
+    def _cost(
+        self,
+        st: _Board,
+        states: Iterable[tuple[PictureKey, Levels]],
+        manual: bool,
+        drawing: bool,
+    ) -> Range | None:
+        """The range over ``states``; None if it cannot be costed."""
+        spec = st.spec
+        rows: list[tuple[float, ...]] = []
+        lows: list[float] = []
+        if manual:
+            if st.frozen is None:
+                return None
+            rows.append(st.frozen[0])
+            lows.append(st.frozen[1])
+        if drawing:
+            for (grid, locator), levels in states:
+                drawn = board_rows(spec, grid, locator, levels)
+                rows.append(drawn)
+                lows.append(sum(drawn))
+        if not rows:
+            return Range(0.0, 0.0)
+        high = sum(reserve(*rows)) - spec.standing_ma
+        low = min(lows) - spec.standing_ma
+        return Range(max(0.0, low) / 1000, max(0.0, high) / 1000)
+
+    def _maximum(self, st: _Board) -> Range:
+        return Range(0.0, st.spec.max_illumination_ma / 1000)
+
+    def range(self, key: str) -> Range:
+        """The illumination current (A) the board may draw now."""
+        st = self._boards[key]
+        if st.spec.legacy:
+            return self._schedule_range(st, self._schedule_states(st))
+        if self._unknown(key):
+            return self._maximum(st)
+        states, manual, drawing = self._states(st, [o.command for o in st.outstanding])
+        found = self._cost(st, states, manual, drawing)
+        return found if found is not None else self._maximum(st)
+
+    # --- older firmware (spec 8.3)
+
+    def _schedule_states(self, st: _Board) -> list[tuple[str, Any, Levels]]:
+        """What an older board may show: everything sent in the last two
+        seconds and the last thing sent; all of it while Manual control
+        holds what it drew."""
+        if not st.schedule:
+            return []
+        if st.schedule_held or not st.online:
+            # Manual control holds what it drew; an unreachable board may
+            # have missed anything sent since (it gets it all again when it
+            # is back, then the two seconds start over).
+            return [state for state, _ in st.schedule]
+        since = self._now - SETTLE_SECONDS
+        recent = [state for state, at in st.schedule if at > since]
+        settled = [state for state, at in st.schedule if at <= since]
+        # What was sent in the last two seconds, and what it was sent over:
+        # the last thing sent before them, which counts as shown by now.
+        # Both parts of a locate (picture, then bin) were sent together.
+        before: list[tuple[str, Any, Levels]] = []
+        if settled:
+            last_at = max(at for _, at in st.schedule if at <= since)
+            before = [s for s, at in st.schedule if at == last_at]
+        out = list(dict.fromkeys([*before, *recent]))
+        return out
+
+    def _schedule_range(self, st: _Board, states: list[tuple[str, Any, Levels]]) -> Range:
+        if not states:
+            return self._maximum(st)  # nothing sent this run: unknown
+        unknown = (st.spec.strand_ma,) * st.spec.row_count
+        rows = [
+            unknown if g == UNKNOWN else board_rows(st.spec, g, loc, lv) for g, loc, lv in states
+        ]
+        high = sum(reserve(*rows)) - st.spec.standing_ma
+        low = min(sum(r) for r in rows) - st.spec.standing_ma
+        return Range(max(0.0, low) / 1000, max(0.0, high) / 1000)
+
+    def _prune_schedule(self, st: _Board) -> None:
+        if st.schedule and not st.schedule_held and st.online:
+            keep = set(self._schedule_states(st))
+            st.schedule = [(state, at) for state, at in st.schedule if state in keep]
+
+    def _freeze(self, st: _Board) -> None:
+        """While a Manual(True) of this run may still land, the rows it would
+        freeze: anything the board may draw before it lands, every command
+        sent since included (the levels channel goes on without it)."""
+        obs = st.observed
+        if obs is None or self._held(st) is None or (obs.manual and st.frozen is None):
+            st.frozen = None
+            return
+        states, _, _ = self._states(st, [o.command for o in st.outstanding])
+        rows = [board_rows(st.spec, g, loc, lv) for (g, loc), lv in states]
+        lows = [sum(r) for r in rows]
+        if st.frozen is not None:
+            rows.append(st.frozen[0])
+            lows.append(st.frozen[1])
+        st.frozen = (reserve(*rows), min(lows))
+
+    def _destination(self, key: str, command: Sequenced) -> Range:
+        """What ``command`` takes the board to once it lands (both its
+        channels newest): exact for a replace paint and a locate, whatever
+        the board shows now."""
+        st = self._boards[key]
+        if isinstance(command, Paint) and command.replace:
+            return self._cost(st, {((command.grid.upper(), None), command.levels)}, False, True)  # type: ignore[return-value]
+        if isinstance(command, Locate):
+            located = self._locator_key(st, command)
+            states = {
+                ((command.grid.upper(), located), command.levels),
+                ((command.grid.upper(), None), command.levels),
+            }
+            return self._cost(st, states, False, True)  # type: ignore[return-value]
+        if self._unknown(key):
+            return self._maximum(st)
+        current = [o.command for o in st.outstanding]
+        states, manual, drawing = self._states(st, current)
+        if isinstance(command, Paint):
+            locators = {p[1] for p, _ in states}
+            states = {((command.grid.upper(), loc), command.levels) for loc in locators}
+        elif isinstance(command, SetLevels):
+            states = {(p, command.levels) for p, _ in states}
+        elif isinstance(command, Manual) and not command.manual:
+            manual, drawing = False, True
+        found = self._cost(st, states, manual, drawing)
+        return found if found is not None else self._maximum(st)
+
+    def _locator_key(self, st: _Board, command: Locate) -> tuple[Any, ...]:
+        cell = parse_bin(command.bin)
+        assert cell is not None
+        canonical = f"{chr(ord('A') + cell[0])}{cell[1] + 1}"
+        colour = locate_colour(command.colour, st.spec.locate_default)
+        return (canonical, colour, command.session, command.pseq)
+
+    def standing_a(self) -> float:
+        return sum(st.spec.standing_ma for st in self._boards.values()) / 1000
+
+    def reserved_a(self) -> float:
+        """Standing current, every board's highest illumination, the rest."""
+        highs = sum(self.range(key).high for key in self._boards)
+        return self.standing_a() + highs + self.external_a
+
+    # --- what the integration reads
+
+    def outstanding(self, key: str) -> list[Sequenced]:
+        return [o.command for o in self._boards[key].outstanding]
+
+    def session_owned(self, key: str) -> bool:
+        return self._owned(key) is not None
+
+    def contested(self, now: float) -> bool:
+        """Any board contested: no increase anywhere (amendment 3). Asking
+        also lets ten quiet minutes clear it, report or not."""
+        return any([self.sessions.contested(key, now) for key in self._boards])
+
+    def delivery(self, key: str) -> str:
+        """offline, unconfirmed (a legacy action, spec 7), unknown, pending or
+        confirmed: confirmed only when a
+        sequenced picture and levels sent in the session this run owns are
+        both reported with exactly the content asked."""
+        st = self._boards[key]
+        if not st.online:
+            return "offline"
+        if st.spec.legacy:
+            return "unconfirmed" if st.schedule else "unknown"
+        if not self._unknown_session(key) and st.diverged is not None:
+            return "unconfirmed"  # a legacy action since (spec 7)
+        if self._unknown(key):
+            return "unknown"
+        want = self._wants.get(st.spec.rack.location)
+        obs = st.observed
+        assert obs is not None
+        if want is None or st.outstanding or st.last_p == 0 or st.last_l == 0:
+            return "pending"
+        if want.manual:
+            return "confirmed" if obs.manual and st.sent_manual else "pending"
+        held = self._held(st)
+        assert held is not None
+        grid, locator = held
+        expect = self._picture_key(want, self._now)
+        sent = self._sent_key(st, self._now)
+        ok = (
+            sent is not None
+            and sent[:2] == expect[:2]
+            and grid == want.grid.upper()
+            and (locator == (None if sent[1] is None else st.sent_locator))
+            and Levels(obs.level, obs.locate, obs.ambient) == want.levels
+            and st.sent_levels == want.levels
+            and not obs.manual
+            and obs.pseq == st.last_p
+            and obs.lseq == st.last_l
+        )
+        return "confirmed" if ok else "pending"
+
+    # --- what to send
+
+    def _picture_key(self, want: Want, now: float) -> tuple[str, object, float | None]:
+        locator = want.locator
+        if locator is None or (locator.until is not None and locator.until <= now):
+            return (want.grid.upper(), None, None)
+        return (want.grid.upper(), locator.ident, locator.until)
+
+    def _sent_key(self, st: _Board, now: float) -> tuple[str, object, float | None] | None:
+        sent = st.sent_picture
+        if sent is not None and sent[1] is not None and sent[2] is not None and sent[2] <= now:
+            return (sent[0], None, None)  # the board ends the hold itself
+        return sent
+
+    def _admit(
+        self, key: str, command: Sequenced, ranges: dict[str, Range], contested: bool
+    ) -> bool:
+        return self._admit_range(
+            key, ranges[key], self._destination(key, command), ranges, contested
+        )
+
+    def _fits_from_dark(self, key: str, command: Sequenced, ranges: dict[str, Range]) -> bool:
+        others = sum(r.high for name, r in ranges.items() if name != key)
+        new = self._destination(key, command)
+        return self.standing_a() + self.external_a + others + new.high <= self.budget_a + 1e-9
+
+    def step(self, now: float) -> list[tuple[str, Command]]:
+        """Everything to send now: probes, opens, retries, new commands."""
+        self._now = now
+        out: list[tuple[str, Command]] = []
+        for key, st in self._boards.items():
+            if not st.online or st.spec.legacy:
+                continue
+            for boot, nonce in self.reports.probes_due(key, now):
+                out.append((key, Probe(boot, nonce)))
+            for boot, nonce in self.sessions.opens_due(key, now):
+                out.append((key, Open(boot, nonce)))
+        contested = self.contested(now)
+        for key, st in self._boards.items():
+            if st.online and not st.spec.legacy and not self._unknown_session(key):
+                out.extend((key, c) for c in self._retries(st, now))
+            if st.spec.legacy:
+                self._prune_schedule(st)
+        ranges = {key: self.range(key) for key in self._boards}
+        for key in sorted(self._boards):
+            if self._boards[key].spec.legacy:
+                actions = self._next_legacy(key, now, ranges, contested)
+                out.extend((key, action) for action in actions)
+                ranges[key] = self.range(key)
+                continue
+            command = self._next(key, now, ranges, contested)
+            if command is not None:
+                out.append((key, command))
+                ranges[key] = self.range(key)
+        return out
+
+    def _unknown_session(self, key: str) -> bool:
+        st = self._boards[key]
+        owned = self._owned(key)
+        return (
+            owned is None
+            or st.observed is None
+            or (st.observed.boot, st.observed.session) != owned
+            or self.reports.candidate(key) is not None
+        )
+
+    def _retries(self, st: _Board, now: float) -> list[Sequenced]:
+        owned = self._owned(st.spec.key)
+        assert owned is not None
+        out: list[Sequenced] = []
+        for o in st.outstanding:
+            if o.retried or now < o.sent_at + RETRY_AFTER:
+                continue
+            o.retried = True
+            remaining = 0.0
+            if isinstance(o.command, Locate) and o.command.seconds > 0:
+                remaining = o.command.seconds - (now - o.sent_at)
+            again = retry_command(o.command, st.last_p, st.last_l, remaining, owned[1])
+            if again is not None:
+                self.retries += 1
+                out.append(again)  # type: ignore[arg-type]
+        if now >= st.recovered_at + RECOVER_AFTER:
+            late = [
+                o
+                for o in st.outstanding
+                if o.retried and now >= o.sent_at + RETRY_AFTER + RECOVER_AFTER
+            ]
+            newest_p = any(getattr(o.command, "pseq", None) == st.last_p for o in late)
+            newest_l = any(getattr(o.command, "lseq", None) == st.last_l for o in late)
+            if newest_p or newest_l:
+                # Lost twice: ask again, as a new request with new numbers.
+                st.recovered_at = now
+                if newest_p:
+                    st.sent_picture = st.sent_locator = None
+                    st.sent_manual = None
+                if newest_l:
+                    st.sent_levels = None
+        return out
+
+    def _send(
+        self,
+        st: _Board,
+        command: Sequenced,
+        now: float,
+        picture: tuple[str, object, float | None] | None = None,
+    ) -> Sequenced:
+        """Take the numbers ``command`` was built with, and record it."""
+        key = st.spec.key
+        if hasattr(command, "pseq"):
+            _, _, number = self.sessions.take(key, "p")
+            assert number == command.pseq
+            st.last_p = number
+        if hasattr(command, "lseq"):
+            _, _, number = self.sessions.take(key, "l")
+            assert number == command.lseq
+            st.last_l = number
+        st.outstanding.append(_Out(command, now))
+        if any(isinstance(o.command, Manual) and o.command.manual for o in st.outstanding):
+            self._freeze(st)
+        if isinstance(command, (Paint, Locate)):
+            st.sent_picture = picture
+            if isinstance(command, Locate):
+                located = self._locator_key(st, command)
+                self._learn(command.grid.upper(), located)
+                st.sent_locator = located
+            elif command.replace:
+                st.sent_locator = None
+            self._learn(command.grid.upper(), None)
+            if isinstance(command, Paint) and not command.replace:
+                states, _, _ = self._states(st, self.outstanding(key))
+                for (grid, locator), _ in states:
+                    self._learn(grid, locator)
+            if _ends_manual(command):
+                st.sent_manual = False
+            st.sent_levels = command.levels
+        if isinstance(command, SetLevels):
+            st.sent_levels = command.levels
+        if isinstance(command, Manual):
+            st.sent_manual = command.manual
+        return command
+
+    def _next(
+        self, key: str, now: float, ranges: dict[str, Range], contested: bool
+    ) -> Sequenced | None:
+        st = self._boards[key]
+        want = self._wants.get(st.spec.rack.location)
+        if want is None or not st.online or self._unknown_session(key):
+            return None
+        obs = st.observed
+        assert obs is not None
+        boot, session = obs.boot, obs.session
+        p, lv = st.last_p + 1, st.last_l + 1
+
+        if want.manual:
+            if st.sent_manual is True:
+                return None
+            # Manual control lights nothing new: the rows keep what they
+            # show (and what is set by hand), so it always goes.
+            return self._send(st, Manual(boot, p, True, session=session), now)
+
+        manual_on = st.sent_manual is True or (st.sent_manual is None and obs.manual)
+        target = self._picture_key(want, now)
+        picture_differs = self._sent_key(st, now) != target
+        levels_differ = st.sent_levels != want.levels
+        picture = self._picture_command(st, want, target, boot, session, p, lv, now)
+        blocked: Sequenced | None = None
+        if manual_on and not (picture_differs and _ends_manual(picture)):
+            command: Sequenced = Manual(boot, p, False, session=session)
+            if self._admit(key, command, ranges, contested):
+                return self._send(st, command, now)
+            blocked = command
+        elif picture_differs:
+            if self._admit(key, picture, ranges, contested):
+                return self._send(st, picture, now, target)
+            blocked = picture
+            if levels_differ:
+                dim = SetLevels(boot, lv, want.levels, session=session)
+                if not self._unknown(key) and self._admit(key, dim, ranges, contested):
+                    return self._send(st, dim, now)
+        elif levels_differ:
+            command = SetLevels(boot, lv, want.levels, session=session)
+            if self._admit(key, command, ranges, contested):
+                return self._send(st, command, now)
+            blocked = command
+        if blocked is None:
+            return None
+        dark = "." * st.spec.rack.cells
+        if self._sent_key(st, now) == (dark, None, None) and st.sent_levels is not None:
+            return None  # already on its way through dark
+        if self._unknown(key) or self._fits_from_dark(key, picture, ranges):
+            self.dark_recoveries += 1
+            command = Paint(boot, p, lv, dark, True, want.levels, session=session)
+            return self._send(st, command, now, (dark, None, None))
+        return None
+
+    def _next_legacy(
+        self, key: str, now: float, ranges: dict[str, Range], contested: bool
+    ) -> list[Legacy]:
+        """Older firmware: the 0.0.47 actions, admitted the same way and
+        reserved on the 2 s schedule."""
+        st = self._boards[key]
+        want = self._wants.get(st.spec.rack.location)
+        if want is None or not st.online:
+            return []
+        target = self._picture_key(want, now)
+        sent = st.schedule_sent
+        shown = sent[0] if sent is not None else None
+        if shown and shown[1] is not None and shown[2] is not None and shown[2] <= now:
+            sent = ((shown[0], None, None), *sent[1:])  # type: ignore[index]  # ended there
+        if want.manual:
+            if sent is not None and sent[2]:
+                return []
+            st.schedule_held = True
+            st.schedule_sent = (sent[0] if sent else None, sent[1] if sent else None, True)
+            return [Legacy("set_manual_control", manual=True)]
+        if not st.schedule:
+            # Whatever it shows from before this run counts until the first
+            # action has had its two seconds.
+            st.schedule.append(((UNKNOWN, None, want.levels), -math.inf))
+        grid = want.grid.upper()
+        located = None
+        if target[1] is not None and want.locator is not None:
+            colour = locate_colour(want.locator.colour, st.spec.locate_default)
+            located = (want.locator.bin, colour, 0, 0)
+        states: list[tuple[str, Any, Levels]] = [(grid, None, want.levels)]
+        if located is not None:
+            states.append((grid, located, want.levels))
+        picture_differs = sent is None or sent[0] != target or sent[2]
+        levels_differ = sent is None or sent[1] != want.levels
+        if not picture_differs and not levels_differ:
+            return []
+        old = ranges[key]
+        if picture_differs:
+            new = self._schedule_range(st, states)
+        else:
+            current = self._schedule_states(st)
+            new = self._schedule_range(st, [(g, loc, want.levels) for g, loc, _ in current])
+        if not self._admit_range(key, old, new, ranges, contested):
+            dark = "." * st.spec.rack.cells
+            others = sum(r.high for name, r in ranges.items() if name != key)
+            from_dark = self.standing_a() + self.external_a + others + new.high
+            already = sent is not None and sent[0] == (dark, None, None) and not sent[2]
+            if (
+                picture_differs
+                and not already
+                and (
+                    any(g == UNKNOWN for g, _, _ in self._schedule_states(st))
+                    or from_dark <= self.budget_a + 1e-9
+                )
+            ):
+                # Unknown since this run started, or the change cannot go
+                # straight from what is shown: through dark first.
+                self.dark_recoveries += 1
+                st.schedule.append(((dark, None, want.levels), now))
+                st.schedule_held = False
+                st.schedule_sent = ((dark, None, None), want.levels, False)
+                return [Legacy("replace_rack_levels", grid=dark, levels=want.levels)]
+            return []
+        actions: list[Legacy] = []
+        if picture_differs:
+            actions.append(Legacy("replace_rack_levels", grid=grid, levels=want.levels))
+            st.schedule.append(((grid, None, want.levels), now))
+            if located is not None and want.locator is not None:
+                until = want.locator.until
+                seconds = 0 if until is None else max(1, math.ceil(until - now))
+                actions.append(
+                    Legacy(
+                        "light_bin",
+                        bin=want.locator.bin,
+                        colour=want.locator.colour,
+                        seconds=seconds,
+                    )
+                )
+                st.schedule.append(((grid, located, want.levels), now))
+            st.schedule_held = False
+        else:
+            actions.append(Legacy("set_levels", levels=want.levels))
+            for g, loc, _ in self._schedule_states(st):
+                st.schedule.append(((g, loc, want.levels), now))
+        st.schedule_sent = (target, want.levels, False)
+        return actions
+
+    def _admit_range(
+        self, key: str, old: Range, new: Range, ranges: dict[str, Range], contested: bool
+    ) -> bool:
+        """Worst case within budget, or a provable decrease (nothing can
+        rise whatever the board shows now); only the latter while contested."""
+        if new.high <= old.low + 1e-9:
+            return True
+        if contested:
+            return False
+        others = sum(r.high for name, r in ranges.items() if name != key)
+        total = self.standing_a() + self.external_a + others + max(old.high, new.high)
+        return total <= self.budget_a + 1e-9
+
+    def _picture_command(
+        self,
+        st: _Board,
+        want: Want,
+        target: tuple[str, object, float | None],
+        boot: int,
+        session: int,
+        p: int,
+        lv: int,
+        now: float,
+    ) -> Paint | Locate:
+        grid = want.grid.upper()
+        sent = self._sent_key(st, now)
+        locator = want.locator
+        if target[1] is not None and locator is not None and (sent is None or sent[1] != target[1]):
+            seconds = 0 if locator.until is None else max(1, math.ceil(locator.until - now))
+            command: Paint | Locate = Locate(
+                boot,
+                p,
+                lv,
+                grid,
+                locator.bin,
+                locator.colour,
+                seconds,
+                want.levels,
+                session=session,
+            )
+        else:
+            command = Paint(boot, p, lv, grid, target[1] is None, want.levels, session=session)
+        return command
+
+
+__all__ = [
+    "RECOVER_AFTER",
+    "RETRY_AFTER",
+    "BoardPower",
+    "BoardSpec",
+    "Want",
+    "WantLocator",
+    "board_illumination_ma",
+    "board_rows",
+]

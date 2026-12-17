@@ -548,11 +548,70 @@ control is not reset (dark would end Manual): it keeps its maximum until its
 own report and the Manual rules settle it. (`admissible` and `reserved_total` in the
 reference model.)
 
+### 8.2.1 Admission and settlement, step by step
+
+`board_power.BoardPower` is the controller (pure; Home Assistant wiring
+follows). Per board it keeps the newest report of the session it owns and
+the commands sent in that session that no report has covered.
+
+* **Range.** Every state the board may be in (the reported picture and
+  levels, each outstanding command's, a hold running out) is costed on the
+  board's own rows, each row at most the strand limit; the range is the most
+  per row (high) and the least in total (low), standing current aside. The
+  reported picture is costed from its fingerprint, which this run knows for
+  every picture it asks for or sends; an unknown fingerprint is an unknown
+  board.
+* **Unknown = maximum.** No established boot, a candidate boot, no owned
+  session, no report in it, a legacy action since (delivery `unconfirmed`),
+  numbers this run never sent, an unknown fingerprint, or Manual control it
+  did not see start.
+* **Admission.** A command's destination is what the board shows once it
+  lands (exact for a replace paint and a locate). It goes if the worst case
+  fits (all standing current + the other boards' highs + max(old high, new
+  high) within budget), or if it is a provable decrease (destination high
+  at most the current low). While any board is contested only decreases go,
+  on every board. Each board gets at most one new command per step, and the
+  ranges are updated before the next board is decided, so 1A, 1B and rack 2
+  never spend the same room twice.
+* **Dark.** A change that is refused goes through an all-dark replace paint
+  when the board is unknown, or when the destination would fit from dark
+  (the transition, not the result, was too much).
+* **Settlement.** A command leaves the range only when a report of the same
+  boot and session shows its numbers reached in both its channels. A
+  channel whose newest number is reached with other content (a later
+  command in the channel overtook a lost one) is asked again with new
+  numbers. Resent once after 5 s with the same numbers; still uncovered 10 s
+  later, asked again with new numbers. An offline board is sent nothing and
+  keeps its range.
+* **Sessions.** A lost session clears the board (maximum, outstanding and
+  retries dropped). In a newly owned session the asked picture and levels
+  are sent again; `delivery` is `confirmed` only when a picture and levels
+  sent in this session are reported with exactly the asked content, so an
+  open never confirms.
+* **Manual control.** Manual(True) always goes (it lights nothing new). Its
+  frozen rows are everything the board may draw until it lands, every
+  command sent meanwhile included; they stay reserved while Manual control
+  may be on. A board found under Manual control in a new session is unknown.
+
+`tests/test_board_power_model.py` drives it against three `BoardModel`s on
+a network that loses, delays and reorders both ways, with boards going
+offline and rebooting, Home Assistant restarting while the old run's
+commands are still on their way, legacy actions and an older-firmware rack
+2. After every single delivery, tick and step, each board's actual draw is
+within its range and the total within 14 A; once the network is quiet every
+board shows what it is asked and says `confirmed`.
+
 ### 8.3 Older firmware
 
 A board without the Display state sensor (0.0.47 firmware) gets the legacy
 actions as in 0.0.47 and its delivery is `unconfirmed`, settled by the 2 s
-schedule as before, clearly marked so.
+schedule as before, clearly marked so: everything sent in the last two
+seconds and the last thing sent before them stay reserved; from before this
+run's first action, the board's maximum; while it is offline, everything
+sent, and when it is back it is sent the last again and the two seconds
+start over; under Manual control, everything sent. The schedule assumes each
+action lands, in order, within two seconds - not proven, which is why it is
+never `confirmed`.
 
 ### 8.4 Discovery, identity and topology
 
