@@ -57,6 +57,9 @@ def test_mixed_firmware_shows_the_uncovered_rows():
     assert [b["label"] for b in rack1["boards"]] == ["1A"]
     assert rack1["uncovered_rows"] == "H-N"
     assert rack1["uncovered_a"] > 4
+    # The estimate says it is incomplete, and names the rack (the page
+    # explains it under the current line).
+    assert "Rack 1" in cellar.link.estimate()[1]
 
 
 def test_a_rack_of_older_boards_is_one_chip():
