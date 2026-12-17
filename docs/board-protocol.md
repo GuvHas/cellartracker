@@ -958,7 +958,11 @@ tests connect, so in Home Assistant no boot is established yet.
   listeners and its one-second timer and deletes its Repairs issues; every
   callback of a closed link does nothing.
 
-### 8.6 Sending (stage 4B) - proposal for review
+### 8.6 Sending (stage 4B)
+
+Gustav approved the direct calls and the mapping on 2026-12-17 (17:50Z,
+17:51Z). The older-rack sends and their confirmations below are for his
+review.
 
 **Who decides.** Once the link is up, `BoardPower` is the only admission for
 every board it has a spec for (0.0.48 boards and legacy racks). `rack_power`
@@ -991,15 +995,77 @@ covers it, and the ordinary retry and recovery (section 6) send it again.
 Sequenced commands are sent only in a session this run owns on an
 established boot; probes and opens are what establish them.
 
-**Older boards: still the paint blueprint.** A legacy action the controller
-admits for a legacy rack goes as the event the 0.0.47 paint blueprint
-answers (paint, locate, Manual control) with its levels on the grid sensor,
-as 0.0.47 sends them. Nothing else sends to a legacy rack.
+**Older boards: sends, made by the paint blueprint and confirmed.** The
+integration cannot tell which older board sits on which rack (0.0.47
+firmware reports nothing), so a rack of older boards is still sent to by its
+paint automation, which lists the rack's boards. What it sends is the
+controller's alone:
 
-**No second sender.** The grid sensor of a rack driven by 0.0.48 boards says
-so (attribute `driver: boards`), and the paint blueprint sends nothing to
-such a rack: no paint, levels, reconnect or sync repaint. The blueprint has
-to be re-imported with 0.0.48 (as with every firmware change so far).
+- Each step's actions for the rack (8.3: `replace_rack_levels` with
+  `light_bin` for a locator, `set_levels`, `set_manual_control`) are one
+  *send*, numbered, fired as one `cellartracker_rack_send` event: `location`,
+  `op` and `actions`, each `{action, data}` with exactly the variables the
+  board YAMLs declare (`board_dispatch.legacy_call`).
+- The blueprint makes every call, on every board of the rack, in order,
+  with no `continue_on_error`; once all were made it fires
+  `cellartracker_rack_sent` (`location`, `op`). A call that fails stops the
+  run there and nothing is confirmed.
+- A send's two seconds (8.3) start at its confirmation, never at the event:
+  an unconfirmed send never settles, so a queued event, a missing or
+  disabled automation, a call that failed or a blueprint too old to confirm
+  leave everything the send may have lit reserved, beside what the rack
+  showed before. Under FIFO a confirmed send settles over every send before
+  it.
+- One send at a time per rack (the automation runs in parallel mode, and a
+  second send's calls could land between the first's). An unconfirmed send
+  is sent again with a new number after 10 s, then 20, 40 and 60 s (cap);
+  a confirmation puts the wait back to 10 s. Manual control is sent once,
+  unnumbered: while it may hold, everything sent stays reserved anyway.
+- Each run numbers its sends from a random start, so a confirmation the
+  blueprint sends for the run before a reload matches nothing. A
+  confirmation that is malformed, for a number this run did not give or for
+  a rack it does not send to, settles nothing (anyone can fire an event).
+- A timed locator's hold goes with its send: once confirmation + 2 s + the
+  hold have passed, the located bin is no longer reserved (the board ended
+  it itself). Manual control freezes a located bin past its hold, so holds
+  sent before Manual control no longer end anything.
+- On such a rack the grid sensor's `picture`, `locator` and `levels` are
+  what the controller last sent (dark at 1 % before its first send): an
+  older paint blueprint that still repaints them can only repeat a send
+  that was admitted.
+
+**No second sender.** The grid sensor says who sends to the rack (attribute
+`driver`): `boards` - the integration calls the rack's 0.0.48 boards, and
+the paint blueprint sends nothing from any trigger (no paint, levels,
+reconnect or sync repaint); `events` - a rack of older boards, and the
+blueprint makes only the controller's sends; `blueprint` (or none, before
+0.0.48) - everything as in 0.0.47. The blueprint has to be re-imported with
+0.0.48.
+
+**Upgrade combinations** (Gustav, 17:51Z):
+
+| Integration | Firmware | Paint blueprint | What sends |
+|---|---|---|---|
+| 0.0.48 | 0.0.48 | 0.0.48 | the integration only (`driver: boards`) |
+| 0.0.48 | older | 0.0.48 | the blueprint, only the controller's confirmed sends (`driver: events`) |
+| 0.0.48 | 0.0.48 | older | the integration, and the old blueprint too - raised in Repairs, not silent (below) |
+| 0.0.48 | mixed in a rack | 0.0.48 | the integration to the 0.0.48 board; the older one's rows held at full white (8.5) |
+| 0.0.48 | unavailable | any | nothing; every reservation kept (8.5) |
+
+An older blueprint cannot be stopped from Home Assistant, so it is found
+and raised instead:
+
+- `paint_blueprint_outdated`: a paint blueprint copy under
+  `blueprints/automation` without the 0.0.48 send branch that an automation
+  uses, while any rack has a driver (checked when the link starts, when
+  automations reload and hourly).
+- `board_outside_actions`: a 0.0.48 board the controller drives reported
+  an action it did not send (the `x` count, 7); shown until 10 minutes pass
+  without another. The controller already reserves everything such a board
+  may show until it confirms a new picture and levels (8.1).
+- `rack_sends_unconfirmed`: a send to a rack of older boards unconfirmed
+  for a minute (no automation for the rack, one switched off, an older
+  blueprint, an unreachable board).
 
 **Lights off and decreases.** Lights off is an all-dark replace paint, a
 provable decrease: it is admitted whatever is unknown or contested (8.2.1),

@@ -227,6 +227,7 @@ def test_unloading_stops_listening(setup_hass):
         REGISTRY_UPDATED,  # the power link follows older boards itself (4B)
         "entity_registry_updated",
         "cellartracker_rack_sent",  # and the paint blueprint's confirmations
+        "automation_reloaded",  # and older paint blueprints still in use
     ]
     # The update listener is registered the same way but takes arguments;
     # what Home Assistant calls at unload are the argument-free callbacks.

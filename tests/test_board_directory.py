@@ -76,6 +76,9 @@ class Hass:
         while self.tasks:
             asyncio.run(self.tasks.pop(0))
 
+    async def async_add_executor_job(self, func, *args):
+        return func(*args)
+
 
 @pytest.fixture
 def hass():
@@ -456,6 +459,7 @@ def test_unload_and_reload_leave_one_directory_and_no_listener(setup_hass):
             "device_registry_updated",
             "entity_registry_updated",
             "cellartracker_rack_sent",  # the paint blueprint's confirmations
+            "automation_reloaded",  # older paint blueprints still in use
         ]
     )
     from cellar_tracker.board_link import TICK, board_link

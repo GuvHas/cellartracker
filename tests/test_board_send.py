@@ -375,3 +375,25 @@ def test_the_room_left_by_manual_racks_is_what_the_controller_reserves_for_them(
     held = link.reserved_for(["Rack 2"])
     spec = link.ctrl.spec(R2)
     assert held == pytest.approx(spec.standing_ma / 1000 + link.ctrl.range(R2).high)
+
+
+# --- an action from outside the controller on a board it drives ----------------
+
+
+def test_an_outside_action_on_a_driven_board_is_raised_for_ten_minutes():
+    """An older paint blueprint (or an automation) still painting a 0.0.48
+    board: its report counts the action, and Repairs says so."""
+    from test_board_directory import issues
+
+    from cellar_tracker.board_protocol import Legacy
+
+    cellar, _ = live()
+    board = cellar.models["1a"]
+    board.accept(Legacy("light_rack", grid="W" * 182))
+    cellar.publish("1a")
+    cellar.ticks(1)
+    assert "board_outside_actions" in issues(cellar.hass)
+    cellar.ticks(597)  # ten minutes after the report, less a tick
+    assert "board_outside_actions" in issues(cellar.hass)
+    cellar.ticks(3)
+    assert "board_outside_actions" not in issues(cellar.hass)

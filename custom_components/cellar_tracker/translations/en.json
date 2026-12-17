@@ -401,6 +401,18 @@
     "board_session_contested": {
       "title": "Another controller keeps taking rack board {board}",
       "description": "Rack board {board} was taken over by another controller several times in the last few minutes: something other than this Home Assistant (a second instance, a test system, a restored copy left running) is sending it commands. Commands from the other controller cannot land on this one's session, but two controllers cannot share one power budget, so while this lasts the board is held at its maximum power reservation and no rack is made brighter. Stop the other controller; this issue clears once the board has been held for 10 minutes without being taken. See docs/board-protocol.md, section 5.2."
+    },
+    "paint_blueprint_outdated": {
+      "title": "Re-import the CellarTracker paint blueprint",
+      "description": "An automation still uses a paint blueprint from before CellarTracker 0.0.48: {blueprints}. CellarTracker now sends to boards on 0.0.48 firmware itself, and to a rack of older boards through the new blueprint, which confirms every send. The older copy keeps sending to every board of its rack by itself, outside the power budget, and confirms nothing, so its rack's power stays reserved and its sends are repeated. Re-import the blueprint (Settings > Automations & scenes > Blueprints > the paint blueprint > Re-import blueprint); this issue clears once no automation uses an older copy. See docs/board-protocol.md, section 8.6."
+    },
+    "rack_sends_unconfirmed": {
+      "title": "The paint automation is not confirming sends",
+      "description": "Sends to {racks} have not been confirmed for over a minute. These racks' boards run older firmware, so CellarTracker sends to them through the rack's \"paint a wine rack\" automation, which confirms each send once it has made its calls. Until it does, everything the send may have lit stays reserved in the power budget and the send is repeated. Check that the rack has a paint automation from the current blueprint, that it is on, and that its boards are reachable (a call that fails is not confirmed). See docs/board-protocol.md, section 8.6."
+    },
+    "board_outside_actions": {
+      "title": "Something other than CellarTracker painted {boards}",
+      "description": "{boards} reported an action that CellarTracker did not send. CellarTracker sends to these boards itself; an older paint blueprint, or an automation of your own calling the board's light_rack, replace_rack, light_bin or similar actions, now paints outside the power budget. CellarTracker reserves everything the board may show until it has repainted it. Re-import the paint blueprint, or stop the automation; this issue clears after 10 minutes without another such action. See docs/board-protocol.md, section 8.6."
     }
   },
   "selector": {

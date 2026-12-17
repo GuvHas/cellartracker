@@ -279,6 +279,9 @@ class _Board:
     schedule_sent: tuple[Any, ...] | None = None
     schedule_held: bool = False
     resend_wait: float = ACK_RESEND
+    #: When a report last showed an action from outside this controller (an
+    #: older paint blueprint, an automation) on a board it drives.
+    outside_at: float | None = None
     #: What Home Assistant shows of it cannot be trusted (an invalid report,
     #: an ambiguous entity, geometry or limits not vouched for): unknown.
     distrusted: bool = False
@@ -450,6 +453,7 @@ class BoardPower:
             # Anything may have changed: unknown until a new picture and new
             # levels, both numbered above everything sent so far, confirm.
             st.legacy = report.legacy
+            st.outside_at = self._now
             st.diverged = (st.last_p, st.last_l)
             st.sent_picture = st.sent_locator = None
             st.sent_levels = None
@@ -598,6 +602,12 @@ class BoardPower:
                 st.schedule[i] = replace(found, at=at)
                 st.resend_wait = ACK_RESEND
                 return
+
+    def outside_at(self, key: str) -> float | None:
+        """When a report of a board this controller drives last showed an
+        action sent from outside it (None: never, this run)."""
+        st = self._boards.get(key)
+        return None if st is None else st.outside_at
 
     def awaiting(self, key: str) -> float | None:
         """Since when a send to an older board waits for the blueprint's

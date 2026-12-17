@@ -43,12 +43,14 @@ import logging
 import random
 import time
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any
 
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
 
@@ -60,6 +62,7 @@ from .board_report import ReportError, parse_report
 from .board_sessions import BoardSessions
 from .board_topology import LEGACY, REPORTING, Directory
 from .const import DOMAIN, EVENT_RACK_SEND, EVENT_RACK_SENT
+from .paint_blueprint import LEARN_MORE_URL, PaintBlueprintCheck
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
 from .racks import Rack, location_key
 
@@ -79,6 +82,17 @@ FOLLOWED = frozenset({"reporting", "unverified"})
 _QUIET = (None, "", "unavailable", "unknown")
 
 Send = Callable[[str, Command], None]
+
+#: A send to a rack of older boards still unconfirmed this long after it
+#: went: the paint automation for that rack is missing, off or failing.
+UNCONFIRMED_ISSUE_AFTER = 60.0
+#: An action from outside the controller on one of its boards is shown in
+#: Repairs until this long has passed without another.
+OUTSIDE_QUIET = 600.0
+#: How often the imported paint blueprints are checked again (ticks).
+BLUEPRINT_CHECK_TICKS = 3600
+ISSUE_UNCONFIRMED = "rack_sends_unconfirmed"
+ISSUE_OUTSIDE = "board_outside_actions"
 
 #: Who sends to a rack (BoardLink.driver).
 DRIVER_BOARDS = "boards"
@@ -211,6 +225,12 @@ class BoardLink:
         self._removers: list[Callable[[], None]] = []
         self._cancel_tick: Callable[[], None] | None = None
         self.closed = False
+        config = getattr(hass, "config", None)
+        root = Path(config.path("blueprints", "automation")) if config is not None else None
+        #: Older paint blueprints still in use (Repairs, docs 8.6).
+        self.blueprints = PaintBlueprintCheck(hass, root) if root is not None else None
+        self._ticks = 0
+        self._raised: dict[str, str] = {}
 
     # --- lifecycle
 
@@ -226,8 +246,10 @@ class BoardLink:
             self.hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, self._registry_changed),
             self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed),
             self.hass.bus.async_listen(EVENT_RACK_SENT, self._legacy_sent),
+            self.hass.bus.async_listen("automation_reloaded", self._automations_reloaded),
         ]
         self.sync()
+        self._check_blueprints()
         self._schedule_tick()
 
     @callback
@@ -242,6 +264,11 @@ class BoardLink:
         if self.dispatch is not None:
             self.dispatch.close()  # queued calls are dropped
         self.sessions.unload()
+        if self.blueprints is not None:
+            self.blueprints.unload()
+        for issue in list(self._raised):
+            ir.async_delete_issue(self.hass, DOMAIN, issue)
+        self._raised.clear()
 
     # --- discovery
 
@@ -427,7 +454,70 @@ class BoardLink:
         # or not.
         self.ctrl.contested(now)
         self.sessions.refresh()
+        self.refresh_issues(now)
+        self._ticks += 1
+        if self._ticks % BLUEPRINT_CHECK_TICKS == 0:
+            self._check_blueprints()
         self._schedule_tick()
+
+    # --- Repairs (docs 8.6)
+
+    @callback
+    def _automations_reloaded(self, _event: Event) -> None:
+        self._check_blueprints()
+
+    def _check_blueprints(self) -> None:
+        if self.closed or self.blueprints is None:
+            return
+        driven = any(self.driver(rack.location) is not None for rack in self._racks())
+        self.hass.async_create_task(self.blueprints.async_check(driven))
+
+    def refresh_issues(self, now: float | None = None) -> None:
+        """Sends to older racks long unconfirmed; actions from outside the
+        controller on the boards it drives."""
+        if self.closed:
+            return
+        now = self._clock() if now is None else now
+        waiting: list[str] = []
+        outside: list[str] = []
+        for key in self.ctrl.board_keys():
+            spec = self.ctrl.spec(key)
+            since = self.ctrl.awaiting(key)
+            if spec.legacy and since is not None and now - since >= UNCONFIRMED_ISSUE_AFTER:
+                waiting.append(spec.rack.location)
+            seen = self.ctrl.outside_at(key)
+            if not spec.legacy and seen is not None and now - seen < OUTSIDE_QUIET:
+                outside.append(self._board_name(key))
+        self._issue(ISSUE_UNCONFIRMED, "racks", sorted(set(waiting)))
+        self._issue(ISSUE_OUTSIDE, "boards", sorted(outside))
+
+    def _board_name(self, key: str) -> str:
+        tracker = directory_tracker(self.hass)
+        record = tracker.result.known.get(key) if tracker is not None else None
+        device_id = record.device_id if record is not None else None
+        device = dr.async_get(self.hass).async_get(device_id) if device_id else None
+        return getattr(device, "name", None) or key
+
+    def _issue(self, issue: str, placeholder: str, names: list[str]) -> None:
+        text = ", ".join(names)
+        if not names:
+            if issue in self._raised:
+                ir.async_delete_issue(self.hass, DOMAIN, issue)
+                del self._raised[issue]
+            return
+        if self._raised.get(issue) == text:
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            learn_more_url=LEARN_MORE_URL,
+            translation_key=issue,
+            translation_placeholders={placeholder: text},
+        )
+        self._raised[issue] = text
 
     # --- who drives a rack (docs 8.6)
 

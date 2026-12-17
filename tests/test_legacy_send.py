@@ -261,3 +261,32 @@ def test_a_board_that_refuses_the_call_leaves_the_send_reserved_and_resent():
     assert cellar.link.ctrl.range(R2).high < bright
     ops = [d["op"] for d in sends(cellar)]
     assert len(set(ops)) == len(ops), "a resend is a new send"
+
+
+# --- Repairs --------------------------------------------------------------------
+
+
+def test_sends_unconfirmed_for_a_minute_are_raised_and_cleared_by_a_confirmation():
+    from test_board_directory import issues
+
+    cellar = legacy_cellar()
+    ask(cellar, ROW2)
+    cellar.ticks(59)
+    assert "rack_sends_unconfirmed" not in issues(cellar.hass)
+    cellar.ticks(2)
+    assert "rack_sends_unconfirmed" in issues(cellar.hass)
+    for data in sends(cellar):
+        confirm(cellar, data)
+    cellar.ticks(1)
+    assert "rack_sends_unconfirmed" not in issues(cellar.hass)
+
+
+def test_unloading_takes_the_unconfirmed_issue_with_it():
+    from test_board_directory import issues
+
+    cellar = legacy_cellar()
+    ask(cellar, ROW2)
+    cellar.ticks(61)
+    assert "rack_sends_unconfirmed" in issues(cellar.hass)
+    cellar.unload()
+    assert "rack_sends_unconfirmed" not in issues(cellar.hass)
