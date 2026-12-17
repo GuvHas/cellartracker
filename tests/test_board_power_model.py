@@ -773,8 +773,9 @@ def run(
     external_a: float = 0.0,
     keep_manual: bool = False,
     firmware: list[BoardSpec] | None = None,
+    world_type: type[World] | None = None,
 ) -> World:
-    world = World(
+    world = (world_type or World)(
         random.Random(seed),
         faults,
         specs=specs or list(SPECS),
@@ -889,9 +890,10 @@ def test_session_loss_cancels_its_retries():
     world.advance(1.0)
     assert world.ctrl.outstanding("1A")
     world.faults = Faults()
+    lost = {o.session for o in world.ctrl.outstanding("1A")}
     foreign_open(world, "1A", 99)
     world.advance(0.5)
-    assert world.ctrl.outstanding("1A") == []
+    assert not [o for o in world.ctrl.outstanding("1A") if o.session in lost]
     sent: list = []
     original = world._send
 
@@ -1767,3 +1769,53 @@ def test_no_reservation_is_negative_whatever_limit_reaches_the_controller(strand
     assert sum(high) >= spec.standing_ma and low >= spec.standing_ma - EPS
     ctrl = BoardPower([spec], 14.0)
     assert ctrl.range("R2").high >= 0.0 and ctrl.range("R2").low >= 0.0
+
+
+# --- random paths that once failed (a draw more at each controller start) ------
+
+
+class ShiftedWorld(World):
+    """The same seeds along other paths: one random draw more whenever a
+    controller starts. These paths found a deadlock (two halves of rack 1
+    each waiting for the other to come down from Manual control)."""
+
+    def _controller(self) -> BoardPower:
+        self.rng.randrange(0, 2**30)
+        return super()._controller()
+
+
+def test_shifted_paths_lossy_network():
+    run(7, 120, Faults(loss=0.2, max_delay=4.0), world_type=ShiftedWorld).reached()
+
+
+def test_shifted_paths_offline_and_reboots():
+    world = run(
+        109,
+        120,
+        Faults(loss=0.1, max_delay=3.0, offline=0.08, reboot=0.05),
+        world_type=ShiftedWorld,
+    )
+    world.reached()
+
+
+def test_shifted_paths_restarts():
+    world = run(
+        204,
+        120,
+        Faults(loss=0.1, max_delay=6.0, restart=0.04, reboot=0.02),
+        world_type=ShiftedWorld,
+    )
+    world.reached()
+
+
+@pytest.mark.parametrize("seed", [601, 607])
+def test_shifted_paths_near_the_floor(seed):
+    budget = random.Random(seed).choice([1.9, 2.0, 2.5, 3.0, 4.0, 6.0])
+    world = run(
+        seed,
+        100,
+        Faults(loss=0.1, max_delay=3.0, reboot=0.03),
+        budget=budget,
+        world_type=ShiftedWorld,
+    )
+    settled_or_quiet(world)

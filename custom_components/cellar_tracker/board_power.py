@@ -760,9 +760,36 @@ class BoardPower:
         )
 
     def _fits_from_dark(self, key: str, command: Sequenced, ranges: dict[str, Range]) -> bool:
-        others = sum(r.high for name, r in ranges.items() if name != key)
+        """Whether ``command`` can follow once the board is dark: with the
+        others at what they hold now, or at what they are asked for where
+        they are on their way down to it (two boards each waiting for the
+        other to come down - from Manual control, from an unconfirmed
+        transition - both go through dark rather than wait for ever)."""
+        others = sum(
+            min(r.high, self._aim_high(name, r)) for name, r in ranges.items() if name != key
+        )
         new = self._destination(key, command)
         return self.standing_a() + self.external_a + others + new.high <= self.budget_a + 1e-9
+
+    def _aim_high(self, key: str, now_range: Range) -> float:
+        """The most an online board with a known session draws once it shows
+        what it is asked for; what it may draw now for any other board."""
+        st = self._boards[key]
+        want = self._wants.get(st.spec.rack.location)
+        if want is None or want.manual or not st.online or st.spec.legacy:
+            return now_range.high
+        if self._unknown_session(key) or self._unknown(key):
+            return now_range.high
+        obs = st.observed
+        assert obs is not None
+        target = self._picture_key(want, self._now)
+        picture = self._picture_command(
+            st, want, target, obs.boot, obs.session, st.last_p + 1, st.last_l + 1, self._now
+        )
+        found = self._destination(key, picture)
+        if not (isinstance(picture, Locate) or (isinstance(picture, Paint) and picture.replace)):
+            return now_range.high  # not exact: what it shows now still counts
+        return found.high
 
     def handshakes(self, keys: Iterable[str], now: float) -> list[tuple[str, Command]]:
         """The probes and opens due now for ``keys`` (reachable reporting
