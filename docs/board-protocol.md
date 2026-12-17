@@ -858,6 +858,46 @@ firmware check. Its unload removes its three listeners and the start-up
 grace timer, cancels pending write and read retries, hands over unsaved state, removes its
 entry in `hass.data` and deletes its issues; a reload starts afresh.
 
+### 8.5 The controller in Home Assistant (stage 4A)
+
+`board_link.BoardLink` connects the controller (8.2.1) to the directory
+(8.4). It observes only: **nothing is sent to a board** until stage 4B. The
+probes and opens that fall due go to an injected sender, which only the
+tests connect, so in Home Assistant no boot is established yet.
+
+* **Boards.** Each directory change (`SIGNAL_BOARDS`) reconfigures the
+  controller (`BoardPower.reconfigure`). A reporting board with a trusted
+  placement on a current rack is a spec of its rows. A rack the directory
+  settles as legacy is one legacy spec over all its rows, always reachable
+  (its boards do not say which rows are whose). Rows of any other rack
+  that no spec covers, and each unplaced board on its own (its report's
+  rows, else the largest rack), are reserved outside the boards
+  (`external_a`) at their maximum: strand limit plus standing current per
+  row.
+* **Reconfiguring** keeps everything of a board whose spec is unchanged. A
+  changed spec starts the board unknown (maximum), keeping its boot and
+  session. A board no longer listed (forgotten, or its rack gone) is dropped
+  with its boot and session, and is established and opened afresh if it
+  comes back.
+* **Feed end and strand limit.** No board reports either. `din_column` is
+  always unknown here (each row at its dearer orientation) and is never
+  inferred from a Location or device name. The strand limit is the shipped
+  firmware's for the row length (74 LEDs: 1300 mA, 40 LEDs: 750 mA), else a
+  strand at full white.
+* **Reports.** Each Display state change goes to the controller, placed or
+  not: boot freshness, then the session. A lost session puts the board at
+  its maximum within that state change. A report the freshness tracker
+  establishes as the board's newest goes to the directory
+  (`async_board_report_fresh`), the only way a placement is trusted.
+* **Availability.** A board the directory sees as unavailable, disabled or
+  missing, or whose state turns quiet, is offline: nothing is sent to it and
+  it keeps its range. Removing a board from Home Assistant never drops it;
+  only `forget_board` does.
+* **Lifecycle.** One link per config entry, registered after the directory
+  so it unloads first. A second setup closes the first. Unload removes its
+  listeners and its one-second timer and deletes its Repairs issues; every
+  callback of a closed link does nothing.
+
 ## 9. Shared scenarios
 
 `tests/board_protocol_vectors.txt` lists command scenarios (tab separated, the

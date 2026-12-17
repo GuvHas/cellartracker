@@ -300,9 +300,50 @@ class BoardPower:
         self.retries = 0
         self._ops = 0
         self._now = 0.0
+        self._learn(BOOT_PICTURE, None)
         for st in self._boards.values():
-            self._learn(BOOT_PICTURE, None)
             self._learn("." * st.spec.rack.cells, None)
+
+    # --- lifecycle
+
+    def board_keys(self) -> list[str]:
+        return list(self._boards)
+
+    def spec(self, key: str) -> BoardSpec:
+        return self._boards[key].spec
+
+    def reconfigure(
+        self,
+        boards: Iterable[BoardSpec],
+        *,
+        budget_a: float | None = None,
+        external_a: float | None = None,
+    ) -> None:
+        """The boards changed (discovery, the LED racks option). A board whose
+        spec is unchanged keeps everything: its reports, session, outstanding
+        commands and reservation. One whose spec changed (moved, resized,
+        firmware) starts unknown, at its maximum, keeping its boot and
+        session. One no longer listed is forgotten entirely - boot, session
+        and all - so if it comes back it is established and opened afresh."""
+        if budget_a is not None:
+            self.budget_a = budget_a
+        if external_a is not None:
+            self.external_a = external_a
+        new: dict[str, _Board] = {}
+        for spec in boards:
+            old = self._boards.get(spec.key)
+            if old is not None and old.spec == spec:
+                new[spec.key] = old
+            else:
+                fresh = _Board(spec)
+                if old is not None:
+                    fresh.online = old.online
+                new[spec.key] = fresh
+                self._learn("." * spec.rack.cells, None)
+        for key in self._boards.keys() - new.keys():
+            self.reports.forget(key)
+            self.sessions.forget(key)
+        self._boards = new
 
     # --- what is asked
 
@@ -331,15 +372,20 @@ class BoardPower:
 
     def report(self, key: str, report: Report, now: float) -> None:
         self._now = max(self._now, now)
-        st = self._boards[key]
+        st = self._boards.get(key)
         verdict = self.reports.observe(key, report, now)
         if verdict == "adopted":
             self.sessions.established(key, report, now)
-            st.clear()
+            if st is not None:
+                st.clear()
             return
         if verdict not in ("accepted", "confirmed"):
             return
         seen = self.sessions.observe(key, report, now)
+        if st is None:
+            # No spec yet (not placed): boot and session are followed, so
+            # the directory can trust its placement; nothing is reserved here.
+            return
         if seen == "owned":
             st.clear()
             st.observed = report
@@ -679,17 +725,23 @@ class BoardPower:
         new = self._destination(key, command)
         return self.standing_a() + self.external_a + others + new.high <= self.budget_a + 1e-9
 
-    def step(self, now: float) -> list[tuple[str, Command]]:
-        """Everything to send now: probes, opens, retries, new commands."""
-        self._now = now
+    def handshakes(self, keys: Iterable[str], now: float) -> list[tuple[str, Command]]:
+        """The probes and opens due now for ``keys`` (reachable reporting
+        boards, placed or not): they change nothing a board shows."""
         out: list[tuple[str, Command]] = []
-        for key, st in self._boards.items():
-            if not st.online or st.spec.legacy:
-                continue
+        for key in keys:
             for boot, nonce in self.reports.probes_due(key, now):
                 out.append((key, Probe(boot, nonce)))
             for boot, nonce in self.sessions.opens_due(key, now):
                 out.append((key, Open(boot, nonce)))
+        return out
+
+    def step(self, now: float) -> list[tuple[str, Command]]:
+        """Everything to send now: probes, opens, retries, new commands."""
+        self._now = now
+        out: list[tuple[str, Command]] = self.handshakes(
+            [key for key, st in self._boards.items() if st.online and not st.spec.legacy], now
+        )
         contested = self.contested(now)
         for key, st in self._boards.items():
             if st.online and not st.spec.legacy and not self._unknown_session(key):

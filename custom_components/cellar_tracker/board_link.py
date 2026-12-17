@@ -1,0 +1,299 @@
+"""The power controller's lifecycle in Home Assistant (0.0.48, stage 4A).
+
+Connects board_power.BoardPower to what Home Assistant knows about the rack
+boards, and sends nothing:
+
+* **Discovery.** Boards come from the board directory (board_directory),
+  which follows the device and entity registries; every change it signals
+  (``SIGNAL_BOARDS``) reconfigures the controller. ESPHome connecting after
+  this integration is one more such change. A board whose spec is unchanged
+  keeps its boot, session and reservation; one that moved starts unknown;
+  one forgotten is dropped (BoardPower.reconfigure).
+* **Specs.** A reporting board with a trusted placement on a current rack is
+  a BoardSpec of its rows. A rack the directory settles as legacy is one
+  legacy spec over all its rows (its boards do not say which rows are
+  whose). Rows of any other rack that no spec covers - a board unplaced, a
+  rack with no boards yet - are reserved outside the boards
+  (``external_a``) at their maximum, and so is every unplaced board on its
+  own. The feed end (``din_column``) is never known here: no board reports
+  it and nothing is inferred from a Location or device name, so every row is
+  costed at its dearer orientation (docs/board-protocol.md 8.2.1). Each
+  strand's current limit is the shipped firmware's for that row length
+  (``SHIPPED_STRAND_MA``), else a strand at full white.
+* **Reports and availability.** Each Display state change goes to the
+  controller: the boot-freshness tracker, then the sessions; a lost session
+  puts the board at its maximum at once. A report the tracker establishes
+  as the board's newest is handed to the directory, the only way a
+  placement becomes trusted. A board that is unavailable, disabled or
+  missing is offline: it keeps everything reserved.
+* **Lifecycle.** One link per config entry; unload removes every listener
+  and the timer, deletes its Repairs issues, and leaves every callback of
+  the old link inert, so a reload never runs two.
+
+Command dispatch is disconnected until stage 4B: the probes and opens that
+fall due go to ``send``, which only tests connect, so in Home Assistant no
+boot is established and no session opened yet.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from typing import Any
+
+from homeassistant.const import EVENT_STATE_CHANGED
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_call_later
+
+from .board_directory import SIGNAL_BOARDS, async_board_report_fresh, directory_tracker
+from .board_power import BoardPower, BoardSpec
+from .board_protocol import Command
+from .board_report import ReportError, parse_report
+from .board_sessions import BoardSessions
+from .board_topology import REPORTING, Directory
+from .const import DOMAIN
+from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
+from .racks import Rack, location_key
+
+_LOGGER = logging.getLogger(__name__)
+
+_DATA = f"{DOMAIN}_board_link"
+#: Seconds between looks at what is due: probes, opens, contention clearing.
+TICK = 1.0
+#: The firmware's strand_max_current_ma by LEDs per row (rack 1's halves,
+#: rack 2), as shipped. Not reported by the boards.
+SHIPPED_STRAND_MA = {74: 1300.0, 40: 750.0}
+#: Board statuses (board_topology) that leave a board unreachable.
+OFFLINE = frozenset({"unavailable", "disabled", "missing"})
+_QUIET = (None, "", "unavailable", "unknown")
+
+Send = Callable[[str, Command], None]
+
+
+def strand_limit_ma(rack: Rack) -> float:
+    """A strand's current limit on ``rack``: the shipped firmware's for its
+    row length, else every LED at full white."""
+    leds = row_leds(rack)
+    return SHIPPED_STRAND_MA.get(leds, leds * 3 * MA_PER_FULL_CHANNEL)
+
+
+def _row_max_ma(rack: Rack) -> float:
+    return strand_limit_ma(rack) + row_leds(rack) * IDLE_MA_PER_LED
+
+
+def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], float]:
+    """The controller's boards, and what is reserved outside them (A)."""
+    by_key = {location_key(rack.location): rack for rack in racks}
+    specs: list[BoardSpec] = []
+    covered: dict[str, set[int]] = {}
+    for key, status in sorted(result.boards.items()):
+        rack = by_key.get(status.location or "")
+        if status.capability != REPORTING or rack is None or not status.rows:
+            continue
+        rows = sorted(status.rows)
+        specs.append(BoardSpec(key, rack, rows[0], len(rows), strand_limit_ma(rack)))
+        covered.setdefault(location_key(rack.location), set()).update(rows)
+    external_ma = 0.0
+    for loc, rack in sorted(by_key.items()):
+        rack_status = result.racks.get(loc)
+        if rack_status is not None and rack_status.mode == "legacy":
+            specs.append(
+                BoardSpec(f"rack:{loc}", rack, 0, rack.rows, strand_limit_ma(rack), legacy=True)
+            )
+            continue
+        uncovered = set(range(rack.rows)) - covered.get(loc, set())
+        external_ma += len(uncovered) * _row_max_ma(rack)
+    for key in sorted(result.unplaced):
+        unplaced = result.boards.get(key)
+        report = unplaced.report if unplaced is not None else None
+        if report is not None:
+            shape = Rack(report.location, report.rack_rows, report.cols)
+            external_ma += report.row_count * _row_max_ma(shape)
+        else:
+            external_ma += max((r.rows * _row_max_ma(r) for r in racks), default=0.0)
+    return specs, external_ma / 1000
+
+
+class BoardLink:
+    """One config entry's power controller, fed by Home Assistant."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        racks: Callable[[], list[Rack]],
+        budget_a: Callable[[], float],
+        send: Send | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.hass = hass
+        self._racks = racks
+        self._budget_a = budget_a
+        self._send = send
+        self._clock = clock
+        self.ctrl = BoardPower([], budget_a())
+        self.sessions = BoardSessions(hass, tracker=self.ctrl.sessions, clock=clock)
+        #: Display state entity -> board key, as the directory last saw them.
+        self._entities: dict[str, str] = {}
+        #: Reporting boards that can be reached now (placed or not).
+        self._reachable: set[str] = set()
+        #: The report text last fed per board, so a resync costs nothing.
+        self._fed: dict[str, str] = {}
+        self._removers: list[Callable[[], None]] = []
+        self._cancel_tick: Callable[[], None] | None = None
+        self.closed = False
+
+    # --- lifecycle
+
+    @callback
+    def start(self) -> None:
+        self._removers = [
+            async_dispatcher_connect(self.hass, SIGNAL_BOARDS, self.sync),
+            self.hass.bus.async_listen(
+                EVENT_STATE_CHANGED, self._state_changed, event_filter=self._watching
+            ),
+        ]
+        self.sync()
+        self._schedule_tick()
+
+    @callback
+    def close(self) -> None:
+        self.closed = True
+        for remove in self._removers:
+            remove()
+        self._removers = []
+        if self._cancel_tick is not None:
+            self._cancel_tick()
+            self._cancel_tick = None
+        self.sessions.unload()
+
+    # --- discovery
+
+    @callback
+    def sync(self) -> None:
+        """Reconfigure from the directory as it stands."""
+        if self.closed:
+            return
+        tracker = directory_tracker(self.hass)
+        if tracker is None:
+            return
+        result = tracker.result
+        specs, external_a = board_specs(result, self._racks())
+        self.ctrl.reconfigure(specs, budget_a=self._budget_a(), external_a=external_a)
+        self._entities = dict(tracker.entities)
+        now = self._clock()
+        for spec in specs:
+            status = result.boards.get(spec.key)
+            up = spec.legacy or (status is not None and status.status not in OFFLINE)
+            self.ctrl.online(spec.key, up, now)
+        reporting = {
+            key
+            for key, status in result.boards.items()
+            if status.capability == REPORTING and key in self._entities.values()
+        }
+        self._reachable = {key for key in reporting if result.boards[key].status not in OFFLINE}
+        self._fed = {key: text for key, text in self._fed.items() if key in reporting}
+        self.sessions.follow(reporting)
+        for entity_id, key in list(self._entities.items()):
+            held = self.hass.states.get(entity_id)
+            self._feed(key, held.state if held is not None else None)
+
+    # --- reports
+
+    @callback
+    def _watching(self, data: Any) -> bool:
+        return not self.closed and data.get("entity_id") in self._entities
+
+    @callback
+    def _state_changed(self, event: Event[Any]) -> None:
+        if self.closed:
+            return
+        entity_id = event.data.get("entity_id", "")
+        key = self._entities.get(entity_id)
+        if key is None:
+            return
+        held = self.hass.states.get(entity_id)
+        self._feed(key, held.state if held is not None else None)
+
+    @callback
+    def _feed(self, key: str, text: str | None) -> None:
+        if self.closed:
+            return
+        placed = key in self.ctrl.board_keys()
+        if text in _QUIET:
+            self._fed.pop(key, None)
+            self._reachable.discard(key)
+            if placed:
+                self.ctrl.online(key, False, self._clock())
+            return
+        assert text is not None
+        if self._fed.get(key) == text:
+            return
+        self._fed[key] = text
+        try:
+            report = parse_report(text)
+        except ReportError:
+            return  # the directory raises board_invalid_report
+        now = self._clock()
+        self._reachable.add(key)
+        if placed:
+            self.ctrl.online(key, True, now)
+        self.ctrl.report(key, report, now)
+        self.sessions.refresh()
+        if self.ctrl.reports.current(key) == report:
+            # Established as the board's newest: the directory may trust its
+            # placement (this may reconfigure the controller at once).
+            async_board_report_fresh(self.hass, key, report)
+
+    # --- the timer
+
+    def _schedule_tick(self) -> None:
+        if not self.closed:
+            self._cancel_tick = async_call_later(self.hass, TICK, self._tick)
+
+    @callback
+    def _tick(self, _now: Any) -> None:
+        self._cancel_tick = None
+        if self.closed:
+            return
+        now = self._clock()
+        if self._send is not None:
+            for key, command in self.ctrl.handshakes(sorted(self._reachable), now):
+                self._send(key, command)
+        # Ten quiet minutes clear contention (and its Repairs issue), report
+        # or not.
+        self.ctrl.contested(now)
+        self.sessions.refresh()
+        self._schedule_tick()
+
+
+def board_link(hass: HomeAssistant) -> BoardLink | None:
+    """The running link, or None while not set up."""
+    link: BoardLink | None = hass.data.get(_DATA)
+    return link
+
+
+@callback
+def async_setup_board_link(
+    hass: HomeAssistant,
+    racks: Callable[[], list[Rack]],
+    budget_a: Callable[[], float],
+    send: Send | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Callable[[], None]:
+    """Start the link (after the board directory); returns its unload."""
+    old: BoardLink | None = hass.data.get(_DATA)
+    if old is not None:
+        old.close()  # never two
+    link = BoardLink(hass, racks, budget_a, send, clock)
+    hass.data[_DATA] = link
+    link.start()
+
+    @callback
+    def _unload() -> None:
+        link.close()
+        if hass.data.get(_DATA) is link:
+            del hass.data[_DATA]
+
+    return _unload

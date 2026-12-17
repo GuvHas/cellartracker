@@ -444,10 +444,16 @@ def test_unload_and_reload_leave_one_directory_and_no_listener(setup_hass):
             "device_registry_updated",
             "entity_registry_updated",
             "state_changed",
+            "state_changed",  # the power link (board_link)
         ]
     )
+    from cellar_tracker.board_link import TICK, board_link
+
+    assert board_link(setup_hass) is not None
     _unload_entry(again)
     assert setup_hass.bus.listeners == []
+    assert board_link(setup_hass) is None
+    assert not [t for t in setup_hass.later if not t[2] and t[0] == TICK], "its timer too"
 
 
 # --- P1-1: the unique ids Home Assistant really gives ----------------------------

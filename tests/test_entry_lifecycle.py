@@ -158,6 +158,11 @@ def test_the_coordinator_lives_on_the_entry(hass):
         # The board directory follows the loaded entry too, and is removed
         # at unload (tests/test_board_directory.py).
         "cellar_tracker_board_directory",
+        # And the power controller's link to it (stage 4A, tests/test_board_link.py).
+        "cellar_tracker_board_link",
+        # Where conftest's dispatcher stub keeps its targets (Home Assistant's
+        # own dispatcher lives elsewhere).
+        "_dispatcher",
         # Its store and write order outlive a reload, like the lighting store.
         "cellar_tracker_boards_store",
     }, "nothing else should accumulate in hass.data any more"

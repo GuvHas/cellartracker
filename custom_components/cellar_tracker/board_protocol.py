@@ -680,6 +680,14 @@ class ReportTracker:
         chal = self._recheck.get(board)
         return (chal.boot, chal.nonce) if chal else None
 
+    def forget(self, board: str) -> None:
+        """A board removed from the controller: nothing established, no
+        challenge outstanding. Its retired boots are kept, so a report of one
+        of them can never be believed if it comes back."""
+        self._current.pop(board, None)
+        self._candidate.pop(board, None)
+        self._recheck.pop(board, None)
+
     def probes_due(self, board: str, now: float) -> list[tuple[int, int]]:
         """The probe_v2 calls to send now, (boot, nonce) each; records them."""
         out = []

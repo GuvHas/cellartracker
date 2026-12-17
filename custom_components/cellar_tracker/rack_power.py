@@ -155,7 +155,7 @@ def _locator_key(found: Locator | None) -> tuple[object, ...] | None:
     return None if found is None else (found.bin, found.colour, found.until, found.revision)
 
 
-def _budget_a(coordinator: Any) -> float:
+def rack_budget_a(coordinator: Any) -> float:
     """The budget the racks are kept in: the one configured, but never below
     what they can draw at 1 % (power.least_budget_a), which the options
     refuse; a rack line made bigger since can still get there."""
@@ -258,7 +258,7 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
     loads, requests = _loads(hass, coordinator)
     state.loads = loads
     now = dt_util.utcnow()
-    budget_a = _budget_a(coordinator)
+    budget_a = rack_budget_a(coordinator)
     # A rack under Manual control keeps everything its boards may show
     # reserved, at the levels they have; the others share what is left.
     held = {key for key, load in loads.items() if load.fixed is not None and key in state.displays}
@@ -520,7 +520,7 @@ def estimate(hass: HomeAssistant) -> dict[str, Any]:
     return {
         # Everything the boards may show until they settle, reserved.
         "amps": _amps(state),
-        "budget": _budget_a(coordinator),
+        "budget": rack_budget_a(coordinator),
         "budget_configured": _options(coordinator).budget_a,
         # Rows set by hand under Manual control are not the integration's
         # to know: their rack is counted as it was before.

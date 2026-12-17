@@ -21,8 +21,8 @@ newest state, so an older write can never overwrite a newer directory.
 
 Listens to device and entity registry updates and to state changes of the
 Display state entities only. Unload stops every listener and timer and takes
-the issues with it. Nothing here sends anything to a board, and the power
-controller does not read it yet.
+the issues with it. Nothing here sends anything to a board; the power
+controller reads it through board_link (stage 4A).
 """
 
 from __future__ import annotations
@@ -133,6 +133,12 @@ def directory(hass: HomeAssistant) -> Directory | None:
     return tracker.result if tracker is not None else None
 
 
+def directory_tracker(hass: HomeAssistant) -> BoardDirectory | None:
+    """The running directory itself (board_link reads its entities)."""
+    tracker: BoardDirectory | None = hass.data.get(_DATA)
+    return tracker
+
+
 _OPTIONAL_INT = ("first_row", "row_count", "rack_rows", "cols")
 _OPTIONAL_STR = ("location", "device_id")
 _FIELDS = {"key", "name", "capability", *_OPTIONAL_INT, *_OPTIONAL_STR}
@@ -232,6 +238,7 @@ class BoardDirectory:
         self._fresh: dict[str, Report] = {}
         self.result = Directory()
         self._watched: set[str] = set()
+        self.entities: dict[str, str] = {}
         self._grace_over = False
         self._closed = False
         self._writing = False
@@ -281,6 +288,8 @@ class BoardDirectory:
             return
         boards = self._boards()
         self._watched = {b.entity_id for b in boards if b.entity_id}
+        #: Each Display state entity's board, for the power link (board_link).
+        self.entities = {b.entity_id: b.key for b in boards if b.entity_id}
         shapes = [RackShape(r.location, r.rows, r.cols) for r in self._racks()]
         before = self.result
         self.result = classify(

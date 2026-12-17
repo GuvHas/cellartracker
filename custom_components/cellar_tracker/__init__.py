@@ -9,10 +9,11 @@ from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.typing import ConfigType
 
 from .board_directory import async_setup_board_directory
+from .board_link import async_setup_board_link
 from .cellar_data import CellarTrackerConfigEntry, WineCellarData, async_remove_cache
 from .const import DASHBOARD_FILENAME, DASHBOARD_URL, DOMAIN, PLATFORMS
 from .firmware import async_setup_firmware_check
-from .rack_power import async_setup_rack_power
+from .rack_power import async_setup_rack_power, rack_budget_a
 from .rack_settings import async_load_lighting
 from .services import async_put_racks_out, async_setup_services
 from .views import (
@@ -113,6 +114,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: CellarTrackerConfigEntry
     # the LED racks is seen at the next registry or state change, as well as
     # by the reload the change triggers.
     entry.async_on_unload(await async_setup_board_directory(hass, lambda: coordinator.racks))
+    # The per-board power controller follows the directory: reports, boots,
+    # sessions, availability (stage 4A). It sends nothing to a board yet, and
+    # rack_power still decides what is shown. Registered after the directory,
+    # so it unloads first.
+    entry.async_on_unload(
+        async_setup_board_link(hass, lambda: coordinator.racks, lambda: rack_budget_a(coordinator))
+    )
 
     return True
 

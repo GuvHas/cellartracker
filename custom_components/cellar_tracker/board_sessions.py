@@ -14,8 +14,9 @@ wraps the reference model's SessionTracker for Home Assistant:
   minutes. Two controllers cannot share one power budget (the
   single-controller assumption, 5.2).
 
-Not connected to the power controller or to sending yet (phase 4,
-checkpoint 2).
+board_link shares its SessionTracker with the power controller, which
+drives it; ``follow`` names the boards whose issues this keeps. Nothing is
+sent yet (stage 4B).
 """
 
 from __future__ import annotations
@@ -83,6 +84,12 @@ class BoardSessions:
         result = self._tracker.observe(board, report, self._clock())
         self.refresh()
         return result
+
+    def follow(self, boards: set[str]) -> None:
+        """The boards whose contention counts, when the power controller
+        drives the tracker itself (board_link): their issues follow."""
+        self._boards = set(boards)
+        self.refresh()
 
     def forget(self, board: str) -> None:
         self._tracker.forget(board)
