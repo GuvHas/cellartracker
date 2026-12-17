@@ -259,6 +259,10 @@ class World:
     fifo: dict[str, float] = field(default_factory=dict)
     # The blueprint's confirmations on their way: (due, board, send number).
     acks: list[tuple[float, str, int]] = field(default_factory=list)
+    # Sends whose run stopped at a failed call, or that go unconfirmed: the
+    # blueprint makes no later call of a stopped run and confirms neither.
+    stopped: set[tuple[str, int]] = field(default_factory=set)
+    unacked: set[tuple[str, int]] = field(default_factory=set)
     _targets: dict[str, Levels] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -394,12 +398,22 @@ class World:
             # a board that is not there fails; a failed call is confirmed
             # by nothing; a send made may still go unconfirmed (an older
             # blueprint, an automation that stopped halfway).
+            run = (board, payload.op)
+            if run in self.stopped:
+                return  # the run stopped at an earlier call of this send
             if not self.online[board] or self.rng.random() < self.faults.failed_call:
                 self.events["failed_call"] += 1
+                self.stopped.add(run)
+                self.acks = [a for a in self.acks if (a[1], a[2]) != run]
                 return
-            if self.rng.random() < self.faults.unconfirmed:
-                self.events["unconfirmed"] += 1
+            if run in self.unacked or self.rng.random() < self.faults.unconfirmed:
+                if run not in self.unacked:
+                    self.events["unconfirmed"] += 1
+                self.unacked.add(run)
+                self.acks = [a for a in self.acks if (a[1], a[2]) != run]
             else:
+                # One confirmation per send, after its last call.
+                self.acks = [a for a in self.acks if (a[1], a[2]) != run]
                 self.acks.append((self.now + self.rng.uniform(0.0, 0.3), board, payload.op))
         if old and self.online[board]:
             # 0.0.47's limit, kept here: its schedule assumes every action
