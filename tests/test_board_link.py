@@ -775,6 +775,44 @@ def set_light(cellar, name, state):
 LEGACY_R2 = "rack:rack 2"
 
 
+def add_entity(cellar, entity_id, device, state, *, platform="esphome", attributes=None):
+    import types
+
+    from homeassistant.helpers import entity_registry as er
+
+    er.async_get(cellar.hass).add_entry(
+        entity_id, device_id=device, unique_id=f"{entity_id}-uid", platform=platform
+    )
+    cellar.hass.states._states[entity_id] = types.SimpleNamespace(
+        state=state, attributes=attributes or {}
+    )
+    cellar.hass.bus.deliver("entity_registry_updated", {"action": "create"})
+    cellar.hass.settle()
+
+
+def test_an_unrelated_entity_of_an_older_board_is_no_evidence():
+    """Gustav: a template or other integration's entity on the device says
+    nothing about the ESPHome connection."""
+    cellar = legacy_cellar(light_state="unavailable")
+    add_entity(cellar, "sensor.r2_note", "dev_r2", "fine", platform="template")
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+
+
+def test_an_unknown_state_is_no_evidence():
+    cellar = legacy_cellar(light_state="unknown")
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+
+
+def test_a_restored_state_before_esphome_connects_is_no_evidence():
+    """At start-up Home Assistant shows the last state, marked restored,
+    until the integration has the entity again."""
+    cellar = legacy_cellar(light_state="unavailable")
+    add_entity(cellar, "light.winerackr2led_row_b", "dev_r2", "on", attributes={"restored": True})
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+    set_light(cellar, "r2", "on")  # ESPHome connected: its light is live
+    assert cellar.link.ctrl.delivery(LEGACY_R2) != "offline"
+
+
 def test_an_older_board_that_is_connected_makes_its_legacy_rack_reachable():
     cellar = legacy_cellar()
     assert cellar.link.ctrl.delivery(LEGACY_R2) != "offline"

@@ -943,7 +943,9 @@ tests connect, so in Home Assistant no boot is established yet.
 * **Older firmware (stage 4B).** A legacy rack is reachable only while
   every board of older firmware the directory knows (present or not) is
   present, enabled and connected: at least one of its device's enabled
-  entities holds a state other than `unavailable`. With no older board
+  ESPHome entities holds a live state - not `unavailable`, not `unknown`,
+  and not a state Home Assistant restored at start-up before ESPHome had
+  the board. Another integration's entity on the device is no evidence. With no older board
   known it is not reachable either. Which rack an older board drives is not
   known - it reports nothing, and nothing is inferred from its name - so
   one older board that cannot be reached makes every legacy rack

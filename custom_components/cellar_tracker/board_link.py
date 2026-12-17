@@ -288,7 +288,13 @@ class BoardLink:
             if key not in result.boards or device is None or device.disabled_by is not None:
                 out[key] = None
                 continue
-            out[key] = sorted(e.entity_id for e in er.async_entries_for_device(entities, device.id))
+            # Only the board's own ESPHome entities say whether it is
+            # connected: another integration's entity on the device does not.
+            out[key] = sorted(
+                e.entity_id
+                for e in er.async_entries_for_device(entities, device.id)
+                if e.platform == "esphome"
+            )
         return out
 
     def _older_up(self) -> bool:
@@ -306,8 +312,14 @@ class BoardLink:
         return True
 
     def _connected(self, entity_id: str) -> bool:
+        """Positive evidence the board is connected now: a live state of one
+        of its ESPHome entities. Unavailable, unknown and a state restored
+        at start-up (before ESPHome has the board) are none."""
         held = self.hass.states.get(entity_id)
-        return held is not None and held.state != "unavailable"
+        if held is None or held.state in ("unavailable", "unknown", ""):
+            return False
+        attributes = getattr(held, "attributes", None) or {}
+        return not attributes.get("restored", False)
 
     @callback
     def _older_changed(self) -> None:

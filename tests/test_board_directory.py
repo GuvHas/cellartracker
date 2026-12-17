@@ -51,7 +51,9 @@ class States:
 
     def get(self, entity_id):
         state = self._states.get(entity_id)
-        return None if state is None else types.SimpleNamespace(state=state)
+        if state is None or not isinstance(state, str):
+            return state  # None, or a state with attributes
+        return types.SimpleNamespace(state=state, attributes={})
 
 
 class Hass:
