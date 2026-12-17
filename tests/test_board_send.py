@@ -329,3 +329,49 @@ def test_a_slow_board_never_holds_up_the_others():
     cellar.hass.settle()
     assert [c for c in given_to(esphome, "1a", since) if isinstance(c, Paint)]
     assert given_to(esphome, "1b", since), "1B got what it was admitted"
+
+
+# --- who drives a rack (docs 8.6) ---------------------------------------------------
+
+
+def test_a_rack_with_reporting_boards_is_driven_by_the_boards():
+    cellar, _ = live()
+    assert cellar.link.driver("Rack 1") == "boards"
+    assert cellar.link.driver("Rack 2") == "boards"
+
+
+def test_a_rack_with_only_older_boards_is_driven_through_events():
+    from test_board_link import legacy_cellar
+
+    cellar = legacy_cellar()
+    assert cellar.link.driver("Rack 1") == "boards"
+    assert cellar.link.driver("Rack 2") == "events"
+
+
+def test_mixed_firmware_on_one_rack_is_driven_by_its_reporting_board_only():
+    """1A on 0.0.48, 1B older: rack 1 is the boards' (the blueprint sends it
+    nothing, so it never paints 1A), 1B is left alone and its rows stay
+    reserved at full white until it reports."""
+    from test_board_link import add_older
+
+    cellar = Cellar(boards=("1a", "r2"))
+    add_older(cellar, "1b", "on")
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "create"})
+    cellar.hass.settle()
+    cellar.owned_all()
+    link = cellar.link
+    assert link.driver("Rack 1") == "boards"
+    assert link.ctrl.external_a * 1000 >= 7 * 13 * 6 * 61 * 0.9, "1B's rows held at full white"
+
+
+def test_with_no_rack_board_known_the_racks_stay_with_the_blueprint():
+    cellar = Cellar(boards=())
+    assert cellar.link.driver("Rack 1") is None
+
+
+def test_the_room_left_by_manual_racks_is_what_the_controller_reserves_for_them():
+    cellar, _ = live()
+    link = cellar.link
+    held = link.reserved_for(["Rack 2"])
+    spec = link.ctrl.spec(R2)
+    assert held == pytest.approx(spec.standing_ma / 1000 + link.ctrl.range(R2).high)

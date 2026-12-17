@@ -224,6 +224,8 @@ def test_unloading_stops_listening(setup_hass):
         "entity_registry_updated",
         "state_changed",
         "state_changed",
+        REGISTRY_UPDATED,  # the power link follows older boards itself (4B)
+        "entity_registry_updated",
     ]
     # The update listener is registered the same way but takes arguments;
     # what Home Assistant calls at unload are the argument-free callbacks.
@@ -241,7 +243,8 @@ class _Loader(yaml.SafeLoader):
 
 
 _Loader.add_multi_constructor(
-    "!", lambda loader, suffix, node: loader.construct_scalar(node)  # type: ignore[arg-type]
+    "!",
+    lambda loader, suffix, node: loader.construct_scalar(node),  # type: ignore[arg-type]
 )
 
 

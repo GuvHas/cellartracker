@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from homeassistant.const import EVENT_STATE_CHANGED
@@ -78,6 +78,10 @@ FOLLOWED = frozenset({"reporting", "unverified"})
 _QUIET = (None, "", "unavailable", "unknown")
 
 Send = Callable[[str, Command], None]
+
+#: Who sends to a rack (BoardLink.driver).
+DRIVER_BOARDS = "boards"
+DRIVER_EVENTS = "events"
 
 
 def full_white_row_ma(cols: int) -> float:
@@ -417,6 +421,38 @@ class BoardLink:
         self.ctrl.contested(now)
         self.sessions.refresh()
         self._schedule_tick()
+
+    # --- who drives a rack (docs 8.6)
+
+    def driver(self, location: str) -> str | None:
+        """``boards``: the rack is the 0.0.48 boards' (the controller calls
+        them; nothing else sends to the rack - an older board sharing it is
+        left alone, its rows reserved at full white). ``events``: a legacy
+        rack, sent the controller's legacy actions as the events the paint
+        blueprint answers. None: no rack board is known at all, so the racks
+        stay as in 0.0.47."""
+        tracker = directory_tracker(self.hass)
+        if self.closed or tracker is None or not tracker.result.known:
+            return None
+        rack = tracker.result.racks.get(location_key(location))
+        if rack is None:
+            return None
+        return DRIVER_EVENTS if rack.mode == "legacy" else DRIVER_BOARDS
+
+    def reserved_for(self, locations: Iterable[str]) -> float:
+        """What the controller reserves (A) for the boards of these racks:
+        standing current and their highest illumination."""
+        wanted = {location_key(location) for location in locations}
+        total = 0.0
+        for key in self.ctrl.board_keys():
+            spec = self.ctrl.spec(key)
+            if location_key(spec.rack.location) in wanted:
+                total += spec.standing_ma / 1000 + self.ctrl.range(key).high
+        return total
+
+    @property
+    def clock(self) -> Callable[[], float]:
+        return self._clock
 
     # --- sending
 

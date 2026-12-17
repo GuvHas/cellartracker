@@ -37,6 +37,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
+from .board_power import Want, WantLocator
+from .board_protocol import Levels as BoardLevels
 from .const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
 from .lighting import LightingOptions
 from .power import (
@@ -251,6 +253,81 @@ def _differs(sent: Picture, asked: Picture) -> bool:
     )
 
 
+def _driving_link(hass: HomeAssistant) -> Any:
+    """The board link, when it drives the racks (docs 8.6); else None."""
+    from .board_link import board_link
+
+    link = board_link(hass)
+    coordinator = _power(hass).coordinator
+    racks = list(getattr(coordinator, "racks", ()))
+    if link is None or not racks or link.driver(racks[0].location) is None:
+        return None
+    return link
+
+
+def rack_driver(hass: HomeAssistant, location: str) -> str:
+    """Who sends to the rack: ``boards`` (the integration calls its 0.0.48
+    boards), ``events`` (the power controller sends a legacy rack's actions as
+    events to the paint blueprint) or ``blueprint`` (as in 0.0.47)."""
+    from .board_link import board_link
+
+    link = board_link(hass)
+    found = None if link is None else link.driver(location)
+    return found or "blueprint"
+
+
+def _drive(
+    hass: HomeAssistant,
+    state: _Power,
+    coordinator: Any,
+    link: Any,
+    loads: dict[str, RackLoad],
+    requests: dict[str, Picture],
+    now: datetime,
+) -> None:
+    """Hand every rack to the power controller: what it is asked for, at
+    the effective levels. The controller admits and sends; nothing here
+    fires a rack event."""
+    ambient = _options(coordinator).ambient_rgb
+    budget_a = rack_budget_a(coordinator)
+    manual_keys = {key for key, load in loads.items() if load.fixed is not None}
+    held_a = link.reserved_for([loads[key].rack.location for key in sorted(manual_keys)])
+    room = budget_a - link.ctrl.external_a - held_a
+    automatic = {key: load for key, load in loads.items() if key not in manual_keys}
+    target_level = effective_levels(automatic, ambient, room) if automatic else {}
+    clock = link.clock()
+    changed = False
+    for key, load in loads.items():
+        asked = requests[key]
+        sent = state.racks.setdefault(key, _Sent())
+        if key not in manual_keys:
+            wanted = (target_level[key], load.locator_level, ambient)
+            if wanted != sent.levels:
+                sent.level, sent.locate, sent.ambient = wanted
+                sent.revision += 1
+                changed = True
+        if asked.grid is None:
+            continue
+        found = asked.locator
+        wanted_locator = None
+        if found is not None:
+            until = None
+            if found.until is not None:
+                until = clock + (found.until - now).total_seconds()
+            wanted_locator = WantLocator(found.bin, found.colour, until, found.revision)
+        if state.admitted.get(key) != asked:
+            state.admitted[key] = asked
+            changed = True
+        link.want(
+            load.rack.location,
+            Want(asked.grid, wanted_locator, BoardLevels(*sent.levels), manual=key in manual_keys),
+        )
+    if changed:
+        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
+    link.send_due()
+    _schedule_expiry(hass, state, requests, now)
+
+
 def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled: bool) -> None:
     options = _options(coordinator)
     ambient = options.ambient_rgb
@@ -258,6 +335,10 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
     loads, requests = _loads(hass, coordinator)
     state.loads = loads
     now = dt_util.utcnow()
+    link = _driving_link(hass)
+    if link is not None:
+        _drive(hass, state, coordinator, link, loads, requests, now)
+        return
     budget_a = rack_budget_a(coordinator)
     # A rack under Manual control keeps everything its boards may show
     # reserved, at the levels they have; the others share what is left.
@@ -468,6 +549,8 @@ def send_event(hass: HomeAssistant, location: str, event_type: str, data: dict[s
     budget sends every rack what it is asked for itself (rebalance).
     """
     state = _power(hass)
+    if rack_driver(hass, location) != "blueprint":
+        return  # the power controller sends it (rebalance hands it over)
     if state.coordinator is None or location_key(location) not in state.displays:
         hass.bus.async_fire(event_type, data)
 
