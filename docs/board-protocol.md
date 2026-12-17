@@ -1089,7 +1089,10 @@ controller's alone:
   stopped and will never confirm it): leaving Manual - Lights off or any
   picture - goes at once with a new number instead of waiting for that
   send's retry, even when the superseded send was itself dark. Everything
-  sent stays reserved until the new send has settled.
+  sent stays reserved until the new send has settled. Such a superseded
+  send is no longer waited for (it will never be confirmed), so it raises
+  no `rack_sends_unconfirmed` on its own; an unconfirmed Manual send still
+  does (Gustav's re-review of dbda525).
 - An unconfirmed schedule stays bounded: past 32 operations the two oldest
   become one, with every state either may leave (past 64 states: anything
   at all), settling no earlier than either and answering to the newer

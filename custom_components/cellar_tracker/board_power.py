@@ -320,6 +320,9 @@ class _Board:
     manual_last: float = -math.inf
     manual_wait: float = ACK_RESEND
     manual_done: bool = False
+    #: Sends numbered below this were superseded by a Manual send (their
+    #: blueprint runs stopped): still reserved, no longer awaited.
+    superseded_below: int = 0
     #: When a report last showed an action from outside this controller (an
     #: older paint blueprint, an automation) on a board it drives.
     outside_at: float | None = None
@@ -675,7 +678,10 @@ class BoardPower:
         st = self._boards.get(key)
         if st is None or not st.spec.legacy:
             return None
-        waiting = self._unconfirmed(st)
+        # A send superseded by Manual control will never be confirmed (its
+        # run stopped): what it may light stays reserved, but it is not
+        # waited for (Gustav's re-review of dbda525, P3).
+        waiting = [op for op in self._unconfirmed(st) if op.number >= st.superseded_below]
         since = [waiting[0].sent] if waiting else []
         if st.manual_since is not None:
             since.append(st.manual_since)
@@ -1220,6 +1226,7 @@ class BoardPower:
             # Numbered (never settled: Manual control keeps everything
             # reserved), so a blueprint run it supersedes stops calling.
             self._ops += 1
+            st.superseded_below = max(st.superseded_below, self._ops)
             st.manual_ops.add(self._ops)
             if len(st.manual_ops) > MANUAL_NUMBERS_KEPT:
                 st.manual_ops.discard(min(st.manual_ops))  # bounded

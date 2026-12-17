@@ -312,3 +312,42 @@ def test_unloading_takes_the_unconfirmed_issue_with_it():
     assert "rack_sends_unconfirmed" in issues(cellar.hass)
     cellar.unload()
     assert "rack_sends_unconfirmed" not in issues(cellar.hass)
+
+
+def test_a_send_superseded_by_manual_control_raises_nothing_once_manual_is_confirmed():
+    """Gustav's re-review of dbda525 (P3): Lights off goes unconfirmed, then
+    Manual control is sent and confirmed. Manual superseded the dark send's
+    run, so nothing waits any more and no Repairs issue is raised - while
+    everything stays reserved. A Manual send never confirmed is raised."""
+    from test_board_directory import issues
+
+    cellar = legacy_cellar()
+    settled(cellar, ALL2)
+    bright = cellar.link.ctrl.range(R2).high
+    cellar.hass.bus.events.clear()
+    ask(cellar, "." * 49)
+    cellar.ticks(1)
+    ask(cellar, "." * 49, manual=True)
+    (manual,) = [d for d in sends(cellar) if d["actions"][0]["action"] == "set_manual_control"]
+    assert cellar.link.ctrl.awaiting(R2) is not None, "Manual itself waits until confirmed"
+    confirm(cellar, manual)
+    assert cellar.link.ctrl.awaiting(R2) is None
+    cellar.ticks(3600)
+    assert "rack_sends_unconfirmed" not in issues(cellar.hass)
+    assert cellar.link.ctrl.range(R2).high == pytest.approx(bright), "all kept reserved"
+
+
+def test_an_unconfirmed_manual_control_is_raised_then_cleared():
+    from test_board_directory import issues
+
+    cellar = legacy_cellar()
+    settled(cellar, ALL2)
+    cellar.hass.bus.events.clear()
+    ask(cellar, "." * 49)
+    ask(cellar, "." * 49, manual=True)
+    cellar.ticks(61)
+    assert "rack_sends_unconfirmed" in issues(cellar.hass)
+    manual = [d for d in sends(cellar) if d["actions"][0]["action"] == "set_manual_control"]
+    confirm(cellar, manual[-1])
+    cellar.ticks(1)
+    assert "rack_sends_unconfirmed" not in issues(cellar.hass)
