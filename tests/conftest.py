@@ -1313,8 +1313,9 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
       data waits in this Store instance for Home Assistant's final write, and
       this instance's own async_load returns that pending data, not the file.
       Another instance for the same key reads the file.
-    * ``hass.storage_on_save`` - a callable(key) - runs after each save, so a
-      test can start the shutdown between two writes.
+    * ``hass.storage_on_save`` / ``hass.storage_on_load`` - a callable(key) -
+      run after each save / load, so a test can start the shutdown between
+      two writes or during a read.
 
     ``storage_load_error`` / ``storage_save_error`` still raise, for errors
     that do escape (an unsupported version on load, say).
@@ -1336,6 +1337,9 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         error = getattr(self.hass, "storage_load_error", None)
         if error is not None:
             raise error
+        hook = getattr(self.hass, "storage_on_load", None)
+        if hook is not None:
+            hook(self.key)
         if self._pending is not None:
             return _json.loads(_json.dumps(self._pending))  # as HA: pending first
         backend = _storage_backend(self.hass)

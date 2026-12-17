@@ -106,3 +106,19 @@ def test_the_final_write_state_writes_and_is_acknowledged():
     hass, store = make()
     hass.state = CoreState.final_write
     assert asyncio.run(store.save({"generation": 1, "v": 1})) is True
+
+
+def test_shutdown_starting_during_the_last_verification_read_is_not_acknowledged():
+    from homeassistant.core import CoreState
+
+    hass, store = make()
+    reads = []
+
+    def stop_on_mirror_read(key):
+        reads.append(key)
+        if key == "k_mirror":
+            hass.state = CoreState.stopping
+
+    hass.storage_on_load = stop_on_mirror_read
+    assert asyncio.run(store.save({"generation": 1, "v": 1})) is False
+    assert reads == ["k", "k_mirror"]

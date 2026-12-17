@@ -158,4 +158,6 @@ class VerifiedStore:
             except Exception:  # noqa: BLE001 - not durable, retried
                 _LOGGER.warning("Could not save %s; will retry", store.key)
                 return False
-        return True
+        # A stop that began during the last read: the contract is "never while
+        # stopping", whatever the reads showed.
+        return not self._stopping()
