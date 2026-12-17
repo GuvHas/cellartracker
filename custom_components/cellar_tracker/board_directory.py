@@ -548,8 +548,10 @@ def _reconcile(stored: dict[str, Known], seen: dict[str, Known]) -> dict[str, Kn
     """Stored records with what this run learned without them on top.
 
     A board seen this run keeps what it learned (name, capability, device)
-    and its placement if one was vouched for; otherwise its stored placement.
-    Stored boards not seen are kept: only forget_board removes a board.
+    and its placement if one was vouched for; otherwise its stored placement,
+    in doubt if either record is (a doubt seen this run - a reflash, say -
+    is not undone by a placement it never confirmed). Stored boards not seen
+    are kept: only forget_board removes a board.
     """
     out = dict(stored)
     for key, record in seen.items():
@@ -558,7 +560,11 @@ def _reconcile(stored: dict[str, Known], seen: dict[str, Known]) -> dict[str, Kn
             out[key] = record
         else:
             out[key] = replace(
-                old, name=record.name, capability=record.capability, device_id=record.device_id
+                old,
+                name=record.name,
+                capability=record.capability,
+                device_id=record.device_id,
+                suspect=old.suspect or record.suspect,
             )
     return out
 

@@ -22,12 +22,14 @@ from cellar_tracker.board_directory import (
     SIGNAL_BOARDS,
     STORAGE_KEY,
     UNPLACED_GRACE,
+    _reconcile,
     async_board_report_fresh,
     async_forget_board,
     async_setup_board_directory,
     directory,
 )
 from cellar_tracker.board_report import Report, format_report
+from cellar_tracker.board_topology import Known
 from cellar_tracker.const import DOMAIN
 from cellar_tracker.racks import Rack
 from conftest import _UNRUN, FakeBus
@@ -1006,3 +1008,103 @@ def test_a_half_written_change_undone_before_its_retry_is_still_written(hass):
     hass.data.clear()  # restart
     setup(hass, vouch=False)
     assert directory(hass).known[KEY["r2"]].location == "rack 2"
+
+
+# --- re-review of db3ca2a: a doubt across a storage recovery ------------------------
+
+
+def _known(key="k", **kw) -> Known:
+    return Known(key, "winerack1aled", "reporting", **kw)
+
+
+TRUSTED_1A = dict(
+    location="rack 1", first_row=0, row_count=7, rack_rows=14, cols=13, strand_ma=1300, din_column=1
+)
+
+
+def test_reconciling_keeps_a_doubt_seen_without_the_stored_records():
+    stored = {"k": _known(**TRUSTED_1A)}
+    seen = {"k": _known(suspect=True)}
+    out = _reconcile(stored, seen)["k"]
+    assert out.suspect, "the doubt this run saw survives"
+    assert out.strand_ma == 1300 and out.location == "rack 1", "placement kept, in doubt"
+
+
+def test_reconciling_keeps_a_stored_doubt_when_the_board_was_only_seen_offline():
+    stored = {"k": _known(**TRUSTED_1A, suspect=True)}
+    seen = {"k": _known()}
+    assert _reconcile(stored, seen)["k"].suspect
+
+
+def test_reconciling_lets_a_fresh_placement_supersede_the_stored_one():
+    stored = {"k": _known(**TRUSTED_1A, suspect=True)}
+    fresh = _known(**{**TRUSTED_1A, "strand_ma": 1500})
+    out = _reconcile(stored, {"k": fresh})["k"]
+    assert out == fresh, "vouched for during the outage: newer than the stored record"
+
+
+def report_1500(first=0) -> str:
+    return format_report(
+        Report("Rack 1", first, 7, 14, 13, 0x8FA21C04, 1, 0, 0, 0xB78AB558,
+               100, 100, (255, 140, 40), False, strand_ma=1500, din_column=1)
+    )  # fmt: skip
+
+
+def _outage_reflash_1a(hass):
+    """Stored: 1A at 1300 mA. Home Assistant restarts with the store
+    unreadable and 1A reflashed to 1500 mA."""
+    healthy(hass)
+    setup(hass)()
+    assert stored(hass)[KEY["1a"]]["strand_ma"] == 1300
+    hass.data.clear()
+    hass.storage_load_error = OSError("transient")
+    hass.states._states["sensor.winerack1aled_display_state"] = report_1500()
+    setup(hass, vouch=False)
+    assert not directory(hass).history_complete
+    assert directory(hass).known[KEY["1a"]].suspect
+
+
+def _recover(hass):
+    hass.storage_load_error = None
+    fire_timers(hass, 10)
+    assert directory(hass).history_complete
+
+
+def _unavailable(hass, name):
+    entity = f"sensor.winerack{name}led_display_state"
+    hass.states._states[entity] = "unavailable"
+    hass.bus.deliver("state_changed", {"entity_id": entity})
+    hass.settle()
+
+
+def test_a_reflash_seen_during_a_storage_outage_stays_in_doubt(hass):
+    """Gustav's sequence: unreadable store, 1A reflashed to 1500 mA and in
+    doubt, unavailable before its probe completes, the store readable again:
+    the stored 1300 mA must not come back trusted."""
+    _outage_reflash_1a(hass)
+    _unavailable(hass, "1a")
+    _recover(hass)
+    known = directory(hass).known[KEY["1a"]]
+    assert known.suspect and known.strand_ma == 1300
+    status = directory(hass).boards[KEY["1a"]]
+    assert status.suspect and status.status == "unavailable"
+    hass.settle()
+    assert stored(hass)[KEY["1a"]]["suspect"] is True, "persisted"
+    hass.data.clear()
+    setup(hass, vouch=False)
+    assert directory(hass).known[KEY["1a"]].suspect, "and still there after a reload"
+
+
+def test_a_fresh_confirmation_during_the_outage_supersedes_the_stored_limits(hass):
+    _outage_reflash_1a(hass)
+    vouch_all(hass)  # 1A's 1500 mA report vouched for while the store is unreadable
+    _recover(hass)
+    known = directory(hass).known[KEY["1a"]]
+    assert not known.suspect and known.strand_ma == 1500
+    hass.settle()
+    assert stored(hass)[KEY["1a"]]["strand_ma"] == 1500
+    assert not stored(hass)[KEY["1a"]].get("suspect")
+    hass.data.clear()
+    setup(hass, vouch=False)
+    assert directory(hass).known[KEY["1a"]].strand_ma == 1500
+    assert directory(hass).boards[KEY["1a"]].status == "reporting"

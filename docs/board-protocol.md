@@ -922,8 +922,12 @@ tests connect, so in Home Assistant no boot is established yet.
   that matches the old placement and limits: while it is set the board is
   reserved as rule 4 says and a `reporting` status shows as `unverified`.
   Only a report the freshness tracker vouches for after the doubt arose
-  clears it, and that report's limits are the ones trusted. A board that
-  only went offline is never marked: it keeps its range.
+  clears it, and that report's limits are the ones trusted. When stored
+  records that could not be read at start-up are read later, a board that
+  this run placed by no vouched report keeps its stored placement in doubt
+  if either the stored record or this run's is; one this run placed by a
+  vouched report keeps that. A board that only went offline is never
+  marked: it keeps its range.
 * **Reports.** Each Display state change of a board whose status is
   `reporting` or `unverified` goes to the controller, placed or not: boot
   freshness, then the session. A lost session puts the board at its maximum
