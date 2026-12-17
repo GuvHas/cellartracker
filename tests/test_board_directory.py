@@ -976,6 +976,51 @@ def test_a_mark_that_cannot_be_saved_is_not_acknowledged(hass):
     assert asyncio.run(directory_of(hass).mark_sequenced(KEY["1a"])) is False
 
 
+def test_a_mark_only_in_memory_does_not_count_as_numbered(hass):
+    """sequenced() answers from what both copies hold: a mark whose write
+    failed permits no number, however often it is asked again."""
+    healthy(hass)
+    setup(hass)
+    tracker = directory_of(hass)
+    hass.storage_write_fails = {STORAGE_KEY}
+    for _ in range(3):
+        assert asyncio.run(tracker.mark_sequenced(KEY["1a"])) is False
+        assert tracker.sequenced(KEY["1a"]) is False
+    hass.storage_write_fails = {MIRROR_KEY}  # one copy only: still not durable
+    assert asyncio.run(tracker.mark_sequenced(KEY["1a"])) is False
+    assert tracker.sequenced(KEY["1a"]) is False
+    hass.storage_write_fails = None
+    assert asyncio.run(tracker.mark_sequenced(KEY["1a"])) is True
+    assert tracker.sequenced(KEY["1a"]) is True
+
+
+def test_a_mark_made_durable_by_a_background_retry_counts(hass):
+    healthy(hass)
+    setup(hass)
+    tracker = directory_of(hass)
+    hass.storage_write_fails = True
+    assert asyncio.run(tracker.mark_sequenced(KEY["1a"])) is False
+    hass.storage_write_fails = None
+    fire_timers(hass)
+    assert not tracker.dirty
+    assert tracker.sequenced(KEY["1a"]) is True
+
+
+def test_the_keeper_numbers_nothing_until_the_directory_mark_is_durable(hass):
+    """The real directory and keeper together: repeated attempts and a board
+    reboot while the directory's storage fails give no number and no taint."""
+    from cellar_tracker.board_sequences import NUMBERING, UNAVAILABLE, async_setup_sequences
+
+    healthy(hass)
+    setup(hass)
+    keeper = asyncio.run(async_setup_sequences(hass, directory_of(hass)))
+    hass.storage_write_fails = {STORAGE_KEY, MIRROR_KEY}
+    for boot in (0x11111111, 0x11111111, 0x22222222):
+        assert asyncio.run(keeper.begin(KEY["1a"], boot, 0, 0)) == UNAVAILABLE
+    hass.storage_write_fails = None
+    assert asyncio.run(keeper.begin(KEY["1a"], 0x22222222, 0, 0)) == NUMBERING
+
+
 def test_the_directory_cannot_say_while_its_records_are_unread(hass):
     hass.storage_load_error = OSError("transient")
     healthy(hass)

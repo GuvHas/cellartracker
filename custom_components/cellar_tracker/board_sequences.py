@@ -20,16 +20,19 @@ numbering history cannot be trusted:
 
 Numbering resumes for that board only on a verified new boot, which refuses
 every command addressed to another boot. No user action can establish a
-bound instead. While the store cannot be read no number is given at all.
+bound instead. While the store cannot be read no number is given at all,
+and a read that fails withdraws every permission already given. A board is
+numbered only once the board directory's mark for it is durable.
 
-What this relies on (assumption A, 5.2): a command sent by a Home Assistant
-process cannot be taken by a board after that process has stopped - its API
-connection, and with it everything not yet delivered, is gone - so the c a
-board reports after Home Assistant restarted bounds everything from before.
+What this cannot do (5.2): a backup that restores both copies to an older
+state leaves no trace, and commands numbered after the backup and never
+taken may still be delivered, so numbers above the restored top may be
+handed out again. Board-enforced sessions (5.5, proposed) close that gap.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
@@ -79,6 +82,9 @@ class _Saved:
     blocks: dict[str, dict[str, int]] = field(default_factory=dict)
     tainted: dict[str, list[int]] = field(default_factory=dict)
     recovered: set[str] = field(default_factory=set)
+    #: Boards whose history is missing and whose boot was tainted for it:
+    #: the next boot established is a verified new boot.
+    awaiting: set[str] = field(default_factory=set)
 
 
 def _uint(value: Any, high: int = 2**32 - 1) -> bool:
@@ -91,6 +97,7 @@ def _parse(payload: dict[str, Any]) -> tuple[_Saved, bool]:
     blocks = payload.get("boards", {})
     tainted = payload.get("tainted", {})
     recovered = payload.get("recovered", [])
+    awaiting = payload.get("awaiting", [])
     if not isinstance(blocks, dict) or not isinstance(tainted, dict):
         return saved, False
     for key, block in blocks.items():
@@ -111,10 +118,11 @@ def _parse(payload: dict[str, Any]) -> tuple[_Saved, bool]:
             saved.tainted[key] = list(boots)
         else:
             whole = False
-    if isinstance(recovered, list) and all(isinstance(k, str) for k in recovered):
-        saved.recovered = set(recovered)
-    else:
-        whole = False
+    for name, keys in (("recovered", recovered), ("awaiting", awaiting)):
+        if isinstance(keys, list) and all(isinstance(k, str) for k in keys):
+            setattr(saved, name, set(keys))
+        else:
+            whole = False
     return saved, whole
 
 
@@ -133,7 +141,13 @@ class SequenceKeeper:
         self._allocator: SequenceAllocator | None = None
         self._tainted: dict[str, list[int]] = {}
         self._recovered: set[str] = set()
+        self._awaiting: set[str] = set()
         self._lost = False
+        #: Saves and reads one at a time: two interleaved writes could leave
+        #: an acknowledged payload in one copy only.
+        self._lock = asyncio.Lock()
+        #: Bumped by every reload: a begin() that awaited across one stops.
+        self._epoch = 0
         #: The boot each board is numbered on now (begin() said NUMBERING).
         self._numbering: dict[str, int] = {}
         #: Taints and recoveries not yet durable.
@@ -142,17 +156,37 @@ class SequenceKeeper:
     # --- loading ---------------------------------------------------------------
 
     async def reload(self) -> bool:
-        """Read the store; False while it cannot be read (no numbers then)."""
-        try:
-            loaded = await self._store.load(_parse)
-        except Unreadable as err:
-            _LOGGER.warning("Cannot read the rack boards' numbering (%s); no commands", err)
-            return False
+        """Read the store; False while it cannot be read (no numbers then).
+
+        Every permission to number is withdrawn first, so a read that fails
+        leaves none behind."""
+        self._epoch += 1
+        self._allocator = None
+        self._numbering.clear()
+        async with self._lock:
+            try:
+                loaded = await self._store.load(_parse)
+            except Unreadable as err:
+                _LOGGER.warning("Cannot read the rack boards' numbering (%s); no commands", err)
+                return False
+        self._epoch += 1
         self._generation = max(self._generation, loaded.generation)
         saved: _Saved = loaded.value or _Saved()
-        self._allocator = SequenceAllocator({} if loaded.lost else saved.blocks)
+        # Tainted boots are always kept: refusing more is never unsafe.
         self._tainted = {k: list(v) for k, v in saved.tainted.items()}
+        if not loaded.lost:
+            blocks = saved.blocks
+        elif loaded.reason == "earlier":
+            # A loss recorded by an earlier run, in a payload read whole: the
+            # boards recovered since have blocks as trustworthy as any other.
+            blocks = {k: v for k, v in saved.blocks.items() if k in saved.recovered}
+        else:
+            # Lost now: nothing the copies held about blocks or recoveries
+            # can be trusted, so every board starts over (5.2).
+            blocks, saved.recovered, saved.awaiting = {}, set(), set()
+        self._allocator = SequenceAllocator(blocks)
         self._recovered = set(saved.recovered)
+        self._awaiting = set(saved.awaiting)
         self._lost = loaded.lost
         if loaded.lost:
             _LOGGER.error(
@@ -181,8 +215,13 @@ class SequenceKeeper:
         allocator = self._allocator
         if allocator is None:
             return UNAVAILABLE
+        epoch = self._epoch
         tainted = self._tainted.setdefault(key, [])
         if boot in tainted:
+            if key not in self._awaiting:
+                self._awaiting.add(key)
+                self._dirty = True
+                self.hass.async_create_task(self.save())
             self._issue(key, True)
             return TAINTED
         block = allocator.saved_block(key)
@@ -193,13 +232,18 @@ class SequenceKeeper:
         elif pseq or lseq:
             return self._taint(key, boot, "numbered by a history that is gone")
         elif self._needs_new_boot(key, block):
-            if not tainted:
+            if key not in self._awaiting:
                 return self._taint(key, boot, "numbering history missing")
-            # A boot established after one was tainted: a verified new boot.
+            # A boot established after the one tainted for it: a verified
+            # new boot (it refuses everything addressed to another boot).
+            self._awaiting.discard(key)
             self._recovered.add(key)
             self._dirty = True
-        if not self._history.sequenced(key) and not await self._history.mark_sequenced(key):
+        # Only a mark both of the directory's copies hold permits numbers.
+        if self._history.sequenced(key) is not True and not await self._history.mark_sequenced(key):
             return UNAVAILABLE
+        if self._epoch != epoch or self._allocator is not allocator:
+            return UNAVAILABLE  # the store was read again meanwhile
         allocator.start(key, boot, pseq, lseq)
         self._numbering[key] = boot
         self._issue(key, False)
@@ -209,6 +253,9 @@ class SequenceKeeper:
         _LOGGER.warning("Rack board %s: boot %08x gets no commands (%s)", key, boot, why)
         boots = self._tainted.setdefault(key, [])
         boots.append(boot)
+        # Whatever the reason, the board's next boot is a new one, which
+        # refuses everything addressed to this one.
+        self._awaiting.add(key)
         del boots[:-TAINTED_KEPT]
         self._dirty = True
         self._issue(key, True)
@@ -257,6 +304,10 @@ class SequenceKeeper:
 
     async def save(self) -> bool:
         """Write pending blocks and taints; True once both copies hold them."""
+        async with self._lock:
+            return await self._save()
+
+    async def _save(self) -> bool:
         allocator = self._allocator
         if allocator is None:
             return False
@@ -271,6 +322,7 @@ class SequenceKeeper:
             "boards": blocks,
             "tainted": {k: list(v) for k, v in self._tainted.items() if v},
             "recovered": sorted(self._recovered),
+            "awaiting": sorted(self._awaiting),
         }
         dirty_before = self._dirty
         self._dirty = False

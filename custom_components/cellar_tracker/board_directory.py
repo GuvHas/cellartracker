@@ -205,6 +205,12 @@ class _Persistence:
         self.handed_over: dict[str, Known] | None = None
         self.handed_over_history = UNREADABLE
         self.handed_over_reason = ""
+        #: Boards whose ``sequenced`` mark a copy was read with, or both
+        #: copies were verified to hold: only these may be numbered.
+        self.marked: set[str] = set()
+
+    def read(self, records: dict[str, Known]) -> None:
+        self.marked |= {key for key, record in records.items() if record.sequenced}
 
 
 class BoardDirectory:
@@ -355,6 +361,7 @@ class BoardDirectory:
                 self.load_later()
                 return
             records, history, durable, reason = _judge(loaded)
+            self._persistence.read(records)
             self._known = _reconcile(records, self._known)
             self._history, self._durable, self._lost_reason = history, durable, reason
         _LOGGER.info("Read what is known about the rack boards again")
@@ -423,6 +430,7 @@ class BoardDirectory:
             if not await persistence.store.save(payload):
                 return False
             self._durable = snapshot
+            persistence.read(snapshot[0])
             self._retry_in = SAVE_RETRY
             if self._closed and persistence.handed_over == snapshot[0]:
                 # Only the state handed over itself: an older snapshot that
@@ -433,11 +441,15 @@ class BoardDirectory:
     # --- numbering history (board_sequences) ------------------------------------
 
     def sequenced(self, key: str) -> bool | None:
-        """Was this board ever numbered? None while the records are not whole."""
+        """Is this board's mark durable? None while the records are not whole.
+
+        Only what a copy was read with or both copies were verified to hold
+        counts: a mark still in memory (its write failed) permits nothing,
+        and no number went out without a durable mark, so it is also the
+        answer to "was this board ever numbered?"."""
         if not self.history_complete:
             return None
-        record = self._known.get(key)
-        return record.sequenced if record is not None else False
+        return key in self._persistence.marked
 
     async def mark_sequenced(self, key: str) -> bool:
         """Record durably that ``key`` is being numbered; True once both copies
@@ -450,11 +462,7 @@ class BoardDirectory:
         if not record.sequenced:
             self._known[key] = replace(record, sequenced=True)
             self.refresh()
-        return (
-            await self.write()
-            and self._durable is not None
-            and (self._durable[0].get(key, record).sequenced)
-        )
+        return await self.write() and key in self._persistence.marked
 
     async def forget(self, key: str) -> bool:
         """Forget a missing board; raises if that cannot be made durable."""
@@ -605,6 +613,7 @@ async def async_setup_board_directory(
                 known, history = handed or {}, UNREADABLE
         else:
             records, history, durable, reason = _judge(loaded)
+            persistence.read(records)
             if handed is not None and handed_history != UNREADABLE:
                 known = handed
                 if handed_history == LOST:

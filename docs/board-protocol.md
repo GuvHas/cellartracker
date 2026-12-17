@@ -287,18 +287,39 @@ out. The payload holds each board's block (boot, top per channel), the
 tainted boots per board (the last 16), the boards recovered after a loss,
 and the `lost` flag.
 
-**Assumption A.** A command sent by a Home Assistant process cannot be taken
-by a board after that process has stopped: commands reach a board over the
-ESPHome API connection of the process that sends them, and when the process
-stops the connection goes, with everything not yet delivered. So the c of a
-report that answers a probe sent by the current run bounds every number any
-earlier run may have sent and the board may still take. Everything below
-uses c from such a report only (5.1: an established boot).
+**No assumption about stopped processes.** An earlier draft assumed that a
+command sent by a Home Assistant process cannot reach a board once that
+process has stopped. That is not guaranteed (a TCP connection does not
+promise to discard what it has buffered, ESPHome accepts several API
+connections, and nothing on the board ties a command to the process that
+sent it), so nothing here relies on it. What the rules below guarantee
+without it:
+
+* every number above what a board reports was saved before it was handed
+  out, so a restart **with intact storage** never hands it out again, and
+  a number a board took is never handed out again for that boot;
+* a store that is missing, damaged, corrupt or rolled back **below what the
+  board took** is detected, and the boot gets no number again (tainted).
+
+What they cannot guarantee: a backup that puts **both** copies back to an
+older state, when the board took nothing above the restored top, leaves no
+trace. Numbers handed out after the backup and never taken are handed out
+again, and a delayed command carrying one could be taken under the new
+meaning. Only the board can tell one Home Assistant run from another; 5.5
+proposes board-enforced sessions for that. Until they exist this gap is
+documented by a strict expected-failure test
+(`test_a_rollback_the_board_cannot_show_reuses_no_number`) and by the
+randomized runs, which check that only such numbers are ever reused.
 
 **Evidence that a board was numbered, kept apart from the allocator.**
 Before its first number, the board directory records `sequenced: true` for
 the board (8.4) and that write is read back from both of its copies; if it
-cannot be, `begin` answers *unavailable* and nothing is numbered. The flag
+cannot be, `begin` answers *unavailable* and nothing is numbered. The
+directory answers "numbered" only for a mark a copy was read with or both
+copies were verified to hold, never for one still in memory: a mark whose
+write failed permits nothing, however often `begin` is repeated, and a board
+that reboots meanwhile is not tainted for it (no number went out), it
+waits too. The flag
 is never cleared by reconciliation, a relocation, a legacy reflash or the
 board going missing (only `forget_board` removes the record). If the
 directory's own records are not whole it answers "cannot say", which counts
@@ -309,21 +330,21 @@ loss can erase it.
 
 | Case | Answer |
 |---|---|
-| the allocator store cannot be read | *unavailable*: no numbers until it can (read retried) |
+| the allocator store cannot be read | *unavailable*: no numbers until it can (read retried). A read that fails later withdraws every permission given before it |
 | the boot is tainted | *tainted* |
 | the store holds this boot, and c is above its saved top in either channel | **tainted**: the store was rolled back (a backup restored) under numbers the board took |
 | the store holds this boot, c at or below the top | *numbering*, resuming at max(top, c) + 1 (numbers c + 1 .. top doubted, as above) |
 | the store does not hold this boot and c is above 0 | **tainted**: this boot was numbered by a history that is gone |
-| c is 0, the store holds nothing for the board, and the directory says it was numbered (or cannot say) | **tainted** unless the board already has a tainted boot, in which case this is a verified new boot: *numbering* from 1, and the board is recovered |
+| c is 0, the store holds nothing for the board, and the directory says it was numbered (or cannot say) | **tainted** unless a boot of the board was tainted since the store was last lost (the board is *awaiting* a new boot), in which case this is a verified new boot: *numbering* from 1, and the board is recovered |
 | the allocator store is lost and the board is not yet recovered | **tainted**, the same way: its first boot after the loss, whatever it reports |
-| otherwise (a new board, or a new boot of a known one) | *numbering* from c + 1 |
+| otherwise (a new board, or a new boot of a known one) | *numbering* from c + 1, once the directory's mark is durable; *unavailable* until then |
 
 Backup rollback, for example: the backup holds boot B with top 64, and
 after it numbers ran into a second block (top 128) that the backup lacks.
 If the board took 70, the restored store is caught (c 70 above 64): tainted.
-If it took only 40, numbering resumes at 65: numbers 65-128 were sent by a
-process that has stopped and never taken, so by assumption A none can
-arrive; reusing them is safe.
+If it took only 40, nothing shows the rollback and numbering resumes at 65:
+numbers 65-128 were handed out after the backup and never taken, and are
+handed out again. This is the gap above; 5.5 closes it.
 
 **A tainted boot** gets no sequenced command ever again; probes carry no
 number and continue. The board is unknown at its maximum (8.2) and cannot
@@ -336,7 +357,13 @@ boot. Taints are saved with the store; if they are lost too, the rules
 above taint the next boot again.
 
 **A lost allocator store** (a copy reported corrupt with nothing valid left,
-or a damaged copy) keeps `lost: true` from then on. Which boards were
+or a damaged copy) keeps `lost: true` from then on. The loss and the
+recoveries since are told apart: when the loss is **detected**, every block,
+recovery and awaiting mark is dropped (none can be trusted; tainted boots
+are kept, refusing more is never unsafe). When a later run reads a whole
+payload that **records** an earlier loss, the boards recovered since keep
+their blocks like any other board: a recovered boot resumes above its saved
+top after a restart and never gets a number twice. Which boards were
 numbered is part of what was lost, so every board's first boot after the
 detection is tainted, including a board added later: it costs a board added
 after a loss one restart. There is no other upper bound in protocol v1: the
@@ -373,6 +400,135 @@ no more sequenced commands in that channel: the integration raises a Repairs
 issue asking for the board to be restarted, and keeps it reserved at its
 maximum. (At one command a second, 68 years.) The report counter restarts the
 board instead of wrapping (section 2).
+
+### 5.5 Proposal for review: board-enforced sessions (not implemented)
+
+**Status: proposed, for review before any firmware change.** Nothing in
+this section is built yet; sections 2, 4 and 6 describe the boards as they
+are on the branch.
+
+**Goal.** A board takes a sequenced command only if it belongs to the Home
+Assistant run the board is serving now. Commands from any earlier run are
+refused by the board itself, whatever the integration's storage holds,
+restored backups included, and however late they arrive.
+
+**On the board**, per boot: `session` (0-4294967295, 0 at boot: none) and
+`session_nonce`.
+
+New action `open_v2(boot, nonce)`, `nonce` 1-2147483647:
+
+* another boot, or a nonce out of range: refused (`refused` + 1), published;
+* otherwise `session` + 1, `session_nonce` = nonce, and both channels' last
+  accepted numbers go back to 0 (numbering is per session, from 1). The
+  picture, levels, locator, hold, breathing phase and Manual control do not
+  change: opening a session draws nothing. Published.
+* **Every open makes a new session**, the same nonce again included. There
+  is no idempotent open: an open that arrives late must never bring an
+  older session back.
+* A board whose `session` is at 4294967295 restarts instead (as the report
+  counter does, section 2).
+
+`paint_v2`, `locate_v2`, `levels_v2` and `manual_v2` gain `session` (a
+decimal string). A command is taken only if its boot is this boot **and**
+its session is the current one (at least 1); then section 4.2 applies per
+channel. Anything else is refused (`refused` + 1) and published. `probe_v2`
+is unchanged and needs no session. Legacy actions (section 7) are unchanged;
+the `legacy` count stays per boot.
+
+The report gains a 12th field, `e<session>.<session_nonce>` (`e0.0` until
+the first open):
+
+```
+v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e3.1849302211
+```
+
+The longest report grows from 163 to 186 bytes, still within 192. No 0.0.48
+board has shipped, so the protocol stays `v1`.
+
+**In the integration:**
+
+1. Once a boot is established (5.1), the integration opens a session:
+   `open_v2(boot, nonce)` with a fresh random nonce (from the system's
+   random source, never derived from anything stored). Unanswered, it is
+   repeated like a challenge (every 5 s, three times, then a back-off with
+   a fresh nonce).
+2. It **owns** session `e` once a report from the established boot, newer
+   than any seen, shows `e<e>.<its nonce>`. Its own repeated opens may
+   create several sessions with its nonce: the highest one it has seen is
+   its own.
+3. Until it owns a session the board is at its maximum (8.2) and gets no
+   sequenced command.
+4. Numbers are per session, from 1, **kept in memory only**. Nothing about
+   numbering is stored.
+5. A newer report showing another session means its session is gone. That
+   report is the board's account of everything taken before the change,
+   and every command of the lost session not in it will be refused. The
+   outstanding commands of the lost session are dropped and the board goes
+   to its maximum until a session is owned again; reconciliation (phase 5)
+   then repaints.
+6. After a Home Assistant restart the new run opens a new session. Until the
+   board takes that open, commands of the old run may still be taken; the
+   first report of the new session is published after the open, so it
+   already shows them.
+
+**Why it holds.**
+
+* A session number is only learned from a report published after the open
+  that made it, and the integration sends under `e` only after seeing its
+  own nonce with `e`.
+* A run that has stopped learned only sessions made before it stopped. The
+  current run's open makes a session above all of them (the counter only
+  rises within a boot; a new boot refuses everything sent to the old one).
+  So once the board has taken the current run's open, no command of an
+  earlier run can match, however late it arrives.
+* A late open, from an old run or from our own repeats, makes a newer
+  session that nobody holds commands for. It costs the current run its
+  session (seen, reopened) and can never revive an old one.
+* A nonce that happens to repeat is harmless: the worst case is that we
+  claim a session a stray open made, for which no other command exists. The
+  nonce only tells two live Home Assistant instances apart.
+* Backup rollback: nothing about sessions or numbers is stored, so a
+  restored backup has nothing to bring back.
+* A board that reboots is at session 0 and refuses every sequenced command
+  until it is opened.
+
+**Why the board chooses the session number.** If Home Assistant chose a
+random session token and the board accepted commands carrying the token of
+the last open, a late `open_v2` from an old run would make the old token
+current again and its late commands would be taken. A counter the board
+raises on every open cannot go back.
+
+**Costs.**
+
+* One more round trip after each boot is established and after each Home
+  Assistant restart, during which the board stays at its maximum.
+* Two live Home Assistant instances on one board (a test instance, say)
+  would keep taking the session from each other. That is safe, but neither
+  confirms anything; a Repairs issue (`board_session_contested_<board>`)
+  would name it after repeated losses.
+* Firmware: one action, one global pair, the session check in `take_v2`,
+  and the report field. Reference model, C++ scenario runner and vectors
+  gain sessions (late opens, repeated nonces, restarts mid-command).
+* Section 6 is unchanged within a session. A command lost with its session
+  is not retried; reconciliation sends a new one under the new session.
+
+**What happens to checkpoint 1.** With sessions, no number can be reused
+across runs, so the allocator store, the taint rules and the directory's
+`sequenced` mark carry no safety. Two choices:
+
+* **A. Remove them** (recommended): numbers live in memory per session.
+  Storage failures and lost or restored backups never block commands, and
+  `board_numbering_lost` goes away. The board directory keeps its
+  VerifiedStore for placement and topology.
+* **B. Keep them as defense in depth**: a second barrier, at the cost of
+  everything they cost now (commands wait on storage, boards need a
+  restart after a loss).
+
+**Alternatives considered.** Folding the open into `probe_v2` would save
+one round trip, but probes are idempotent by design (5.1) and opens must
+not be; keeping them apart leaves the approved 5.1 as it is. A stored
+session id chosen by the integration fails under backup rollback, for the
+same reason the allocator does.
 
 ## 6. Retries (requirement 3)
 

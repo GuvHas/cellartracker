@@ -1334,6 +1334,7 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         return value is True or (isinstance(value, set | frozenset) and self.key in value)
 
     async def async_load(self):
+        await asyncio.sleep(0)  # a real load yields: concurrent callers interleave
         error = getattr(self.hass, "storage_load_error", None)
         if error is not None:
             raise error
@@ -1364,6 +1365,7 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         return _json.loads(_json.dumps(stored))
 
     async def async_save(self, data):
+        await asyncio.sleep(0)  # a real save yields: concurrent callers interleave
         error = getattr(self.hass, "storage_save_error", None)
         if error is not None:
             raise error
