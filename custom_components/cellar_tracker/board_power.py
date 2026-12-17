@@ -816,13 +816,10 @@ class BoardPower:
                 remaining = o.command.seconds - (now - o.sent_at)
             found = retry_command(o.command, st.last_p, st.last_l, remaining, owned[1])
             again = found if isinstance(found, (Paint, Locate, SetLevels, Manual)) else None
-            if (
-                again is not None
-                and contested
-                and self._destination(st.spec.key, again).high > self.range(st.spec.key).low + 1e-9
-            ):
-                # Contested: only decreases go, a retry too. It stays
-                # outstanding (reserved) and goes once the contest is over.
+            if again is not None and not self._retry_admitted(st.spec.key, again, contested):
+                # A retry is a new decision: admitted like any command (only
+                # decreases while contested or over budget). It stays
+                # outstanding (reserved) and goes once it is admitted.
                 continue
             o.retried = True
             if again is not None:
@@ -845,6 +842,10 @@ class BoardPower:
                 if newest_l:
                     st.sent_levels = None
         return out
+
+    def _retry_admitted(self, key: str, command: Sequenced, contested: bool) -> bool:
+        ranges = {name: self.range(name) for name in self._boards}
+        return self._admit(key, command, ranges, contested)
 
     def _send(
         self,

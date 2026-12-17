@@ -590,9 +590,14 @@ the commands sent in that session that no report has covered.
   fits (all standing current + the other boards' highs + max(old high, new
   high) within budget), or if it is a provable decrease (destination high
   at most the current low). While any board is contested only decreases go,
-  on every board, retries included: a retry that would not be a decrease
-  waits, its command still outstanding and reserved, and goes once the
-  contest is over. Each board gets at most one new command per step, and the
+  on every board. A retry is a new decision and is admitted the same way:
+  while contested, or while the reservations leave no room for it (over
+  budget after an outside action, say), a retry that would not be a
+  decrease waits, its command still outstanding and reserved, and goes once
+  it is admitted. A command decided before the controller knew of an
+  outside action may still land after it; what it decides once it knows is
+  only what fits or a provable decrease. The test model checks each such
+  decision on its own, against what the board actually draws. Each board gets at most one new command per step, and the
   ranges are updated before the next board is decided, so 1A, 1B and rack 2
   never spend the same room twice.
 * **Dark.** A change that is refused goes through an all-dark replace paint
@@ -734,7 +739,7 @@ fresh report places it again or the option is put back.
 |---|---|---|
 | reporting | valid report whose placement is the trusted one | trusted rows |
 | legacy | rule 2 says older than 0.0.48 | none: its rack settles as 0.0.47 |
-| unverified | valid report placing it elsewhere, not vouched for | trusted rows, unknown |
+| unverified | valid report placing it elsewhere, not vouched for; or its trusted placement while a doubt stands (8.5) | trusted rows, unknown |
 | unavailable | reporting, but no entity, no state, `unavailable` or `unknown` | trusted rows, unknown |
 | disabled | the device or the Display state entity is disabled | trusted rows, unknown |
 | ambiguous | more than one entity matches | trusted rows, unknown |
@@ -901,7 +906,8 @@ tests connect, so in Home Assistant no boot is established yet.
   comes back.
 * **Trust.** A placed board is costed from its reports only while its
   status is `reporting` (its report matches the trusted placement and
-  limits). Offline (unavailable, disabled, missing) it keeps its range.
+  limits) and nothing has put its hardware in doubt. Offline (unavailable,
+  disabled, missing) it keeps its range.
   Invalid, ambiguous, unknown location, wrong dimensions or unverified, it
   leaves the controller at once (an invalid report within that same state
   change) and is reserved as rule 4 says; its boot and session are
@@ -909,6 +915,15 @@ tests connect, so in Home Assistant no boot is established yet.
   bring it back - with its new limits trusted only then. A limit that
   reaches the controller below a strand's standing current anyway is
   costed as the standing current: no reservation is ever negative.
+* **Doubt.** Once a board has been invalid, ambiguous, at an unknown
+  location, of the wrong dimensions or unverified, its record is marked
+  `suspect` (stored with the placement). The mark outlives the board going
+  unavailable, disabled or missing, a reload or restart, and a delayed report
+  that matches the old placement and limits: while it is set the board is
+  reserved as rule 4 says and a `reporting` status shows as `unverified`.
+  Only a report the freshness tracker vouches for after the doubt arose
+  clears it, and that report's limits are the ones trusted. A board that
+  only went offline is never marked: it keeps its range.
 * **Reports.** Each Display state change of a board whose status is
   `reporting` or `unverified` goes to the controller, placed or not: boot
   freshness, then the session. A lost session puts the board at its maximum

@@ -20,6 +20,7 @@ and the controller says so (``delivery`` confirmed).
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 import re
@@ -191,6 +192,7 @@ class Message:
     board: str
     payload: object
     run: int
+    sent_at: float = 0.0
 
 
 @dataclass
@@ -222,20 +224,29 @@ class World:
     external_a: float = 0.0
     external_peak_at_action: float = 0.0
     pending_draw: dict[str, float] = field(default_factory=dict)
-    # A board changed from outside: what the controller reserved for it (mA,
-    # illumination) when the action landed - what it admitted others against.
-    pending_reserved: dict[str, float] = field(default_factory=dict)
+    # A board changed from outside: the same board without the outside
+    # actions (every other command still lands on it), and what it drew
+    # under Manual control - the world the controller admitted against.
+    shadow: dict[str, BoardModel] = field(default_factory=dict)
+    shadow_frozen: dict[str, tuple] = field(default_factory=dict)
+    # When the controller first had the report of each changed board: a
+    # command decided before then may still land and raise it.
+    known_at: dict[str, float] = field(default_factory=dict)
     # How often the no-rise-while-over-budget recovery check ran.
     recovery_checks: int = 0
     # The highest total any outside action caused (never reset).
     outside_peak: float = 0.0
+    # How many of the controller's decisions were checked while it knew the
+    # racks were over budget.
+    admission_checks: int = 0
     # Commands the network drops on purpose: (board, command type name).
     blocked: set[tuple[str, str]] = field(default_factory=set)
     _asked: str = ""
     resync: set[str] = field(default_factory=set)
     legacy_pending: dict[str, tuple[int, int]] = field(default_factory=dict)
     # Legacy actions from outside the controller (an automation).
-    outside: set[int] = field(default_factory=set)
+    # Kept, not their ids: a freed action's id can come back on a new command.
+    outside: list[object] = field(default_factory=list)
     specs: list[BoardSpec] = field(default_factory=lambda: list(SPECS))
     # What the boards' firmware actually has (strand limits): the controller's
     # specs may know less (unknown limit: full white) - never more.
@@ -381,7 +392,9 @@ class World:
             due = min(due, self.now + 1.9)
             self.fifo[board] = due
             self.order += 1
-            self.queue.append(Message(due, self.order, to_board, board, payload, self.run))
+            self.queue.append(
+                Message(due, self.order, to_board, board, payload, self.run, self.now)
+            )
             return
         if not self.online[board] or self.rng.random() < self.faults.loss:
             self.events["lost"] += 1
@@ -393,7 +406,9 @@ class World:
             return
         delay = self.rng.uniform(0.0, self.faults.max_delay)
         self.order += 1
-        self.queue.append(Message(self.now + delay, self.order, to_board, board, payload, self.run))
+        self.queue.append(
+            Message(self.now + delay, self.order, to_board, board, payload, self.run, self.now)
+        )
 
     def _publish(self, key: str) -> None:
         board = self.boards[key]
@@ -414,10 +429,15 @@ class World:
         if not self.online[key]:
             return
         board = self.boards[key]
-        before = self._drawn(board)
-        was_manual = board.manual
-        verdict = board.accept(message.payload)
-        if id(message.payload) in self.outside:
+        outside = any(message.payload is action for action in self.outside)
+        if outside and key not in self.shadow:
+            self.shadow[key] = copy.deepcopy(board)
+            if key in self.frozen:
+                self.shadow_frozen[key] = self.frozen[key]
+        elif not outside and key in self.shadow:
+            self._accept(self.shadow[key], self.shadow_frozen, key, message.payload)
+        verdict = self._accept(board, self.frozen, key, message.payload)
+        if outside:
             # Outside the controller: contained only once it has seen it.
             self.legacy_pending[key] = (board.boot, board.counter)
             drawn = sum(self.actual(k)[1] for k in self.boards)
@@ -425,13 +445,26 @@ class World:
             self.external_peak_at_action = max(self.external_peak_at_action, total)
             self.outside_peak = max(self.outside_peak, total)
             self.pending_draw[key] = self.actual(key)[1]  # a new starting point
-            self.pending_reserved.setdefault(key, self.ctrl.range(key).high * 1000)
+        elif key in self.legacy_pending and message.sent_at < self.known_at.get(key, math.inf):
+            # Decided before the controller knew of the outside action: it
+            # may land now and raise the board.
+            self.pending_draw[key] = self.actual(key)[1]
         self.verdicts[(type(message.payload).__name__, verdict.value)] += 1
-        if board.manual and not was_manual:
-            self.frozen[key] = before
-        if not board.manual:
-            self.frozen.pop(key, None)
         self._publish(key)
+
+    def _accept(
+        self, board: BoardModel, frozen: dict[str, tuple], key: str, command: object
+    ) -> Verdict:
+        """``board`` takes ``command``; under Manual control its strands keep
+        what they drew when it began."""
+        before = self._drawn(board)
+        was_manual = board.manual
+        verdict = board.accept(command)
+        if board.manual and not was_manual:
+            frozen[key] = before
+        if not board.manual:
+            frozen.pop(key, None)
+        return verdict
 
     def advance(self, seconds: float) -> None:
         """Let time pass in small steps: deliveries, holds, the controller."""
@@ -459,7 +492,10 @@ class World:
                 self._deliver(message)
                 self.check("deliver")
             self.push_wants()
+            over = self._overrun_known()
             for key, command in self.ctrl.step(self.now):
+                if over:
+                    self._check_admission(key, command)
                 self.events[type(command).__name__] += 1
                 self._send(True, key, command)
             self.check("step")
@@ -484,7 +520,7 @@ class World:
         self.boards[key].reboot(self._boot())
         self.frozen.pop(key, None)
         self.legacy_pending.pop(key, None)
-        self.pending_reserved.pop(key, None)
+        self._forget_outside(key)
         if self.spec[key].legacy and self.online[key]:
             # Home Assistant saw it drop off and come back.
             self.ctrl.online(key, False, self.now)
@@ -510,7 +546,7 @@ class World:
         rack = RACKS[self.boards[key].location]
         grid = "".join(self.rng.choice("RUPAN.W") for _ in range(rack.cells))
         action = Legacy("light_rack", grid=grid)
-        self.outside.add(id(action))
+        self.outside.append(action)
         self._send(True, key, action)
 
     # -- the invariants
@@ -542,6 +578,46 @@ class World:
         seen = self.ctrl.reports.current(key)
         return seen is not None and seen.boot != self.boards[key].boot
 
+    def _overrun_known(self) -> bool:
+        """The racks are over budget because of an outside action, and the
+        controller has every changed board's report."""
+        if not self.legacy_pending or any(self._unreported(k) for k in self.legacy_pending):
+            return False
+        total = (standing_a() + self.external_a) * 1000
+        total += sum(self.actual(k)[1] for k in self.boards)
+        return total > self.budget * 1000 + EPS
+
+    def _after(self, key: str, command: object) -> float | None:
+        """The most ``key`` would draw with ``command`` landing on what it
+        shows now (the firmware's own verdict on it); None if it would go on
+        drawing exactly what it does."""
+        board = copy.deepcopy(self.boards[key])
+        board.accept(command)
+        if board.manual or self._drawn(board) == self._drawn(self.boards[key]):
+            return None  # the strands keep what they show
+        grid, locator, levels = self._drawn(board)
+        located = None if locator is None else (locator[0], locator[1])
+        return firmware_draw(self.fw[key], grid, located, levels)[1]
+
+    def _check_admission(self, key: str, command: object) -> None:
+        """Admission checked on its own, not through the accounting: once the
+        controller knows of the overrun, what it decides to send - a new
+        command or a retry - either leaves the board drawing what it does or
+        takes it to no more than the least it draws now (a breathing locator
+        at its floor). Commands decided earlier may still land."""
+        if isinstance(command, (Probe, Open)):
+            return
+        self.admission_checks += 1
+        least = self.actual(key)[0]
+        after = self._after(key, command)
+        assert after is None or after <= least + EPS, (
+            "admitted",
+            key,
+            type(command).__name__,
+            after,
+            least,
+        )
+
     def check(self, where: str) -> None:
         total = standing_a() * 1000 + self.external_a * 1000
         for key in self.boards:
@@ -559,35 +635,53 @@ class World:
             # picture and levels confirmed above it.
             if not self._unreported(key) and self.ctrl.delivery(key) in ("pending", "confirmed"):
                 del self.legacy_pending[key]
-                self.pending_reserved.pop(key, None)
+                self._forget_outside(key)
+            elif not self._unreported(key):
+                self.known_at.setdefault(key, self.now)
         if self.legacy_pending:
             # An outside action may have taken the racks over budget before
             # the controller could know. Two things hold until it has
-            # reconciled the board. Everything else, with the changed boards
-            # counted at what the controller reserved for them when the
-            # action landed, stays within budget: the controller admitted
-            # the others against that (a command in flight may still land),
-            # and once it knows it only lets through what fits with them at
-            # their maximum. And while over budget a changed board never
-            # draws more than it did at the previous check - recovery only
-            # takes it down.
+            # reconciled the board. The world without the outside actions -
+            # each changed board counted at what its shadow (the same board,
+            # every other command landed on it) draws, if that is less -
+            # stays within budget: commands in flight may still land on
+            # either. And while over budget a changed board never draws more
+            # than it did at the previous check, except where a command
+            # decided before the controller knew lands (recovery only takes
+            # it down). What the controller decides once it knows is checked
+            # on its own (_check_admission).
             others = total - sum(
-                self.actual(key)[1] - min(self.actual(key)[1], self.pending_reserved[key])
+                self.actual(key)[1] - min(self.actual(key)[1], self._shadow_ma(key))
                 for key in self.legacy_pending
             )
             assert others <= budget, (where, total, others)
             for key in self.legacy_pending:
                 most = self.actual(key)[1]
                 before = self.pending_draw.get(key)
-                if total > budget and before is not None:
+                if total > budget and before is not None and where != "tick":
+                    # (On a tick only the board's own clock moved: a hold
+                    # running out shows what was painted under it.)
                     self.recovery_checks += 1
                     assert most <= before + EPS, (where, key, most, before)
                 self.pending_draw[key] = most
             return
         self.external_peak_at_action = 0.0
         self.pending_draw.clear()
-        self.pending_reserved.clear()
+        for key in list(self.shadow):
+            self._forget_outside(key)
         assert total <= budget, (where, total)
+
+    def _forget_outside(self, key: str) -> None:
+        self.shadow.pop(key, None)
+        self.shadow_frozen.pop(key, None)
+        self.known_at.pop(key, None)
+
+    def _shadow_ma(self, key: str) -> float:
+        """The most ``key`` would draw had no outside action landed on it."""
+        shadow = self.shadow[key]
+        grid, locator, levels = self.shadow_frozen.get(key, self._drawn(shadow))
+        located = None if locator is None else (locator[0], locator[1])
+        return firmware_draw(self.fw[key], grid, located, levels)[1]
 
     # -- random requests
 
@@ -1315,7 +1409,7 @@ def test_an_outside_light_rack_over_budget_only_falls_until_reconciled():
     world.advance(90)
     world.reached()
     action = Legacy("light_rack", grid="W" * RACK1.cells)
-    world.outside.add(id(action))
+    world.outside.append(action)
     world._send(True, "1A", action)
     world.advance(0.0)
     world.check("sent")
@@ -1326,6 +1420,136 @@ def test_an_outside_light_rack_over_budget_only_falls_until_reconciled():
     world.reached()
     total = standing_a() * 1000 + sum(world.actual(k)[1] for k in world.boards)
     assert total <= BUDGET_A * 1000 + EPS
+
+
+# --- admission after an overrun is known (Gustav, 2026-12-17 15:26Z) ---------------
+
+
+ROW_H = "." * 91 + "W" * 13 + "." * 78  # rack 1: one white row on 1B
+
+
+def overrun_world(seed: int) -> World:
+    """Rack 1 dark, rack 2 full ambient at 100 %, settled."""
+    world = World(random.Random(seed))
+    world.asks["Rack 1"].update(grid="." * RACK1.cells, brightness=100)
+    world.asks["Rack 2"].update(grid="W" * RACK2.cells, brightness=100)
+    world.advance(90)
+    world.reached()
+    return world
+
+
+def overrun_1a(world: World) -> None:
+    """An outside light_rack paints 1A full ambient (about 14.87 A in all),
+    and the controller's own commands to 1A are lost from now on: the
+    overrun lasts until the network lets them through."""
+    action = Legacy("light_rack", grid="W" * RACK1.cells)
+    world.outside.append(action)
+    world._send(True, "1A", action)
+    for name in ("Paint", "SetLevels", "Locate", "Manual"):
+        world.blocked.add(("1A", name))
+
+
+def total_ma(world: World) -> float:
+    return standing_a() * 1000 + sum(world.actual(k)[1] for k in world.boards)
+
+
+def hold_paint(world: World, key: str, until: float) -> Message:
+    """The paint on its way to ``key`` lands only at ``until``."""
+    (message,) = [
+        m for m in world.queue if m.to_board and m.board == key and isinstance(m.payload, Paint)
+    ]
+    message.due = until
+    return message
+
+
+def test_a_command_admitted_before_the_overrun_may_land_after_it():
+    """1B's brighter picture is admitted while 1A is dark and is still on
+    its way when the outside action lands and the controller hears of it:
+    it may land then. The controller's own decisions after that are checked
+    on their own: only what provably lowers a board's draw goes."""
+    world = overrun_world(47)
+    world.asks["Rack 1"]["grid"] = ROW_H
+    world.advance(0.0)
+    held = hold_paint(world, "1B", world.now + 4.0)
+    world.advance(1.0)
+    overrun_1a(world)
+    world.advance(1.0)
+    assert not world._unreported("1A"), "the controller has 1A's report"
+    assert total_ma(world) > BUDGET_A * 1000
+    assert world.actual("1B")[1] == 0.0
+    world.advance(2.5)
+    assert held not in world.queue
+    assert world.actual("1B")[1] > 0.0, "the earlier admitted increase landed"
+    assert total_ma(world) > BUDGET_A * 1000, "while the racks were over budget"
+    assert world.admission_checks > 0
+    world.blocked.clear()
+    world.advance(60)
+    world.reached()
+
+
+def test_no_retry_of_an_increase_while_the_overrun_is_known():
+    """The same paint lost on its way: its retry is a new decision and only
+    goes once the budget allows it."""
+    world = overrun_world(47)
+    world.asks["Rack 1"]["grid"] = ROW_H
+    world.advance(0.0)
+    held = hold_paint(world, "1B", world.now + 1000.0)
+    world.advance(1.0)
+    overrun_1a(world)
+    world.advance(30)  # the retry is due at 5 s
+    assert total_ma(world) > BUDGET_A * 1000
+    assert world.actual("1B")[1] == 0.0, "no brighter retry while over budget"
+    assert world.admission_checks > 0
+    world.queue.remove(held)
+    world.blocked.clear()
+    world.advance(60)
+    world.reached()
+
+
+def test_the_oracle_catches_an_increase_admitted_after_the_overrun_is_known():
+    """Admission broken on purpose once the controller knows: the brighter
+    1B picture it then lets through must fail the independent check, even
+    though everything else is accounted for."""
+    world = overrun_world(47)
+    overrun_1a(world)
+    world.advance(2.0)
+    assert not world._unreported("1A")
+    assert total_ma(world) > BUDGET_A * 1000
+    world.ctrl._admit_range = lambda *args, **kwargs: True  # type: ignore[method-assign]
+    world.asks["Rack 1"]["grid"] = ROW_H
+    with pytest.raises(AssertionError, match="admitted"):
+        world.advance(1.0)
+
+
+def overrun_run(seed: int) -> World:
+    """Random requests on a lossy, slow network under a 5 A budget, with
+    outside full-white paints on two boards now and then."""
+    world = World(random.Random(seed), Faults(loss=0.05, max_delay=2.0), budget=5.0)
+    world.advance(30)
+    for _ in range(60):
+        world.random_ask()
+        world.random_fault()
+        if world.rng.random() < 0.2:
+            for key in world.rng.sample(sorted(world.boards), 2):
+                rack = RACKS[world.boards[key].location]
+                for action in (
+                    Legacy("set_levels", levels=Levels(100, 100, AMBIENT)),
+                    Legacy("light_rack", grid="W" * rack.cells),
+                ):
+                    world.outside.append(action)
+                    world._send(True, key, action)
+        world.advance(world.rng.choice([0.1, 0.5, 2.0, 6.0, 16.0]))
+    world.settle()
+    world.reached()
+    return world
+
+
+def test_random_overruns_are_followed_only_by_decreases():
+    """Every decision the controller takes while it knows of an overrun is
+    checked on its own (the controller often repaints a changed board before
+    its report arrives, so not every run has one: the runs together must)."""
+    checks = [overrun_run(900 + seed).admission_checks for seed in range(6)]
+    assert sum(checks) >= 10, checks
 
 
 # --- unknown and obsolete hardware knowledge (Gustav, 2026-12-17 13:13Z) ---------
