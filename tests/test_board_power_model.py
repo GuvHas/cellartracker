@@ -222,6 +222,10 @@ class World:
     external_a: float = 0.0
     external_peak_at_action: float = 0.0
     pending_draw: dict[str, float] = field(default_factory=dict)
+    # How often the no-rise-while-over-budget recovery check ran.
+    recovery_checks: int = 0
+    # The highest total any outside action caused (never reset).
+    outside_peak: float = 0.0
     # Commands the network drops on purpose: (board, command type name).
     blocked: set[tuple[str, str]] = field(default_factory=set)
     _asked: str = ""
@@ -407,6 +411,7 @@ class World:
             drawn = sum(self.actual(k)[1] for k in self.boards)
             total = (standing_a() + self.external_a) * 1000 + drawn
             self.external_peak_at_action = max(self.external_peak_at_action, total)
+            self.outside_peak = max(self.outside_peak, total)
             self.pending_draw[key] = self.actual(key)[1]  # a new starting point
         self.verdicts[(type(message.payload).__name__, verdict.value)] += 1
         if board.manual and not was_manual:
@@ -554,6 +559,7 @@ class World:
                 most = self.actual(key)[1]
                 before = self.pending_draw.get(key)
                 if total > budget and before is not None:
+                    self.recovery_checks += 1
                     assert most <= before + EPS, (where, key, most, before)
                 self.pending_draw[key] = most
             return
@@ -1270,5 +1276,29 @@ def test_rack2_locator_on_a_six_led_bin_within_budget():
     world.reached()
     least, most = world.actual("R2")
     assert most == pytest.approx(6 * 20.0 * 3)  # 360 mA: six white LEDs
+    total = standing_a() * 1000 + sum(world.actual(k)[1] for k in world.boards)
+    assert total <= BUDGET_A * 1000 + EPS
+
+
+def test_an_outside_light_rack_over_budget_only_falls_until_reconciled():
+    """Gustav, 2026-12-17: rack 1 dark, rack 2 full ambient at 100 %, then an
+    outside legacy light_rack paints 1A full ambient: about 14.87 A before
+    the controller knows. While over budget 1A may only fall, and once it is
+    reconciled the racks are back within budget and converge."""
+    world = World(random.Random(43))
+    world.asks["Rack 1"].update(grid="." * RACK1.cells, brightness=100)
+    world.asks["Rack 2"].update(grid="W" * RACK2.cells, brightness=100)
+    world.advance(90)
+    world.reached()
+    action = Legacy("light_rack", grid="W" * RACK1.cells)
+    world.outside.add(id(action))
+    world._send(True, "1A", action)
+    world.advance(0.0)
+    world.check("sent")
+    world.advance(5)
+    assert world.outside_peak / 1000 == pytest.approx(14.868, abs=0.01)
+    world.advance(120)
+    assert world.recovery_checks >= 3  # Gustav counted 6
+    world.reached()
     total = standing_a() * 1000 + sum(world.actual(k)[1] for k in world.boards)
     assert total <= BUDGET_A * 1000 + EPS
