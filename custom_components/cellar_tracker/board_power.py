@@ -89,6 +89,10 @@ ACK_RESEND_MAX = 60.0
 #: Manual control's latest unconfirmed send numbers kept: a confirmation of
 #: any of them counts (its run made every call).
 MANUAL_NUMBERS_KEPT = 8
+#: An older board's schedule keeps at most this many ops (the oldest two are
+#: merged) and a merged op at most this many states (then: anything).
+SCHEDULE_OPS_KEPT = 32
+SCHEDULE_STATES_KEPT = 64
 #: An older board's state from before this run: costed at its maximum.
 UNKNOWN = "?"
 #: Pictures this run can cost from a fingerprint, newest kept.
@@ -243,6 +247,20 @@ class _Out:
     command: Sequenced
     sent_at: float
     retried: bool = False
+
+
+def _merged(older: _Op, newer: _Op) -> _Op:
+    """Two ops as one, losing no state either may leave (Gustav's re-review
+    of 62c7916, P3: a schedule that is never confirmed must not grow without
+    bound). It settles no earlier than either, is awaited since the older
+    was sent, a hold ends no earlier than either's (0: never), and answers to
+    the newer number - a late confirmation of the older one settles nothing.
+    Past SCHEDULE_STATES_KEPT states it is anything at all (UNKNOWN)."""
+    states = tuple(dict.fromkeys((*older.states, *newer.states)))
+    if len(states) > SCHEDULE_STATES_KEPT:
+        states = ((UNKNOWN, None, newer.states[-1][2]),)
+    hold = 0.0 if 0.0 in (older.hold, newer.hold) else max(older.hold, newer.hold)
+    return _Op(newer.number, max(older.at, newer.at), states, min(older.sent, newer.sent), hold)
 
 
 @dataclass(frozen=True)
@@ -613,6 +631,8 @@ class BoardPower:
     def _schedule_op(self, st: _Board, states: Iterable[tuple[str, Any, Levels]], at: float) -> int:
         self._ops += 1
         st.schedule.append(_Op(self._ops, at, tuple(dict.fromkeys(states)), self._now))
+        while len(st.schedule) > SCHEDULE_OPS_KEPT:
+            st.schedule[:2] = [_merged(st.schedule[0], st.schedule[1])]
         return self._ops
 
     def dispatched(self, key: str, op: int, at: float) -> None:

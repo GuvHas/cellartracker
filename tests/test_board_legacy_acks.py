@@ -399,3 +399,43 @@ def test_a_change_within_every_rows_least_is_admitted_whatever_the_budget():
     confirm_all(c, sent, t)
     c.want("Rack 1", Want("." * 182, None, WHITE25))
     assert [a.grid for _, a in c.step(t + 3.0)] == ["." * 182]
+
+
+# --- a schedule never confirmed stays bounded (re-review of 62c7916, P3) --------
+
+
+def test_a_schedule_never_confirmed_stays_bounded_and_loses_no_state():
+    """No automation for days: a resend a minute, the picture and levels
+    changing now and then. The schedule stays bounded, and what is reserved
+    never falls below any state ever sent (each still possible: nothing was
+    confirmed)."""
+    import random
+
+    from cellar_tracker.board_power import SCHEDULE_OPS_KEPT
+
+    rng = random.Random(7)
+    c = ctrl()
+    t = settle_on(c, ONE_ROW, 0.0)
+    worst = c.range(SPEC.key).high
+    pictures = [DARK, ONE_ROW, TWO_ROWS, ALL, "R" * 49, "." * 21 + "W" * 28]
+    for minute in range(600):  # ten hours
+        if minute % 7 == 0:
+            grid = rng.choice(pictures)
+            level = rng.choice([1, 10, 50, 100])
+            c.want("Rack 2", Want(grid, None, Levels(level, 100, WHITE)))
+        for quarter in range(4):
+            c.step(t + minute * 60 + quarter * 15)
+        lone = BoardPower([SPEC], 14.0)
+        sent = c._boards[SPEC.key].schedule[-1].states
+        lone_st = lone._boards[SPEC.key]
+        worst = max(worst, lone._schedule_range(lone_st, list(sent)).high)
+        assert len(c._boards[SPEC.key].schedule) <= SCHEDULE_OPS_KEPT
+        assert c.range(SPEC.key).high >= worst - 1e-9, minute
+    assert c.awaiting(SPEC.key) is not None
+    # Once a send is confirmed, it settles as ever.
+    c.want("Rack 2", Want(DARK, None, FULL))
+    now = t + 600 * 60
+    for k in range(400):
+        for action in legacy(c.step(now + k * 0.5)):
+            c.dispatched(SPEC.key, action.op, now + k * 0.5)
+    assert c.range(SPEC.key).high == pytest.approx(0.0)
