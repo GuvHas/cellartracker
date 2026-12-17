@@ -459,21 +459,25 @@ def test_two_responsive_controllers_trade_a_board_a_few_times_an_hour_at_most():
     a, c = SessionTracker(), SessionTracker()
     for t in (a, c):
         t.established("rack2", report(b), 0.0)
-    changes, last_owner, now, both_contested = 0, None, 0.0, False
+    # Every successful open counts, as it happens: sampling who owns the
+    # board once a second would miss two takeovers within one second.
+    opens, now, both_contested = 0, 0.0, False
     while now < 3600:
         for t in (a, c):
             for boot, nonce in t.opens_due("rack2", now):
                 b.accept(Open(boot, nonce))
                 for watcher in (a, c):
-                    watcher.observe("rack2", report(b), now)
-        owner = "a" if a.owned("rack2") else "c" if c.owned("rack2") else None
-        if owner and owner != last_owner:
-            changes, last_owner = changes + 1, owner
-        assert not (a.owned("rack2") and c.owned("rack2"))
+                    if watcher.observe("rack2", report(b), now) == "owned":
+                        opens += 1
+                assert not (a.owned("rack2") and c.owned("rack2"))
         both_contested |= a.contested("rack2", now) and c.contested("rack2", now)
         now += 1
     assert both_contested
-    assert changes <= 12, f"{changes} takeovers in an hour"
+    # The first acquisition and quick trades within the first seconds (until
+    # three foreign sessions make the board contested), then takeovers after
+    # the back-off, 60 s doubling to 15 minutes. Deterministic, so exact (an
+    # independent timing simulation of the review counted 15 too).
+    assert opens == 15, f"{opens} successful opens in an hour"
     # The waits reached the cap: a holder keeps the board 15 minutes, and its
     # own contest clears after 10 of them (the rule), the other's does not.
     assert 900 in (a._contest_delay.get("rack2"), c._contest_delay.get("rack2"))
