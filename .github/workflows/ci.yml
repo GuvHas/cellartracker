@@ -159,7 +159,9 @@ jobs:
       - run: mypy
 
       # With the real Home Assistant core at hand: how it classifies the
-      # integration's dispatcher target, and on which thread it runs it.
+      # integration's dispatcher target, and on which thread it runs it. The
+      # integration's own requirement (the cellartracker client) first.
+      - run: pip install cellartracker==1.1.1
       - run: python -I tests/real_ha/check_event_loop_targets.py
 
   hassfest:
