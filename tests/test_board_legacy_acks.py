@@ -439,3 +439,71 @@ def test_a_schedule_never_confirmed_stays_bounded_and_loses_no_state():
         for action in legacy(c.step(now + k * 0.5)):
             c.dispatched(SPEC.key, action.op, now + k * 0.5)
     assert c.range(SPEC.key).high == pytest.approx(0.0)
+
+
+# --- Manual control supersedes an unconfirmed send (re-review of 7d0895e) -------
+
+
+@pytest.mark.parametrize("interval", [0, 1, 2, 3])
+def test_lights_off_leaving_manual_goes_at_once_even_after_an_unconfirmed_dark(interval):
+    """Gustav's reproduction: a dark send never confirmed (sent, retried),
+    Manual control during one of its 10/20/40/60 s waits, then Lights off.
+    Manual superseded the dark send's blueprint run, so a new numbered dark
+    send goes at once; everything stays reserved until it settles."""
+    c = ctrl()
+    t = settle_on(c, ALL, 0.0)
+    c.want("Rack 2", Want(DARK, None, FULL))
+    (first,) = legacy(c.step(t))
+    sends = [t, *resend_times(c, t, t + 10 + 20 + 40 + 1)]
+    assert len(sends) == 4
+    at = sends[interval] + 1.0
+    c.want("Rack 2", Want(DARK, None, FULL, manual=True))
+    ((_, manual),) = manual_sends(c, at, at + 0.5)
+    c.dispatched(SPEC.key, manual.op, at + 0.5)
+    high = c.range(SPEC.key).high
+    c.want("Rack 2", Want(DARK, None, FULL))
+    (dark,) = legacy(c.step(at + 1.0))
+    assert dark.grid == DARK and dark.op > manual.op
+    c.step(at + 5.0)
+    assert c.range(SPEC.key).high == pytest.approx(high), "kept until confirmed"
+    c.dispatched(SPEC.key, dark.op, at + 6.0)
+    c.step(at + 8.5)
+    assert c.range(SPEC.key).high == pytest.approx(0.0)
+
+
+def test_a_picture_leaving_manual_does_not_wait_for_a_superseded_send():
+    c = ctrl()
+    t = settle_on(c, ALL, 0.0)
+    c.want("Rack 2", Want(ONE_ROW, None, FULL))
+    legacy(c.step(t))  # never confirmed
+    c.want("Rack 2", Want(ONE_ROW, None, FULL, manual=True))
+    ((at, manual),) = manual_sends(c, t + 1.0, t + 1.5)
+    c.dispatched(SPEC.key, manual.op, at)
+    c.want("Rack 2", Want(TWO_ROWS, None, FULL))
+    (paint,) = legacy(c.step(t + 2.0))
+    assert paint.grid == TWO_ROWS
+
+
+def test_a_confirmation_from_before_a_reconnect_does_not_confirm_manual_after_it():
+    """Gustav's reproduction: Manual sent (its confirmation delayed), the
+    board drops off and comes back (perhaps restarted: Manual lost). Manual
+    goes again at once; the delayed confirmation of the earlier number says
+    nothing about this connection, so the new send is still awaited and
+    retried. Nothing reserved is released."""
+    c = ctrl()
+    t = settle_on(c, ALL, 0.0)
+    c.want("Rack 2", Want(ALL, None, FULL, manual=True))
+    ((_, before),) = manual_sends(c, t, t + 0.5)
+    c.online(SPEC.key, False, t + 1.0)
+    c.online(SPEC.key, True, t + 2.0)
+    ((again_at, again),) = manual_sends(c, t + 2.0, t + 2.5)
+    assert again.op != before.op
+    high = c.range(SPEC.key).high
+    c.dispatched(SPEC.key, before.op, t + 12.0)  # from before the reconnect
+    assert c.awaiting(SPEC.key) is not None
+    retries = manual_sends(c, t + 12.5, t + 40)
+    assert retries, "sent again: the reconnect's send was never confirmed"
+    assert retries[0][0] == pytest.approx(again_at + 10, abs=0.6)
+    assert c.range(SPEC.key).high == pytest.approx(high)
+    c.dispatched(SPEC.key, retries[-1][1].op, t + 40)
+    assert c.awaiting(SPEC.key) is None

@@ -453,8 +453,15 @@ class BoardPower:
             # what it was last sent again, as 0.0.47's recovery paint did;
             # anything sent before may be what it shows until that settles.
             st.schedule_sent = None
-            # A restart ends Manual control: it is delivered again.
+            # A restart ends Manual control: it is delivered again, at once,
+            # and no confirmation of a send from before the reconnect counts
+            # for it (Gustav's re-review of 7d0895e, P2). What is reserved
+            # stays as it is.
             st.manual_done = False
+            st.manual_ops.clear()
+            st.manual_since = None
+            st.manual_last = -math.inf
+            st.manual_wait = ACK_RESEND
             if st.schedule:
                 # It may show anything sent before, or have restarted dark:
                 # one op, so the resend that follows settles over all of it.
@@ -1158,6 +1165,14 @@ class BoardPower:
         dark = "." * st.spec.rack.cells
         if want.manual:
             pass  # Manual control is delivered on its own schedule, below
+        elif pending and st.schedule_sent is not None and st.schedule_sent[2]:
+            # Manual control was sent after the unconfirmed send: its number
+            # replaced the send's on the grid sensor, so the blueprint run
+            # making it has stopped and will never confirm it. Leaving Manual
+            # (Lights off or any picture) goes now, with a new number;
+            # everything sent stays reserved until it settles (Gustav's
+            # re-review of 7d0895e, P2).
+            st.schedule_sent = None
         elif (
             pending
             and want.locator is None

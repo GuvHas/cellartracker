@@ -978,6 +978,13 @@ Gustav approved the direct calls and the mapping on 2026-12-17 (17:50Z,
 17:51Z). The older-rack sends and their confirmations below are for his
 review.
 
+**Event loop.** Every dispatcher target, bus listener, event filter and
+timer the integration registers is a coroutine function or marked
+`@callback`: Home Assistant runs any other plain function as an executor job
+on a worker thread. The test stubs refuse any other registration, and CI
+checks the `SIGNAL_BOARD_LINK` listener against the real Home Assistant core
+(`tests/real_ha/check_event_loop_targets.py`).
+
 **Setup order.** Who owns the racks is settled before anything is worked
 out or shown (Gustav's re-review of 62c7916, P1): lighting settings, the
 board directory (its store read), the board link, then `rack_power` (the
@@ -1074,8 +1081,15 @@ controller's alone:
   of any of its latest eight numbers says a run reached every board (a
   run that called 1A and failed on 1B confirms nothing). Its confirmation
   releases nothing: while it may hold, everything sent stays reserved. It
-  counts as waiting for `rack_sends_unconfirmed`; a reconnect delivers it
-  again; going back to Automatic drops it (the picture sent ends it).
+  counts as waiting for `rack_sends_unconfirmed`; going back to Automatic
+  drops it (the picture sent ends it). A reconnect delivers it again at
+  once, and no confirmation of a Manual send from before the reconnect
+  counts for it (Gustav's re-review of 7d0895e).
+- A send sent before Manual control is superseded by it (its blueprint run
+  stopped and will never confirm it): leaving Manual - Lights off or any
+  picture - goes at once with a new number instead of waiting for that
+  send's retry, even when the superseded send was itself dark. Everything
+  sent stays reserved until the new send has settled.
 - An unconfirmed schedule stays bounded: past 32 operations the two oldest
   become one, with every state either may leave (past 64 states: anything
   at all), settling no earlier than either and answering to the newer
