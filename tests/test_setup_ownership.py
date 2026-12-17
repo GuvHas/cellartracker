@@ -319,3 +319,35 @@ def test_a_confirmation_that_releases_power_updates_the_estimate(home):
     assert estimate(home)["amps"] == told[-1]["amps"]
     assert told[-1]["amps"] < before, "released once confirmed and settled"
     assert estimate(home)["uncertain_racks"] == ["Rack 1", "Rack 2"], "never confirmed: older"
+
+
+# --- every target runs on the event loop (re-review of 7d0895e, P1) -------------
+
+
+def test_every_dispatcher_target_listener_and_timer_runs_on_the_event_loop(home):
+    """Home Assistant runs a plain (undecorated, synchronous) function as an
+    executor job. Every target the integration registers - dispatcher
+    signals, bus listeners and filters, timers - is a callback or a
+    coroutine function. (The stubs check each registration as it happens;
+    this walks what a running installation holds.)"""
+    import inspect as _inspect
+
+    home.older_boards_up()
+    home.boards_up()
+    home.setup()
+    home.hass.bus.deliver("device_registry_updated", {"action": "create"})
+    home.hass.run_tasks()
+    targets = [t for ts in home.hass.data.get("_dispatcher", {}).values() for t in ts]
+    targets += [listener for _, listener in home.hass.bus.listeners]
+    targets += [action for _, action, cancelled in home.hass.later if not cancelled]
+    from cellar_tracker.const import SIGNAL_BOARD_LINK
+
+    board_link_targets = home.hass.data["_dispatcher"][SIGNAL_BOARD_LINK]
+    assert board_link_targets, "rack_power follows the link"
+    for target in board_link_targets:
+        assert getattr(target, "_hass_callback", False), target
+    for target in targets:
+        func = getattr(target, "__func__", target)
+        if not (getattr(func, "__module__", "") or "").startswith("cellar_tracker"):
+            continue
+        assert _inspect.iscoroutinefunction(func) or getattr(func, "_hass_callback", False), func

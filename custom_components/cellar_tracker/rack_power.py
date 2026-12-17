@@ -729,7 +729,14 @@ def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[]
     add_listener = getattr(coordinator, "async_add_listener", None)
     if callable(add_listener):
         remove_listener = add_listener(lambda: rebalance(hass))
-    remove_link = async_dispatcher_connect(hass, SIGNAL_BOARD_LINK, lambda: _ownership(hass))
+
+    @callback
+    def _on_board_link() -> None:
+        # On the event loop (a plain function would be an executor job:
+        # Gustav's re-review of 7d0895e, P1).
+        _ownership(hass)
+
+    remove_link = async_dispatcher_connect(hass, SIGNAL_BOARD_LINK, _on_board_link)
     state.drivers = _drivers(hass, coordinator)
     rebalance(hass)
 

@@ -542,12 +542,32 @@ _module("homeassistant.data_entry_flow", section=section)
 _module("homeassistant.helpers.typing", ConfigType=dict)
 
 
+def require_loop_job(target, what):
+    """Home Assistant runs a dispatcher target, bus listener, event filter
+    or timer action on the event loop only if it is a coroutine function or
+    marked @callback; any other plain function becomes an executor job (a
+    worker thread). The integration's own targets must never be that
+    (Gustav's re-review of 7d0895e, P1: checked against Core 2026.8.0)."""
+    import inspect as _inspect
+
+    func = getattr(target, "__func__", target)
+    module = getattr(func, "__module__", "") or ""
+    if not module.startswith("cellar_tracker"):
+        return
+    if _inspect.iscoroutinefunction(func) or getattr(func, "_hass_callback", False):
+        return
+    raise AssertionError(
+        f"{what} {func!r} would run in Home Assistant's executor: mark it @callback"
+    )
+
+
 def _async_call_later(hass, delay, action):
     """Stub of helpers.event.async_call_later.
 
     Nothing runs by itself: the call is recorded on ``hass.later`` as
     ``[delay, action, cancelled]``, and a test fires it when it wants to.
     """
+    require_loop_job(action, "timer action")
     timer = [delay, action, False]
     hass.later.append(timer)
 
@@ -562,6 +582,7 @@ _module("homeassistant.helpers.event", async_call_later=_async_call_later)
 
 def _async_dispatcher_connect(hass, signal, target):
     """Stub of helpers.dispatcher.async_dispatcher_connect, kept in hass.data."""
+    require_loop_job(target, "dispatcher target")
     targets = hass.data.setdefault("_dispatcher", {}).setdefault(signal, [])
     targets.append(target)
     return lambda: targets.remove(target)
@@ -1152,7 +1173,9 @@ class FakeBus:
         self.events.append((event_type, dict(event_data or {})))
 
     def async_listen(self, event_type, listener, event_filter=None):
+        require_loop_job(listener, "event listener")
         if event_filter is not None:
+            require_loop_job(event_filter, "event filter")
             inner = listener
 
             def listener(event, _inner=inner, _filter=event_filter):
