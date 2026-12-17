@@ -643,3 +643,85 @@ def test_a_reflash_with_other_geometry_or_feed_is_reserved_conservatively(change
     assert directory(cellar.hass).boards[key].status == "unverified"
     assert reserved_ma(ctrl) >= held
     assert reserved_ma(ctrl) >= others_ma(ctrl, KEY["1a"], KEY["1b"]) + 7 * 40 * 61 - 1e-6
+
+
+# --- hardware doubt survives availability changes (Gustav, 15:26Z) ----------
+
+LARGEST = 14 * 74 * 61  # every row of rack 1 at full white
+
+
+def doubted(cellar, key, others) -> bool:
+    ctrl = cellar.link.ctrl
+    return (
+        key not in ctrl.board_keys()
+        and reserved_ma(ctrl) >= others_ma(ctrl, *others) + LARGEST - 1e-6
+    )
+
+
+def reflashed_1a():
+    cellar = Cellar()
+    cellar.owned_all()
+    reflash(cellar, "1a", replace(SPEC_1A, strand_ma=1500.0))
+    assert directory(cellar.hass).boards[KEY["1a"]].status == "unverified"
+    return cellar
+
+
+OTHERS_1A = (KEY["1b"], KEY["r2"])
+
+
+@pytest.mark.parametrize("how", ["unavailable", "disabled", "missing", "reload"])
+def test_hardware_doubt_survives_the_board_going_offline(how):
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    cellar = reflashed_1a()
+    if how in ("unavailable", "reload"):
+        cellar.set_state("1a", "unavailable")
+    elif how == "disabled":
+        er.async_get(cellar.hass).entities[
+            "sensor.winerack1aled_display_state"
+        ].disabled_by = "user"
+        cellar.hass.bus.deliver("entity_registry_updated", {"action": "update"})
+        cellar.hass.settle()
+    else:
+        dr.async_get(cellar.hass).remove("dev_1a")
+        cellar.hass.bus.deliver("device_registry_updated", {"action": "remove"})
+        cellar.hass.settle()
+    if how == "reload":
+        cellar.reload()
+    assert doubted(cellar, KEY["1a"], OTHERS_1A), "no new evidence: no release"
+
+
+def test_hardware_doubt_survives_a_delayed_report_of_the_old_configuration():
+    cellar = reflashed_1a()
+    old = model(SPEC_1A, BOOTS["1a"])  # the 1300 mA boot, a late report of it
+    old.counter = 50
+    old._publish()
+    cellar.set_state("1a", old.reports[-1])
+    assert directory(cellar.hass).boards[KEY["1a"]].status == "unverified"
+    assert doubted(cellar, KEY["1a"], OTHERS_1A)
+
+
+def test_fresh_confirmation_of_the_new_configuration_releases_the_doubt():
+    cellar = reflashed_1a()
+    cellar.set_state("1a", "unavailable")
+    cellar.publish("1a")  # back, still the 1500 mA boot
+    assert doubted(cellar, KEY["1a"], OTHERS_1A)
+    cellar.ticks(20)  # probed and answered: fresh
+    ctrl = cellar.link.ctrl
+    assert directory(cellar.hass).boards[KEY["1a"]].status == "reporting"
+    assert ctrl.spec(KEY["1a"]).strand_ma == 1500.0
+    assert reserved_ma(ctrl) < others_ma(ctrl, *OTHERS_1A) + LARGEST
+
+
+def test_an_ordinary_offline_board_keeps_its_reservation_without_doubt():
+    cellar = Cellar()
+    cellar.owned_all()
+    ctrl = cellar.link.ctrl
+    held = ctrl.range(KEY["1a"])
+    cellar.set_state("1a", "unavailable")
+    cellar.reload()
+    ctrl = cellar.link.ctrl
+    assert KEY["1a"] in ctrl.board_keys() and ctrl.spec(KEY["1a"]).strand_ma == 1300.0
+    assert ctrl.delivery(KEY["1a"]) == "offline"
+    assert held.high <= ctrl.range(KEY["1a"]).high

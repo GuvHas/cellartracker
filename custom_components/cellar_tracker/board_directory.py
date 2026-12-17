@@ -141,7 +141,7 @@ def directory_tracker(hass: HomeAssistant) -> BoardDirectory | None:
 
 _OPTIONAL_INT = ("first_row", "row_count", "rack_rows", "cols", "strand_ma", "din_column")
 _OPTIONAL_STR = ("location", "device_id")
-_FIELDS = {"key", "name", "capability", *_OPTIONAL_INT, *_OPTIONAL_STR}
+_FIELDS = {"key", "name", "capability", "suspect", *_OPTIONAL_INT, *_OPTIONAL_STR}
 
 
 def _record(key: Any, value: Any) -> Known | None:
@@ -159,6 +159,8 @@ def _record(key: Any, value: Any) -> Known | None:
         ):
             return None
     if any(value.get(n) is not None and not isinstance(value[n], str) for n in _OPTIONAL_STR):
+        return None
+    if not isinstance(value.get("suspect", False), bool):
         return None
     placement = [value.get(n) for n in ("location", *_OPTIONAL_INT[:4])]
     if any(v is None for v in placement) and any(v is not None for v in placement):
@@ -243,6 +245,8 @@ class BoardDirectory:
         self._load_retry_in = SAVE_RETRY
         self._cancel_load: Callable[[], None] | None = None
         self._fresh: dict[str, Report] = {}
+        #: Boards vouched for since the last classification (clears a doubt).
+        self._confirmed: set[str] = set()
         self.result = Directory()
         self._watched: set[str] = set()
         self.entities: dict[str, str] = {}
@@ -304,10 +308,12 @@ class BoardDirectory:
             self._known,
             shapes,
             self._fresh,
+            confirmed=frozenset(self._confirmed),
             grace_over=self._grace_over,
             history_complete=self.history_complete,
         )
         self._known = dict(self.result.known)
+        self._confirmed.clear()
         self._fresh = {k: v for k, v in self._fresh.items() if k in self._known}
         self._apply_issues()
         self._save_soon()
@@ -326,6 +332,7 @@ class BoardDirectory:
     def vouch(self, key: str, report: Report) -> None:
         """The freshness tracker established this report as the board's newest."""
         self._fresh[key] = report
+        self._confirmed.add(key)
         self.refresh()
 
     @callback

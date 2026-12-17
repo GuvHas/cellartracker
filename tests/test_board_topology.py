@@ -32,6 +32,7 @@ call ``classify_as_seen`` with exactly what the tracker has established.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 
 import pytest
 
@@ -392,7 +393,9 @@ def test_a_delayed_report_claiming_another_rack_keeps_the_trusted_placement():
     d = classify_as_seen(boards, first.known, RACKS, fresh)
     assert d.boards["r2"].status == "unverified"
     assert d.boards["r2"].location == "rack 2"
-    assert d.known["r2"] == first.known["r2"], "storage keeps the trusted placement"
+    assert d.known["r2"] == replace(first.known["r2"], suspect=True), (
+        "storage keeps the trusted placement, in doubt"
+    )
     assert d.racks["rack 1"].mode == "confirmed", "no overlap from an unproven report"
     assert d.racks["rack 2"].mode == "unknown", "never legacy"
     assert "rack_rows_overlap_rack_1" not in d.issues
@@ -416,7 +419,7 @@ def test_a_wrong_dimensions_report_naming_another_rack_keeps_the_original():
         "14 x 12",
         "14 x 13",
     )
-    assert d.known["r2"] == first.known["r2"]
+    assert d.known["r2"] == replace(first.known["r2"], suspect=True)
 
 
 def test_a_relocation_commits_once_the_tracker_vouches_for_it():
@@ -440,7 +443,7 @@ def test_a_fresh_report_the_racks_option_rejects_moves_nothing():
     odd = report(location="Rack 9")
     boards = [board("1a", A), board("1b", B), board("r2", odd)]
     d = classify_as_seen(boards, first.known, RACKS, vouched(boards))
-    assert d.known["r2"] == first.known["r2"]
+    assert d.known["r2"] == replace(first.known["r2"], suspect=True)
     assert d.boards["r2"].status == "unknown_location"
 
 
@@ -510,7 +513,9 @@ def test_a_placement_the_racks_option_no_longer_accepts_is_unplaced(racks, stale
     assert (d.boards[stale].location, d.boards[stale].rows) == (None, frozenset())
     assert not d.topology_complete
     assert "legacy" not in {r.mode for r in d.racks.values()}
-    assert d.known[stale] == first.known[stale], "history kept for diagnostics"
+    assert replace(d.known[stale], suspect=False) == first.known[stale], (
+        "history kept for diagnostics"
+    )
 
 
 @pytest.mark.parametrize(("racks", "stale"), STALE_CASES)

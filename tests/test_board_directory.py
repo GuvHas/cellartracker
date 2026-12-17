@@ -558,7 +558,9 @@ def test_a_delayed_report_from_another_rack_does_not_move_a_board(hass):
     assert d.boards[KEY["r2"]].location == "rack 2"
     assert d.racks["rack 1"].mode == "confirmed"
     assert d.racks["rack 2"].mode == "unknown"
-    assert stored(hass) == before
+    assert stored(hass) == {
+        k: {**v, "suspect": k == KEY["r2"] or v.get("suspect", False)} for k, v in before.items()
+    }, "only the doubt is new"
 
 
 def test_a_vouched_relocation_is_stored(hass):
@@ -879,6 +881,22 @@ def test_a_record_stored_before_the_h_field_still_loads_without_limits(hass):
     assert d.boards[KEY["r2"]].status == "unverified", "until a fresh report says its limits"
 
 
+def test_a_doubt_is_stored_and_must_be_a_flag(hass):
+    healthy(hass)
+    setup(hass)()
+    for key in (STORAGE_KEY, MIRROR_KEY):
+        hass.storage_backend[key]["boards"][KEY["r2"]]["suspect"] = True
+    hass.data.clear()
+    setup(hass, vouch=False)
+    assert directory(hass).known[KEY["r2"]].suspect, "kept across a restart"
+    assert directory(hass).boards[KEY["r2"]].status == "unverified"
+    for key in (STORAGE_KEY, MIRROR_KEY):
+        hass.storage_backend[key]["boards"][KEY["r2"]]["suspect"] = "yes"
+    hass.data.clear()
+    setup(hass, vouch=False)
+    assert not directory(hass).history_complete
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -975,12 +993,15 @@ def test_a_half_written_change_undone_before_its_retry_is_still_written(hass):
 
     hass.storage_write_fails = {MIRROR_KEY}
     move(report(first=7))  # B: Rack 1 H-N
+    # Seen before vouched for, B first wrote the doubt (Known.suspect); the
+    # retry writes B itself.
+    fire_timers(hass, 10)
     assert stored(hass)[KEY["r2"]]["location"] == "rack 1", "primary took B"
     assert stored(hass, MIRROR_KEY)[KEY["r2"]]["location"] == "rack 2"
     move(original)  # back to A before the retry
     assert directory_of(hass).dirty, "the copies disagree"
     hass.storage_write_fails = None
-    fire_timers(hass, 10)
+    fire_timers(hass)  # the retry, whatever its back-off has reached
     assert not directory_of(hass).dirty
     hass.data.clear()  # restart
     setup(hass, vouch=False)

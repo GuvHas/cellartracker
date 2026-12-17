@@ -103,11 +103,12 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
         rack = by_key.get(status.location or "")
         if status.capability != REPORTING or rack is None or not status.rows:
             continue
-        if status.status not in TRUSTED:
-            # What it shows disagrees with what is trusted (a reflash with
-            # other limits, rows or feed end; a report that cannot be read):
-            # its trusted limits may be obsolete, so it is reserved as an
-            # unplaced board until a fresh report settles it.
+        if status.status not in TRUSTED or status.suspect:
+            # What it shows, or showed since it was last vouched for,
+            # disagrees with what is trusted (a reflash with other limits,
+            # rows or feed end; a report that cannot be read): its trusted
+            # limits may be obsolete, so it is reserved as an unplaced board
+            # until a fresh report settles it - offline or not.
             unsure.add(key)
             continue
         rows = sorted(status.rows)

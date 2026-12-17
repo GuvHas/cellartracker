@@ -103,6 +103,12 @@ class Known:
     #: placement (a fresh report's h field); None before one was trusted.
     strand_ma: int | None = None
     din_column: int | None = None
+    #: What it showed disagreed with what is trusted (another strand limit,
+    #: feed end, rows or rack; a report that could not be read): the trusted
+    #: limits may be obsolete, as after a reflash. Only a report the
+    #: freshness tracker vouches for after that clears it - going offline,
+    #: a reload or a late report of the old configuration never does.
+    suspect: bool = False
 
     @property
     def placement(self) -> tuple[Any, ...]:
@@ -147,6 +153,8 @@ class BoardStatus:
     #: not trusted (never from an unverified report).
     strand_ma: int | None = None
     din_column: int | None = None
+    #: Its trusted limits are in doubt (Known.suspect).
+    suspect: bool = False
 
 
 @dataclass(frozen=True)
@@ -268,6 +276,7 @@ def _status_of(
         rows,
         strand_ma=record.strand_ma if placed else None,
         din_column=record.din_column if placed else None,
+        suspect=record.suspect,
     )
 
 
@@ -282,7 +291,14 @@ def _trust(record: Known, report: Report) -> Known:
         cols=cols,
         strand_ma=strand_ma,
         din_column=din_column,
+        suspect=False,
     )
+
+
+#: Statuses that are evidence against the trusted placement or limits.
+_DOUBTING = frozenset(
+    {"invalid", "ambiguous", "unknown_location", "wrong_dimensions", "unverified"}
+)
 
 
 def _status(
@@ -290,6 +306,24 @@ def _status(
     known: Known | None,
     shapes: dict[str, RackShape],
     fresh: Report | None,
+    confirmed: bool = False,
+) -> tuple[BoardStatus, Known]:
+    status, record = _status_seen(board, known, shapes, fresh, confirmed)
+    if status.status in _DOUBTING and status.capability == REPORTING:
+        record = replace(record, suspect=True)
+    elif status.status == "reporting" and record.suspect:
+        # It matches what was trusted, but nothing fresh says so since the
+        # doubt arose (a late report of the old configuration).
+        status = replace(status, status="unverified")
+    return replace(status, suspect=record.suspect), record
+
+
+def _status_seen(
+    board: Board,
+    known: Known | None,
+    shapes: dict[str, RackShape],
+    fresh: Report | None,
+    confirmed: bool,
 ) -> tuple[BoardStatus, Known]:
     capability = _capability(board, known)
     record = known or Known(board.key, board.name, capability)
@@ -297,9 +331,10 @@ def _status(
     if capability == LEGACY:
         record = Known(board.key, board.name, LEGACY, device_id=board.device_id)
         return BoardStatus(board.key, board.name, "legacy", LEGACY), record
-    if fresh is not None and _fits(fresh, shapes):
+    if fresh is not None and _fits(fresh, shapes) and (confirmed or not record.suspect):
         # The freshness tracker vouches for this report: its placement is
-        # the board's own now (a relocation commits here, atomically).
+        # the board's own now (a relocation commits here, atomically). A
+        # doubt is cleared only by a report vouched for since it arose.
         record = _trust(record, fresh)
     where, rows = _placed(record, shapes)
     base = _status_of(board.key, board.name, "", record, where, rows)
@@ -346,6 +381,7 @@ def classify(
     racks: Iterable[RackShape],
     fresh: Mapping[str, Report] | None = None,
     *,
+    confirmed: frozenset[str] = frozenset(),
     grace_over: bool = True,
     history_complete: bool = True,
 ) -> Directory:
@@ -353,6 +389,8 @@ def classify(
 
     ``fresh`` holds, per board key, the newest report the boot-freshness
     tracker has established; only those move a trusted placement.
+    ``confirmed`` names the boards whose fresh report was vouched for since
+    the last classification: only that clears a doubt (Known.suspect).
     ``grace_over`` false holds back the unplaced-board issues while Home
     Assistant is still starting. ``history_complete`` false says the stored
     records could not be read: no rack settles as legacy then.
@@ -365,7 +403,9 @@ def classify(
     present = set()
     for board in boards:
         present.add(board.key)
-        status, record = _status(board, known.get(board.key), shapes, fresh.get(board.key))
+        status, record = _status(
+            board, known.get(board.key), shapes, fresh.get(board.key), board.key in confirmed
+        )
         out.boards[board.key] = status
         out.known[board.key] = record
     for key, record in known.items():
