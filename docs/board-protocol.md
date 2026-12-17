@@ -885,8 +885,8 @@ tests connect, so in Home Assistant no boot is established yet.
      column costs either end (the dearer for the most, the cheaper for the
      least);
   2. each rack the directory settles as legacy: one legacy spec over all its
-     rows at full white (older firmware reports no limit), always reachable
-     until 4B tracks its boards' availability;
+     rows at full white (older firmware reports no limit), reachable only
+     as the availability rule below says;
   3. every other rack row no spec covers: full white (a board not yet
      discovered, or unplaced, may drive it);
   4. each unplaced reporting board, and each placed one whose status is
@@ -940,6 +940,17 @@ tests connect, so in Home Assistant no boot is established yet.
   it keeps its range. A disabled or missing board's cached state is never
   read, so it cannot become reachable until it is enabled again. Removing a
   board from Home Assistant never drops it; only `forget_board` does.
+* **Older firmware (stage 4B).** A legacy rack is reachable only while
+  every board of older firmware the directory knows (present or not) is
+  present, enabled and connected: at least one of its device's enabled
+  entities holds a state other than `unavailable`. With no older board
+  known it is not reachable either. Which rack an older board drives is not
+  known - it reports nothing, and nothing is inferred from its name - so
+  one older board that cannot be reached makes every legacy rack
+  unreachable. Unreachable, a legacy rack keeps everything its schedule
+  holds and is sent nothing; once reachable again it is restamped and sent
+  what is asked (8.3). The link follows the registries itself, so an older
+  board disabled or given other entities counts at once.
 * **Lifecycle.** One link per config entry, registered after the directory
   so it unloads first. A second setup closes the first. Unload removes its
   listeners and its one-second timer and deletes its Repairs issues; every

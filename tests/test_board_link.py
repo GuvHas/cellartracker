@@ -405,7 +405,7 @@ def test_a_legacy_rack_is_one_legacy_spec_over_all_its_rows():
 
 def test_mixed_firmware_rack2_older_while_rack1_reports():
     cellar = Cellar(boards=("1a", "1b"))
-    add_board(cellar.hass, "r2", version="0.0.47 (ESPHome 2026.12.0)", entity=False)
+    add_older(cellar, "r2", "on")  # connected (stage 4B: real availability)
     cellar.hass.bus.deliver("device_registry_updated", {"action": "create"})
     cellar.hass.settle()
     cellar.owned_all()
@@ -725,3 +725,125 @@ def test_an_ordinary_offline_board_keeps_its_reservation_without_doubt():
     assert KEY["1a"] in ctrl.board_keys() and ctrl.spec(KEY["1a"]).strand_ma == 1300.0
     assert ctrl.delivery(KEY["1a"]) == "offline"
     assert held.high <= ctrl.range(KEY["1a"]).high
+
+
+# --- stage 4B: older firmware's real availability ---------------------------------
+#
+# A rack the directory settles as legacy is reachable only while every board of
+# older firmware the directory knows is present, enabled and connected (one of
+# its device's enabled entities holds a state other than unavailable). Which
+# older board drives which rack is not known (no report, never inferred from a
+# name), so one unreachable older board makes every legacy rack unreachable.
+
+
+def legacy_cellar(*, light_state="on", second=False):
+    cellar = Cellar(boards=("1a", "1b"))
+    add_older(cellar, "r2", light_state)
+    if second:
+        add_older(cellar, "1b", "on", mac="AA:00:00:00:00:B2")
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "create"})
+    cellar.hass.settle()
+    cellar.owned_all()  # rack 1 placed: rack 2 is the legacy rack
+    return cellar
+
+
+def add_older(cellar, name, light_state, *, mac=None):
+    from homeassistant.helpers import entity_registry as er
+    from test_board_directory import MACS
+
+    if mac is not None:
+        MACS[f"old{name}"] = mac
+        name = f"old{name}"
+    device = add_board(cellar.hass, name, version="0.0.47 (ESPHome 2026.12.0)", entity=False)
+    light = f"light.winerack{name}led_row_a"
+    er.async_get(cellar.hass).add_entry(light, device_id=device, unique_id=f"{name}-light-row_a")
+    if light_state is not None:
+        cellar.hass.states._states[light] = light_state
+    return light
+
+
+def set_light(cellar, name, state):
+    light = f"light.winerack{name}led_row_a"
+    if state is None:
+        cellar.hass.states._states.pop(light, None)
+    else:
+        cellar.hass.states._states[light] = state
+    cellar.hass.bus.deliver("state_changed", {"entity_id": light})
+    cellar.hass.settle()
+
+
+LEGACY_R2 = "rack:rack 2"
+
+
+def test_an_older_board_that_is_connected_makes_its_legacy_rack_reachable():
+    cellar = legacy_cellar()
+    assert cellar.link.ctrl.delivery(LEGACY_R2) != "offline"
+
+
+@pytest.mark.parametrize("state", ["unavailable", None])
+def test_an_older_board_that_is_not_connected_leaves_the_legacy_rack_offline(state):
+    cellar = legacy_cellar(light_state=state)
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+
+
+def test_an_older_board_going_away_and_coming_back_is_followed():
+    cellar = legacy_cellar()
+    set_light(cellar, "r2", "unavailable")
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+    set_light(cellar, "r2", "off")
+    assert cellar.link.ctrl.delivery(LEGACY_R2) != "offline", "off is connected"
+
+
+def test_an_older_board_with_no_entities_is_not_reachable():
+    cellar = Cellar(boards=("1a", "1b"))
+    add_board(cellar.hass, "r2", version="0.0.47 (ESPHome 2026.12.0)", entity=False)
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "create"})
+    cellar.hass.settle()
+    cellar.owned_all()
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+
+
+def test_a_disabled_older_board_leaves_the_legacy_rack_offline():
+    cellar = legacy_cellar()
+    from homeassistant.helpers import device_registry as dr
+
+    dr.async_get(cellar.hass).devices["dev_r2"].disabled_by = "user"
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "update"})
+    cellar.hass.settle()
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+
+
+def test_a_removed_older_board_leaves_the_legacy_rack_offline():
+    cellar = legacy_cellar()
+    from homeassistant.helpers import device_registry as dr
+
+    dr.async_get(cellar.hass).remove("dev_r2")
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "remove"})
+    cellar.hass.settle()
+    assert "rack:rack 2" not in cellar.link.ctrl.board_keys() or (
+        cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+    )
+
+
+def test_one_unreachable_older_board_makes_every_legacy_rack_unreachable():
+    cellar = legacy_cellar(second=True)
+    assert cellar.link.ctrl.delivery(LEGACY_R2) != "offline"
+    set_light(cellar, "old1b", "unavailable")
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline", "it may be rack 2's"
+
+
+def test_a_reload_while_an_older_board_is_unavailable_keeps_it_offline():
+    cellar = legacy_cellar()
+    set_light(cellar, "r2", "unavailable")
+    cellar.reload()
+    assert cellar.link.ctrl.delivery(LEGACY_R2) == "offline"
+    set_light(cellar, "r2", "on")
+    assert cellar.link.ctrl.delivery(LEGACY_R2) != "offline"
+
+
+def test_an_unloaded_link_ignores_older_boards():
+    cellar = legacy_cellar()
+    link = cellar.link
+    cellar.unload()
+    set_light(cellar, "r2", "unavailable")
+    assert link.ctrl.delivery(LEGACY_R2) != "offline", "nothing reached the closed link"

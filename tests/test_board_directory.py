@@ -448,7 +448,11 @@ def test_unload_and_reload_leave_one_directory_and_no_listener(setup_hass):
             "device_registry_updated",
             "entity_registry_updated",
             "state_changed",
-            "state_changed",  # the power link (board_link)
+            # the power link (board_link): reports and older boards'
+            # availability, and the registries for older boards
+            "state_changed",
+            "device_registry_updated",
+            "entity_registry_updated",
         ]
     )
     from cellar_tracker.board_link import TICK, board_link

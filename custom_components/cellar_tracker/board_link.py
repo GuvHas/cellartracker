@@ -46,6 +46,8 @@ from typing import Any
 
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
 
@@ -54,7 +56,7 @@ from .board_power import BoardPower, BoardSpec
 from .board_protocol import Command
 from .board_report import ReportError, parse_report
 from .board_sessions import BoardSessions
-from .board_topology import REPORTING, Directory
+from .board_topology import LEGACY, REPORTING, Directory
 from .const import DOMAIN
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
 from .racks import Rack, location_key
@@ -185,6 +187,10 @@ class BoardLink:
         self._fed: dict[str, str] = {}
         #: Each board's status as the directory last classified it.
         self._status: dict[str, str] = {}
+        #: Each older board (device id) -> its enabled entities; None when its
+        #: device is gone or disabled (docs 8.6: older availability).
+        self._older: dict[str, list[str] | None] = {}
+        self._older_entities: set[str] = set()
         self._removers: list[Callable[[], None]] = []
         self._cancel_tick: Callable[[], None] | None = None
         self.closed = False
@@ -198,6 +204,10 @@ class BoardLink:
             self.hass.bus.async_listen(
                 EVENT_STATE_CHANGED, self._state_changed, event_filter=self._watching
             ),
+            # An older board disabled, or its entities changed, may leave the
+            # directory's classification as it was.
+            self.hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, self._registry_changed),
+            self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed),
         ]
         self.sync()
         self._schedule_tick()
@@ -228,10 +238,12 @@ class BoardLink:
         self.ctrl.reconfigure(specs, budget_a=self._budget_a(), external_a=external_a)
         self._entities = dict(tracker.entities)
         self._status = {key: status.status for key, status in result.boards.items()}
+        self._older = self._older_boards(result)
+        self._older_entities = {e for found in self._older.values() for e in found or ()}
         now = self._clock()
         for spec in specs:
             if spec.legacy:
-                self.ctrl.online(spec.key, True, now)
+                self.ctrl.online(spec.key, self._older_up(), now)
                 continue
             status = self._status.get(spec.key)
             offline = status is None or status in OFFLINE
@@ -251,17 +263,77 @@ class BoardLink:
             held = self.hass.states.get(entity_id)
             self._feed(key, held.state if held is not None else None)
 
+    # --- older firmware: availability
+
+    def _older_boards(self, result: Directory) -> dict[str, list[str] | None]:
+        """Every board of older firmware the directory knows (present or not),
+        with its device's enabled entities; None if the device is gone or
+        disabled."""
+        devices = dr.async_get(self.hass)
+        entities = er.async_get(self.hass)
+        out: dict[str, list[str] | None] = {}
+        for key, record in sorted(result.known.items()):
+            if record.capability != LEGACY:
+                continue
+            device = devices.async_get(record.device_id) if record.device_id else None
+            if key not in result.boards or device is None or device.disabled_by is not None:
+                out[key] = None
+                continue
+            out[key] = sorted(e.entity_id for e in er.async_entries_for_device(entities, device.id))
+        return out
+
+    def _older_up(self) -> bool:
+        """Legacy racks are reachable only while every older board is known,
+        present, enabled and connected: which rack an older board drives is
+        not known (it reports nothing), so one that cannot be reached may be
+        any legacy rack's."""
+        if not self._older:
+            return False
+        for found in self._older.values():
+            if not found:
+                return False
+            if not any(self._connected(entity_id) for entity_id in found):
+                return False
+        return True
+
+    def _connected(self, entity_id: str) -> bool:
+        held = self.hass.states.get(entity_id)
+        return held is not None and held.state != "unavailable"
+
+    @callback
+    def _older_changed(self) -> None:
+        up, now = self._older_up(), self._clock()
+        for key in self.ctrl.board_keys():
+            if self.ctrl.spec(key).legacy:
+                self.ctrl.online(key, up, now)
+
+    @callback
+    def _registry_changed(self, _event: Event[Any]) -> None:
+        if self.closed:
+            return
+        tracker = directory_tracker(self.hass)
+        if tracker is None:
+            return
+        self._older = self._older_boards(tracker.result)
+        self._older_entities = {e for found in self._older.values() for e in found or ()}
+        self._older_changed()
+
     # --- reports
 
     @callback
     def _watching(self, data: Any) -> bool:
-        return not self.closed and data.get("entity_id") in self._entities
+        entity_id = data.get("entity_id")
+        return not self.closed and (
+            entity_id in self._entities or entity_id in self._older_entities
+        )
 
     @callback
     def _state_changed(self, event: Event[Any]) -> None:
         if self.closed:
             return
         entity_id = event.data.get("entity_id", "")
+        if entity_id in self._older_entities:
+            self._older_changed()
         key = self._entities.get(entity_id)
         if key is None:
             return

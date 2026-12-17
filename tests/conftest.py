@@ -387,6 +387,9 @@ class FakeDeviceRegistry:
     def remove(self, device_id):
         self.devices.pop(device_id, None)
 
+    def async_get(self, device_id):
+        return self.devices.get(device_id)
+
 
 def _device_registry(hass):
     if getattr(hass, "device_registry", None) is None:
