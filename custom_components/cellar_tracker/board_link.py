@@ -604,9 +604,6 @@ class BoardLink:
         spec (unplaced), and everything the controller decides."""
         if self.closed:
             return
-        if self._send is None:
-            self._notify()
-            return
         now = self._clock() if now is None else now
         placed = set(self.ctrl.board_keys())
         due = self.ctrl.handshakes(sorted(self._reachable - placed), now)

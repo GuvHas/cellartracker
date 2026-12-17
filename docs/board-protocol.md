@@ -978,6 +978,23 @@ Gustav approved the direct calls and the mapping on 2026-12-17 (17:50Z,
 17:51Z). The older-rack sends and their confirmations below are for his
 review.
 
+**Setup order.** Who owns the racks is settled before anything is worked
+out or shown (Gustav's re-review of 62c7916, P1): lighting settings, the
+board directory (its store read), the board link, then `rack_power` (the
+first rebalance) and only then the entity platforms (the grid sensors and
+their `driver`). Unloading runs the other way. Whenever the link
+reconfigures from the directory (ownership, topology, the external
+reservation) it signals `rack_power`, which works the racks out again and
+has the grid sensors republish when a rack's driver changed.
+
+**Estimated current.** While the controller drives the racks, the LED racks
+current sensor shows its reservation (`BoardPower.reserved_a`: standing
+current, every board's highest, everything held for boards and rows it
+cannot see), updated whenever it moves. `estimate_complete` is false under
+Manual control, while any board's delivery is not confirmed (older firmware
+never is; attribute `uncertain_racks`), or while anything is held for boards
+not seen (attribute `unseen_a`).
+
 **Who decides.** Once the link is up, `BoardPower` is the only admission for
 every board it has a spec for (0.0.48 boards and legacy racks). `rack_power`
 keeps working out what each rack is asked for - picture, locator, Manual
@@ -1047,9 +1064,22 @@ controller's alone:
 - One send at a time per rack (the automation runs in parallel mode, and a
   second send's calls could land between the first's). An unconfirmed send
   is sent again with a new number after 10 s, then 20, 40 and 60 s (cap);
-  a confirmation puts the wait back to 10 s. Manual control is numbered
-  like any send, but its confirmation settles nothing: while it may hold,
-  everything sent stays reserved anyway.
+  a confirmation puts the wait back to 10 s. Lights off does not wait:
+  an all-dark send goes at once while an earlier send waits for its
+  confirmation, with a new number (the earlier run stops at its next
+  call), and everything the earlier send may light stays reserved until
+  the dark send has settled (Gustav's re-review of 62c7916).
+- Manual control is numbered and delivered on its own schedule: sent
+  again with a new number after 10, 20, 40 and 60 s until a confirmation
+  of any of its latest eight numbers says a run reached every board (a
+  run that called 1A and failed on 1B confirms nothing). Its confirmation
+  releases nothing: while it may hold, everything sent stays reserved. It
+  counts as waiting for `rack_sends_unconfirmed`; a reconnect delivers it
+  again; going back to Automatic drops it (the picture sent ends it).
+- An unconfirmed schedule stays bounded: past 32 operations the two oldest
+  become one, with every state either may leave (past 64 states: anything
+  at all), settling no earlier than either and answering to the newer
+  number.
 - The grid sensor names the newest send (attribute `send`). Right before
   each of its calls the blueprint checks that its run's number is still
   that one and stops otherwise, so a run held up (a slow board, a stalled
