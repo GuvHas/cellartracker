@@ -1166,75 +1166,98 @@ so the dashboard's Lights off always reaches every reachable board.
 queued call; a call already in flight finishes, and its report counts in
 the next run only if that run established the boot and owns the session.
 
-### 8.7 Diagnostics and the dashboard (stage 5) - PROPOSAL
+### 8.7 Diagnostics and the dashboard (stage 5)
 
-For Gustav's review before any code (stage 4B approved 2026-12-17 22:05Z).
+Gustav approved this stage on 2026-12-17 (22:42Z) with his four decisions
+(sensor on the ESPHome device, one per older rack, the 60 s Repairs issue,
+chips always visible) and the amendments below, which are part of it.
 It covers the rest of the 0.0.48 priorities: per-board diagnostics, detecting
 missed or delayed commands (P2) and board health on the dashboard (P3).
 Phase 7 (README, release notes, version bump) stays separate.
 
-**1. A delivery sensor per board.** Each 0.0.48 board gets one diagnostic
+**1. The inventory.** Diagnostics are built from the board directory, every
+board it knows - reporting, unverified, unplaced, suspect after a reflash,
+offline, older - and enriched with what the controller holds where it holds
+the board. A board the controller reserves outside its specs (unplaced,
+suspect, not reporting) stays listed with that reservation. Per rack, the
+rows no board covers and what they are reserved at are listed too, so the
+shown current can be reconciled board by board:
+`estimate = standing + each board's highest + uncovered rows + boards held
+outside the controller`.
+
+**2. A delivery sensor per board.** Each 0.0.48 board gets one diagnostic
 enum sensor, *Delivery*, attached to the board's existing ESPHome device
-(matched by its MAC, so it appears on the board's own device page, not on a
-device of the integration's). States are `BoardPower.delivery`: `confirmed`,
-`pending`, `unknown`, `unconfirmed` and `offline`. Attributes:
+(matched by its MAC; its unique id is the board's key, so renaming the
+ESPHome device keeps the entity). States: `confirmed`, `pending`,
+`unknown`, `unconfirmed`, `offline`. A board the controller does not hold
+(unverified, unplaced, suspect) is `unknown` with the reason. Attributes:
 
-- `rack`, `rows` (e.g. `A-G`) and `firmware` (`reporting`);
-- `reserved_a`: what the controller holds for the board (standing + highest);
-- `confirmed_picture` and `confirmed_levels`: the fingerprint id and levels
-  the board last reported for this run's session; `behind`: whether that is
-  not what is asked now;
-- `boot`, `session` and `last_report` (seconds since the last report);
-- `outstanding` (commands sent and not yet covered by a report) and
-  `oldest_outstanding` (seconds);
-- this run's counters: `sent`, `retried`, `dropped` (queue revalidation or
-  cap), `timed_out`, `refused`, `legacy_actions` (section 7) and
-  `outside_actions`;
-- `slow_confirmations`: confirmations that took more than 5 s from the call.
+- `rack`, `rows` (e.g. `A-G`), `firmware` (`reporting`), `status` (the
+  directory's) and `reserved_a`;
+- `pending_reason` while not confirmed - why, from the controller's own
+  decision, not from elapsed time:
+  - `awaiting_report`: commands were sent and no report covers them yet;
+  - `dispatch_failed`: the last call to the board could not be made, failed
+    or timed out;
+  - `awaiting_session`: the boot or session is not established yet;
+  - `power_budget`: nothing outstanding, the change waits for room;
+  - `contested`: nothing outstanding, increases are held (section 5.2);
+  - `topology_incomplete`: the board is not placed, or its placement or
+    limits are not trusted;
+  - `awaiting_request`: nothing asked yet;
+- `confirmed_picture`, `confirmed_levels` and `behind` (what it confirmed is
+  not what is asked);
+- `boot`, `session`;
+- timestamps, never elapsed seconds (a healthy idle installation writes
+  nothing): `last_report_at`, `last_confirmed_at`, `failing_since`,
+  `last_failure_at`;
+- `last_failure_reason` (`no_action`, `call_failed`, `timed_out`,
+  `missed_report`, `dropped`);
+- timing: `last_confirmation_ms`, `slowest_confirmation_ms`,
+  `slow_confirmations` (over 5 s), each measured from the command's first
+  actual call - a retry never restarts it;
+- this run's counters: `sent`, `retried`, `dropped`, `timed_out`, `failed`,
+  `legacy_actions`, `outside_actions`.
 
-A rack of older boards cannot be told apart board by board (0.0.47 reports
-nothing), so it gets one *Delivery* sensor per rack instead, on the
-integration's rack device, always `unconfirmed` or `offline`, with
-`awaiting` (seconds since the oldest send still waiting), `last_send`,
-`last_confirmed`, `resend_in`, `manual_delivery` (`confirmed`, `waiting`,
-none) and the same counters where they apply.
+A rack of older boards cannot be told apart board by board, so it gets one
+*Delivery* sensor per rack, on the integration's own device, `unconfirmed`
+or `offline`, with `awaiting_since`, `last_send`, `last_confirmed`,
+`next_resend_at`, `manual_delivery` and the counters that apply.
 
-**2. Missed and delayed commands.** A 0.0.48 board online but not
-`confirmed` for 60 s while something is asked raises a new Repairs issue,
-`board_unconfirmed` (naming the boards; cleared once confirmed), the
-counterpart of `rack_sends_unconfirmed`. Delayed confirmations are counted
-(`slow_confirmations`), not raised.
+**3. Repairs.** `board_unconfirmed` (naming the boards) is raised for a
+genuine delivery or communication failure only: an online board whose
+commands went unanswered (`awaiting_report` past the 5 s retry, or
+`dispatch_failed`) or whose session is not established while it reports,
+continuously for 60 s counted from the **original** failure - a retry never
+restarts it. A board waiting for power (`power_budget`), held by contention
+or not placed never raises it, however long. It clears itself when the board
+confirms.
 
-**3. Diagnostics download.** The config entry's diagnostics gain a `boards`
-section: each board's directory record (MAC redacted to its last three
-bytes), delivery, counters, reservation, the last report text and the
-controller's budget, external reservation and drivers.
+**4. Diagnostics download.** A `boards` section built by an explicit
+allowlist: rack names and board identifiers are replaced by consistent
+aliases (`rack_1`, `board_1`, ...), reports are exported as decoded fields
+without the Location, and no MAC, device id, entity id or Location appears
+anywhere (a test searches the whole serialized download).
 
-**4. The lighting API and the dashboard.** `/api/cellartracker/lighting`
-(open to every signed-in user, like the inventory) adds per rack a
-`boards` list - `{name, rows, delivery, since}` - and a rack `delivery`,
-the least good of its boards. The rack status card shows one small chip per
-board - *1A*, *1B*, *Rack 2* - with a tick when confirmed, an hourglass and
-the seconds while pending, a question mark for unknown, *unconfirmed* in
-amber for older firmware, and red for offline. The power line shows the
-estimate as *x.x of 14 A*, with *estimate incomplete* when it is. Tapping a
-chip shows the board's last report age, retries and timeouts. Opening the
-page still lights nothing; non-admin users see the same.
+**5. The lighting API and the dashboard.** `/api/cellartracker/lighting`
+(open to every signed-in user, like the inventory) adds per rack a `boards`
+list with each board's name, rows, delivery, pending reason, reservation,
+last confirmation, retries and failure reason, the rack's uncovered rows,
+and the controller's estimate and effective budget. Every rack card shows
+one compact chip per board, readable without colour - *1A ✓*,
+*Rack 2 · Waiting for power* - and the line *Estimated current · 11.8 /
+14.0 A* (the effective budget; over it, the full value with the reason).
+Tapping a chip shows its details. Elapsed times are worked out in the page.
+Opening or refreshing the page sends nothing to any board.
 
-**Decisions for Gustav**
-
-1. Attach the per-board sensor to the ESPHome board device (recommended)
-   rather than to a device of the integration's.
-2. One sensor per older rack (recommended): the boards of an older rack
-   cannot be told apart.
-3. Add the `board_unconfirmed` Repairs issue after 60 s (recommended), or
-   only show it on the sensor and the dashboard.
-4. Chips always visible, compact (recommended), or only when a board is not
-   confirmed.
-
-Tests first throughout: sensors and attributes against the controller and
-the real setup lifecycle, the API with the board link, the dashboard with
-screenshots against a mock Home Assistant (light and dark, phone width).
+**Acceptance** (Gustav, 22:42Z): Rack 2 power-limited for 10 minutes raises
+nothing; a lost command with repeated retries raises after 60 s from the
+original failure; a confirmation after 75 s clears it; 1B suspect after a
+reflash stays listed with its reservation; mixed firmware on rack 1 shows
+the uncovered rows and the incomplete estimate; a renamed ESPHome device
+keeps the same entity; a reload duplicates no entity, listener or timer;
+healthy boards idle for an hour write no state; the download leaks no
+Location or full MAC; opening the dashboard repeatedly sends nothing.
 
 ## 9. Shared scenarios
 
