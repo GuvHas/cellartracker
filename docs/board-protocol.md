@@ -276,6 +276,44 @@ arrives:
 Reading only the board's last accepted number would not be enough: a command
 numbered above it may still be in flight. The saved block covers that.
 
+**Where the blocks are saved.** In the allocator's own VerifiedStore (8.4):
+two copies, `.storage/cellar_tracker.sequences` and
+`.storage/cellar_tracker.sequences_mirror`, read back through separate Store
+instances. `saved(snapshot)` follows only a write both copies read back, and
+never while Home Assistant is stopping (a write then only waits in memory
+for the final write). A write that is not acknowledged is `save_failed()`: it
+delays commands, it never lets a number out.
+
+**When the saved blocks are lost.** If the allocator store cannot be read,
+no number is handed out until it can (the boards stay unknown at their
+maximum). If it is **lost** (a copy reported corrupt with no valid copy
+left, or a copy damaged), nothing bounds the numbers that may be in flight:
+in the example 1-64 reserved, 20 confirmed, 21 in flight, then both copies
+lost, the board still reports c 20 after the restart and nothing shows that
+21 was ever sent. So:
+
+* every boot the integration sees established for a board after the loss is
+  detected (the first one included, whatever it reports) is **tainted**: no
+  sequenced command is ever addressed to it again. Probes carry no number
+  and change nothing, so they continue;
+* numbering for that board resumes only with a **verified new boot**: a
+  boot id different from every tainted one, established by its own probe
+  answer (5.1). A new boot starts at 1 and refuses every command addressed
+  to another boot, so nothing from before the loss can land on it;
+* until then the board is unknown at its maximum (8.2); it cannot receive
+  the all-dark recovery paint either, since that is numbered. The
+  integration raises a Repairs issue asking for the board to be restarted
+  (power cycle, the board's Restart button, or a re-flash); it does not
+  restart a board on its own;
+* the taint and the lost state are saved (`lost: true`) with the store, so
+  a restart before the new boot cannot clear them; if they too are lost,
+  the boot established next is tainted again;
+* there is no other upper bound in protocol v1: the report's c is the last
+  number accepted, not the last one sent, and the board keeps no record of
+  numbers it never received. **No user action, including accepting lost
+  board records (8.4), can establish a bound**; the allocator's history and
+  the directory's history are separate stores with separate recovery.
+
 ### 5.3 Stale reports
 
 Per board the integration keeps the established boot and the highest
@@ -562,10 +600,17 @@ the same as a store never written. So the records go through
   `.storage/cellar_tracker.boards_mirror`, each holding
   `{"generation": n, "lost": bool, "boards": {...}}`;
 * a write takes the next generation (never reused, even after a failure),
-  saves each copy and **reads it back**; it is durable only when both read
-  back exactly what was written. Anything else (a swallowed error, a write
-  queued during shutdown, an exception) leaves it dirty and retried after
-  10 s, doubling to 300 s;
+  saves each copy and **reads it back through a second Store instance**
+  (a Store answers a load with its own pending data before the file); it is
+  durable only when both read back exactly what was written. Nothing is
+  acknowledged while Home Assistant is stopping, including when the stop
+  begins between the two copies. Anything else (a swallowed error, a queued
+  write, an exception) leaves it dirty and retried after 10 s, doubling to
+  300 s;
+* once a write has started, nothing counts as durable until a later write
+  is read back from both copies: one copy may hold the new state and the
+  other the old, so even a return to the state that was durable before
+  (A, then B half written, then A) is written again;
 * every stored record is validated field by field (types, capability, a
   placement whole or absent); a payload of the wrong shape or with any
   unusable record is **damaged**.
@@ -604,15 +649,20 @@ Writes are ordered across reloads:
   history) awaits its verified write and fails with an error if it is not
   durable; the board stays forgotten in memory and the write is retried.
 
-**Phase 4: the sequence allocator persists the same way.** Its block
-reservation (5.2) is durable only when VerifiedStore has read it back from
-both copies: `saved(snapshot)` is called after a verified write and never
-because `async_save` returned. Until then no number of the new block is
-sent, so a write Home Assistant swallowed can only delay commands, never
-reuse a number. An allocator store that cannot be read, or whose history is
-lost, gives no numbers: every board it covers stays unknown at its maximum
-(8.2) until it is read or the loss is accepted, and on acceptance the next
-block starts above every generation and number either copy ever held.
+**Phase 4: the sequence allocator persists the same way, but recovers
+differently.** Its blocks go through their own VerifiedStore (5.2). A block
+is durable only after both copies read it back, never while Home Assistant
+is stopping, so a swallowed or queued write can delay commands but never
+reuse a number. Lost allocator history is **not** recovered by
+`accept_board_history`: that accepts missing topology records only, and can
+never authorize a sequence number. A board whose allocator history is lost
+resumes numbering only on a verified new boot (5.2).
+
+A change not yet durable when Home Assistant stops is not queued for the
+final write by the directory; at the next start the store holds the last
+acknowledged state, which is conservative: a relocation not saved is
+re-established from the next fresh report, a forget not saved brings the
+board back as missing.
 
 **Repairs**, each created and deleted by the directory as the condition
 starts and ends, all deleted at unload:

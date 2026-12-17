@@ -265,9 +265,21 @@ class _Event(typing.Generic[_DataT]):  # noqa: UP046
     """Stub of homeassistant.core.Event, generic over its data like upstream."""
 
 
+class CoreState(enum.Enum):
+    """Stub of homeassistant.core.CoreState."""
+
+    not_running = "NOT_RUNNING"
+    starting = "STARTING"
+    running = "RUNNING"
+    stopping = "STOPPING"
+    final_write = "FINAL_WRITE"
+    stopped = "STOPPED"
+
+
 _module(
     "homeassistant.core",
     HomeAssistant=object,
+    CoreState=CoreState,
     Event=_Event,
     callback=_callback,
     SupportsResponse=SupportsResponse,
@@ -1297,6 +1309,12 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
       ``homeassistant`` Repairs issue ``storage_corruption_<key>_<time>`` is
       raised, and the load returns None.
     * A stored ``{}`` loads as None.
+    * While ``hass.state`` is ``CoreState.stopping`` a save writes nothing: the
+      data waits in this Store instance for Home Assistant's final write, and
+      this instance's own async_load returns that pending data, not the file.
+      Another instance for the same key reads the file.
+    * ``hass.storage_on_save`` - a callable(key) - runs after each save, so a
+      test can start the shutdown between two writes.
 
     ``storage_load_error`` / ``storage_save_error`` still raise, for errors
     that do escape (an unsupported version on load, say).
@@ -1308,6 +1326,7 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         self.key = key
         self.private = private
         self.atomic_writes = atomic_writes
+        self._pending = None
 
     def _fails(self, attribute):
         value = getattr(self.hass, attribute, None)
@@ -1317,6 +1336,8 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         error = getattr(self.hass, "storage_load_error", None)
         if error is not None:
             raise error
+        if self._pending is not None:
+            return _json.loads(_json.dumps(self._pending))  # as HA: pending first
         backend = _storage_backend(self.hass)
         if self._fails("storage_corrupt") and self.key in backend:
             # The file found corrupt is moved aside: a later write is clean.
@@ -1342,6 +1363,18 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         error = getattr(self.hass, "storage_save_error", None)
         if error is not None:
             raise error
+        hook = getattr(self.hass, "storage_on_save", None)
+        try:
+            self._save(data)
+        finally:
+            if hook is not None:
+                hook(self.key)
+
+    def _save(self, data):
+        if getattr(self.hass, "state", None) is CoreState.stopping:
+            self._pending = data  # waits for EVENT_HOMEASSISTANT_FINAL_WRITE
+            return
+        self._pending = None
         if self._fails("storage_write_fails"):
             # Home Assistant logs "Error writing config for <key>" and returns.
             self.hass.__dict__["storage_write_failures"] = (

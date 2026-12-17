@@ -70,3 +70,39 @@ def test_a_recorded_loss_stays_lost():
     payload = {"generation": 6, "v": 6, "lost": True}
     hass.storage_backend.update(k=payload, k_mirror=payload)
     assert load(store).lost
+
+
+# --- Home Assistant shutting down (e28c90b review) ------------------------------
+
+
+def test_a_write_queued_for_the_final_write_is_not_acknowledged():
+    """While stopping, async_save only keeps the data in the Store instance and
+    that instance's async_load returns it: reading it back proves nothing."""
+    from homeassistant.core import CoreState
+
+    hass, store = make()
+    hass.state = CoreState.stopping
+    assert asyncio.run(store.save({"generation": 1, "v": 1})) is False
+    assert hass.storage_backend == {}
+
+
+def test_shutdown_starting_between_the_two_copies_is_not_acknowledged():
+    from homeassistant.core import CoreState
+
+    hass, store = make()
+
+    def stop_after_primary(key):
+        if key == "k":
+            hass.state = CoreState.stopping
+
+    hass.storage_on_save = stop_after_primary
+    assert asyncio.run(store.save({"generation": 1, "v": 1})) is False
+    assert "k_mirror" not in hass.storage_backend
+
+
+def test_the_final_write_state_writes_and_is_acknowledged():
+    from homeassistant.core import CoreState
+
+    hass, store = make()
+    hass.state = CoreState.final_write
+    assert asyncio.run(store.save({"generation": 1, "v": 1})) is True

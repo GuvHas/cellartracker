@@ -11,12 +11,17 @@ never-written store returns.
 
 So nothing that must not be lost may be called saved because ``async_save``
 returned. VerifiedStore writes a generation-numbered payload to two stores (a
-primary and a mirror) and reads each back: a write is durable only when both
-read back exactly what was written. On load it tells a first installation (no
-copy, no corruption reported) from lost history (a corrupt copy and nothing
-usable) and from damaged history (a copy that is not entirely valid), and
-picks the newest valid copy when one survives. docs/board-protocol.md,
-section 8.4; the phase 4 sequence allocator is to persist through the same.
+primary and a mirror) and reads each back through a second Store instance (a
+Store returns its own pending data before the file): a write is durable only
+when both read back exactly what was written, and never while Home Assistant
+is stopping, when async_save only queues the data for the final write.
+
+On load it tells a first installation (no copy, no corruption reported)
+from lost history (a corrupt copy and nothing usable) and from damaged
+history (a copy that is not entirely valid), and picks the newest valid copy
+when one survives. docs/board-protocol.md, sections 5.2 and 8.4: the phase 4
+sequence allocator persists through its own VerifiedStore, with its own
+recovery rules.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 
@@ -81,6 +86,12 @@ class VerifiedStore:
         self._stores: tuple[Store[dict[str, Any]], ...] = tuple(
             Store(hass, version, k) for k in self.keys
         )
+        # Read-back goes through other instances: a Store returns its own
+        # pending data (a write queued while Home Assistant stops) before the
+        # file, so the writer cannot prove its own write.
+        self._readers: tuple[Store[dict[str, Any]], ...] = tuple(
+            Store(hass, version, k) for k in self.keys
+        )
 
     def _corruption_reported(self) -> bool:
         issues = ir.async_get(self.hass).issues
@@ -125,12 +136,23 @@ class VerifiedStore:
             return Loaded(None, top, True, True, "corrupt")
         return Loaded(None, 0, False, False)  # a first installation
 
+    def _stopping(self) -> bool:
+        # While stopping, async_save only queues the data for the final write.
+        return getattr(self.hass, "state", None) is CoreState.stopping
+
     async def save(self, payload: dict[str, Any]) -> bool:
-        """Write both copies; True only if each reads back exactly as written."""
-        for store in self._stores:
+        """Write both copies; True only if each reads back exactly as written.
+
+        Never True while Home Assistant is stopping, including when the stop
+        begins between the two copies: queued data is not durable data.
+        """
+        for store, reader in zip(self._stores, self._readers, strict=True):
+            if self._stopping():
+                _LOGGER.debug("Not saving %s while Home Assistant stops", store.key)
+                return False
             try:
                 await store.async_save(payload)
-                if await store.async_load() != payload:
+                if self._stopping() or await reader.async_load() != payload:
                     _LOGGER.warning("Saving %s did not take; will retry", store.key)
                     return False
             except Exception:  # noqa: BLE001 - not durable, retried

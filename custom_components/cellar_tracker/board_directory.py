@@ -414,6 +414,10 @@ class BoardDirectory:
                 "boards": {key: asdict(k) for key, k in snapshot[0].items()},
             }
             persistence.generation = generation  # never reused, even if it fails
+            # From here the copies may disagree (one written, one not): only a
+            # write that both read back makes anything durable again, even a
+            # return to the state that was durable before (A -> B -> A).
+            self._durable = None
             if not await persistence.store.save(payload):
                 return False
             self._durable = snapshot

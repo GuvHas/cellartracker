@@ -911,3 +911,31 @@ def test_recovering_the_history_alone_is_announced(hass):
 
 def directory_of(hass):
     return hass.data["cellar_tracker_board_directory"]
+
+
+def test_a_half_written_change_undone_before_its_retry_is_still_written(hass):
+    """A -> B (primary written, mirror failed) -> A: the copies disagree, so
+    the directory stays dirty until both hold A again; a restart restores A."""
+    healthy(hass)
+    setup(hass)
+    entity = "sensor.winerackr2led_display_state"
+    original = hass.states._states[entity]
+
+    def move(state):
+        hass.states._states[entity] = state
+        hass.bus.deliver("state_changed", {"entity_id": entity})
+        hass.settle()
+        vouch_all(hass)
+
+    hass.storage_write_fails = {MIRROR_KEY}
+    move(report(first=7))  # B: Rack 1 H-N
+    assert stored(hass)[KEY["r2"]]["location"] == "rack 1", "primary took B"
+    assert stored(hass, MIRROR_KEY)[KEY["r2"]]["location"] == "rack 2"
+    move(original)  # back to A before the retry
+    assert directory_of(hass).dirty, "the copies disagree"
+    hass.storage_write_fails = None
+    fire_timers(hass, 10)
+    assert not directory_of(hass).dirty
+    hass.data.clear()  # restart
+    setup(hass, vouch=False)
+    assert directory(hass).known[KEY["r2"]].location == "rack 2"
