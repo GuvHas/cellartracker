@@ -201,6 +201,28 @@ void paint(FakeLight &it, int kRow) {
 }  // namespace rack2
 
 // =============================================================================
+// LEDs per bin, in logical column order (bin 1 first), as the power model sees
+// them. tests/test_board_power_model.py holds the same three tables and checks
+// board_power, power.py and its own rendering oracle against them, so the
+// Python costing and the firmware's coordinates cannot drift apart. Rack 2 is
+// fed from bin 7, so its 5-LED bins fall on bins 3 and 6, not 2 and 5.
+// =============================================================================
+
+TEST_SUITE("LEDs per bin for the power model") {
+  TEST_CASE("1A, 1B and rack 2, every column") {
+    const int rack1_counts[13] = {6, 5, 6, 6, 5, 6, 6, 6, 5, 6, 6, 5, 6};
+    const int rack2_counts[7] = {6, 6, 5, 6, 6, 5, 6};
+    for (int row = 0; row < 7; row++) {
+      for (int col = 0; col < 13; col++) {
+        CHECK(rack1::leds_of(row, col) == rack1_counts[col]);
+        CHECK(rack1b::leds_of(row, col) == rack1_counts[col]);
+      }
+      for (int col = 0; col < 7; col++) CHECK(rack2::leds_of(row, col) == rack2_counts[col]);
+    }
+  }
+}
+
+// =============================================================================
 // The direction the data line runs
 // =============================================================================
 //

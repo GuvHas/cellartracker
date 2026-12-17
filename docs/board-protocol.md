@@ -563,7 +563,20 @@ the commands sent in that session that no report has covered.
   end). The upper bound takes the locator's bin at full, the lower bound at
   the breath's floor (`locate_pulse_floor_pct`, 20 %). The range is the most
   per row over all states (high) and the least total of any state (low),
-  standing current aside. The
+  standing current aside.
+* **Feed end.** A bin's LEDs are counted as the firmware's `bin_first_led`
+  counts them, from the column DIN enters at (`din_column`): a bin is 5.7
+  LEDs, so which bins get 5 depends on the end. Rack 1 (1A, 1B) is fed from
+  bin 1 (columns 2, 5, 9, 12 have 5 LEDs); rack 2 from bin 7, mirrored
+  first, so in logical order its bins have 6, 6, 5, 6, 6, 5, 6. A board's
+  `din_column` is configuration it is given, never inferred from a rack's
+  Location name. When it is not known, each row costs the dearer of its two
+  orientations for the upper bound and the cheaper for the lower (a located
+  bin at its dearer and its cheaper count). The 0.0.47 planner (`power`)
+  takes the same feeds and, without them, the same conservative rule. The
+  test model checks every column's count against the firmware's C++
+  mapping for all three boards.
+* **Fingerprints.** The
   reported picture is costed from its fingerprint, which this run knows for
   every picture it asks for or sends; an unknown fingerprint is an unknown
   board.
@@ -604,7 +617,7 @@ the commands sent in that session that no report has covered.
 
 `tests/test_board_power_model.py` checks it against its own copy of the
 firmware's rendering (palette, `scale_colour`, `compose_cells`, the pulse
-floor, the strand limit), not against `board_power`'s costing, and drives it
+floor, the strand limit, each board's feed end as its YAML sets it), not against `board_power`'s costing, and drives it
 against three `BoardModel`s on
 a network that loses, delays and reorders both ways, with boards going
 offline and rebooting, Home Assistant restarting while the old run's
@@ -615,7 +628,9 @@ while a change is unknown to the controller: an outside legacy action not yet
 reported, a restart not yet seen), and the total within the budget (14 A,
 or one near the 1.9 A floor, less any external reservation). After an
 outside legacy action the total may only fall until the controller has
-reconciled the board, then the budget holds again. Once the network is quiet
+reconciled the board, then the budget holds again: while the total is over
+budget, no board whose outside action is still unreported may draw more than
+it did at the previous check (it may only fall, never fall and rise again). Once the network is quiet
 every board shows what it is asked and says `confirmed` (or, left under
 Manual control, says so); a plan that cannot fit must leave the controller
 quiet rather than looping.
@@ -636,7 +651,8 @@ after it, so two seconds later only that resend is reserved; a levels
 change applies to the states the newest operation left; under Manual
 control, everything sent. The schedule assumes each
 action lands, in order, within two seconds - not proven, which is why it is
-never `confirmed`.
+never `confirmed`. Its states are costed with the board's feed end like
+any other board's.
 
 ### 8.4 Discovery, identity and topology
 

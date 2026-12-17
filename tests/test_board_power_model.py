@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +37,7 @@ from cellar_tracker.board_power import (
     BoardSpec,
     Want,
     WantLocator,
+    bin_led_counts,
     board_bounds,
     board_illumination_ma,
 )
@@ -64,9 +67,9 @@ LOCATE_DEFAULT = (150, 120, 0)
 RACK1 = Rack("Rack 1", 14, 13)
 RACK2 = Rack("Rack 2", 7, 7)
 SPECS = [
-    BoardSpec("1A", RACK1, 0, 7, 1300.0, LOCATE_DEFAULT),
-    BoardSpec("1B", RACK1, 7, 7, 1300.0, LOCATE_DEFAULT),
-    BoardSpec("R2", RACK2, 0, 7, 750.0, LOCATE_DEFAULT),
+    BoardSpec("1A", RACK1, 0, 7, 1300.0, LOCATE_DEFAULT, din_column=1),
+    BoardSpec("1B", RACK1, 7, 7, 1300.0, LOCATE_DEFAULT, din_column=1),
+    BoardSpec("R2", RACK2, 0, 7, 750.0, LOCATE_DEFAULT, din_column=7),
 ]
 RACKS = {"Rack 1": RACK1, "Rack 2": RACK2}
 EPS = 1e-6
@@ -112,11 +115,20 @@ def firmware_pulse(colour: tuple[int, ...], level: float) -> tuple[int, ...]:
     return tuple(0 if v == 0 else min(255, max(1, int(v * level + 0.5))) for v in colour)
 
 
-def bin_led_count(rack: Rack, col: int) -> int:
-    def first(k: int) -> int:
+#: din_column of each board's YAML: where DIN enters every row. The firmware
+#: mirrors the column first when it is not 1 (bin_first_led).
+FIRMWARE_DIN = {"1A": 1, "1B": 1, "R2": 7}
+
+
+def bin_led_count(rack: Rack, col: int, din: int) -> int:
+    """LEDs logical column ``col`` owns, as bin_first_led counts them."""
+    if din != 1:
+        col = rack.cols - 1 - col
+
+    def edge(k: int) -> int:
         return (2 * k * 95 * 60 + 999) // 2000
 
-    return first(col + 1) - first(col)
+    return edge(col + 1) - edge(col)
 
 
 @lru_cache(maxsize=65536)
@@ -130,10 +142,11 @@ def firmware_draw(
     cells = "." * rack.cells if grid == BOOT_PICTURE else grid.upper()
     least = most = 0.0
     for row in range(spec.first_row, spec.first_row + spec.row_count):
-        leds = sum(bin_led_count(rack, c) for c in range(rack.cols))
+        din = FIRMWARE_DIN[spec.key]
+        leds = sum(bin_led_count(rack, c, din) for c in range(rack.cols))
         low = high = leds * IDLE_MA
         for col in range(rack.cols):
-            n = bin_led_count(rack, col)
+            n = bin_led_count(rack, col, din)
             if locator is not None:
                 cell = parse_bin(locator[0])
                 if cell != (row, col):
@@ -208,6 +221,7 @@ class World:
     budget: float = BUDGET_A
     external_a: float = 0.0
     external_peak_at_action: float = 0.0
+    pending_draw: dict[str, float] = field(default_factory=dict)
     # Commands the network drops on purpose: (board, command type name).
     blocked: set[tuple[str, str]] = field(default_factory=set)
     _asked: str = ""
@@ -274,6 +288,17 @@ class World:
             if self.asks[spec.rack.location]["manual"]
         )
 
+    def feeds(self, location: str) -> tuple:
+        """Each row's feed end from the board drawing it: the planner uses
+        the same geometry as the controller's admission."""
+        rack = RACKS[location]
+        out: list = [None] * rack.rows
+        for spec in self.specs:
+            if spec.rack.location == location:
+                for r in range(spec.first_row, spec.first_row + spec.row_count):
+                    out[r] = spec.din_column
+        return tuple(out)
+
     def targets(self) -> dict[str, Levels]:
         """Each rack's levels: one common factor over the automatic racks in
         what the Manual racks and the external reservation leave (power.py);
@@ -286,7 +311,13 @@ class World:
             if ask["locator"] is not None:
                 cell = parse_bin(ask["locator"][0])
             loads[location] = RackLoad(
-                RACKS[location], ask["grid"], ask["brightness"], cell, ask["locate"], fixed=None
+                RACKS[location],
+                ask["grid"],
+                ask["brightness"],
+                cell,
+                ask["locate"],
+                fixed=None,
+                feeds=self.feeds(location),
             )
         room = self.budget - self.external_a - self._manual_reserved()
         levels = effective_levels(loads, AMBIENT, room) if loads else {}
@@ -376,6 +407,7 @@ class World:
             drawn = sum(self.actual(k)[1] for k in self.boards)
             total = (standing_a() + self.external_a) * 1000 + drawn
             self.external_peak_at_action = max(self.external_peak_at_action, total)
+            self.pending_draw[key] = self.actual(key)[1]  # a new starting point
         self.verdicts[(type(message.payload).__name__, verdict.value)] += 1
         if board.manual and not was_manual:
             self.frozen[key] = before
@@ -510,10 +542,23 @@ class World:
                 del self.legacy_pending[key]
         if self.legacy_pending:
             # An outside action may have taken the racks over budget before
-            # the controller could know; it may only bring them back down.
+            # the controller could know. Two things hold until it has
+            # reconciled the board: the total never passes what it was right
+            # after the action (the recovery ceiling), and while over budget
+            # a board the action changed never draws more than it did at the
+            # previous check - recovery only takes it down. The other boards
+            # stay within their reservations (checked above), which the
+            # controller admitted before or within budget.
             assert total <= max(budget, self.external_peak_at_action) + EPS, (where, total)
+            for key in self.legacy_pending:
+                most = self.actual(key)[1]
+                before = self.pending_draw.get(key)
+                if total > budget and before is not None:
+                    assert most <= before + EPS, (where, key, most, before)
+                self.pending_draw[key] = most
             return
         self.external_peak_at_action = 0.0
+        self.pending_draw.clear()
         assert total <= budget, (where, total)
 
     # -- random requests
@@ -670,7 +715,7 @@ def test_legacy_actions_are_contained_and_repaired(seed):
 def test_the_model_reaches_every_kind_of_delivery():
     totals: Counter = Counter()
     events: Counter = Counter()
-    for seed in range(6):
+    for seed in range(16):  # refused locates are rare (a few per 10 runs)
         world = run(400 + seed, 120, Faults(loss=0.2, max_delay=6.0, offline=0.05, reboot=0.05))
         totals += world.verdicts
         events += world.events
@@ -964,7 +1009,11 @@ def test_a_locator_running_out_during_recovery(how):
     assert world.boards["1B"].locator is None
 
 
-MIXED = [SPECS[0], SPECS[1], BoardSpec("R2", RACK2, 0, 7, 750.0, legacy=True)]
+MIXED = [
+    SPECS[0],
+    SPECS[1],
+    BoardSpec("R2", RACK2, 0, 7, 750.0, LOCATE_DEFAULT, legacy=True, din_column=7),
+]
 
 
 @pytest.mark.parametrize("seed", range(8))
@@ -1084,7 +1133,11 @@ def test_budgets_near_the_floor(seed):
     settled_or_quiet(world)
 
 
-MIXED_1B = [SPECS[0], BoardSpec("1B", RACK1, 7, 7, 1300.0, LOCATE_DEFAULT, legacy=True), SPECS[2]]
+MIXED_1B = [
+    SPECS[0],
+    BoardSpec("1B", RACK1, 7, 7, 1300.0, LOCATE_DEFAULT, legacy=True, din_column=1),
+    SPECS[2],
+]
 
 
 @pytest.mark.parametrize("seed", range(6))
@@ -1153,3 +1206,69 @@ def test_older_board_reconnect_and_resend_at_the_same_instant():
     world.asks["Rack 2"]["brightness"] = 40
     world.advance(300)
     assert world.ctrl.range("R2").high == 0.0
+
+
+# --- feed direction (review round 3) ------------------------------------------
+
+#: LEDs per bin in logical column order, as tests/cpp/test_yaml_lambdas.cpp
+#: checks the firmware's own bin_first_led against.
+RACK1_COUNTS = [6, 5, 6, 6, 5, 6, 6, 6, 5, 6, 6, 5, 6]
+RACK2_COUNTS = [6, 6, 5, 6, 6, 5, 6]
+
+
+def test_led_counts_are_the_firmwares_for_every_column():
+    cpp = (Path(__file__).parent / "cpp" / "test_yaml_lambdas.cpp").read_text()
+    assert "rack1_counts[13] = {" + ", ".join(map(str, RACK1_COUNTS)) + "}" in cpp
+    assert "rack2_counts[7] = {" + ", ".join(map(str, RACK2_COUNTS)) + "}" in cpp
+    for spec in SPECS:
+        yaml = Path(__file__).parents[1] / "examples" / "esphome" / FIRMWARE_FILES[spec.key]
+        din = re.search(r'^  din_column: "(\d+)"', yaml.read_text(), re.MULTILINE)
+        assert din is not None and int(din.group(1)) == FIRMWARE_DIN[spec.key]
+        assert spec.din_column == FIRMWARE_DIN[spec.key]
+        counts = RACK1_COUNTS if spec.rack is RACK1 else RACK2_COUNTS
+        for col, expected in enumerate(counts):
+            assert bin_led_count(spec.rack, col, FIRMWARE_DIN[spec.key]) == expected
+            assert bin_led_counts(spec.rack.cols, col, spec.din_column) == (expected, expected)
+
+
+FIRMWARE_FILES = {"1A": "winerack1aled.yaml", "1B": "winerack1bled.yaml", "R2": "winerack2led.yaml"}
+
+
+@pytest.mark.parametrize("col", [1, 2, 4, 5])
+def test_rack2_single_column_overview_both_bounds(col):
+    """Only column col+1 lit in U at full: the bins with 6 LEDs on rack 2 are
+    3 and 6 counted from bin 7, so bins 2 and 5 draw more than bin-1 counting
+    says, bins 3 and 6 less."""
+    grid = "".join("U" if c == col else "." for r in range(7) for c in range(7))
+    levels = Levels(100, 100, AMBIENT)
+    least, most = firmware_draw(SPECS[2], grid, None, levels)
+    high_rows, low_total = board_bounds(SPECS[2], grid, None, levels)
+    assert sum(high_rows) - SPECS[2].standing_ma == pytest.approx(most)
+    assert low_total - SPECS[2].standing_ma == pytest.approx(least)
+    # Direction unknown: the dearer orientation above, the cheaper below.
+    unknown = BoardSpec("R2", RACK2, 0, 7, 750.0, LOCATE_DEFAULT, din_column=None)
+    high_u, low_u = board_bounds(unknown, grid, None, levels)
+    mirror = 6 - col
+    dear = max(RACK2_COUNTS[col], RACK2_COUNTS[mirror])
+    cheap = min(RACK2_COUNTS[col], RACK2_COUNTS[mirror])
+    per_led = 20.0 * (150 + 55) / 255
+    assert sum(high_u) - unknown.standing_ma == pytest.approx(7 * dear * per_led)
+    assert low_u - unknown.standing_ma == pytest.approx(7 * cheap * per_led)
+
+
+def test_rack2_locator_on_a_six_led_bin_within_budget():
+    """Gustav's reproduction: rack 1 W * 133 + dark * 49, rack 2 dark with an
+    indefinite white locator on A2 (6 LEDs from bin 7), both at 100 %: the
+    plan and the admission must count A2's 6 LEDs, so the firmware's draw
+    stays within 14 A."""
+    world = World(random.Random(41))
+    world.asks["Rack 1"].update(grid="W" * 133 + "." * 49, brightness=100, locate=100)
+    world.asks["Rack 2"].update(grid="." * 49, brightness=100, locate=100)
+    world.asks["Rack 2"]["locator"] = ("A2", WHITE, None)
+    world.asks["Rack 2"]["ident"] += 1
+    world.advance(90)
+    world.reached()
+    least, most = world.actual("R2")
+    assert most == pytest.approx(6 * 20.0 * 3)  # 360 mA: six white LEDs
+    total = standing_a() * 1000 + sum(world.actual(k)[1] for k in world.boards)
+    assert total <= BUDGET_A * 1000 + EPS

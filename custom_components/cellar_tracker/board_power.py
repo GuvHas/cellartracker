@@ -65,7 +65,8 @@ from .board_report import BOOT_PICTURE, Report, fingerprint, locate_colour
 from .power import (
     IDLE_MA_PER_LED,
     MA_PER_FULL_CHANNEL,
-    bin_leds,
+    Feed,
+    bin_led_counts,
     picture_rows,
     reserve,
     row_leds,
@@ -106,6 +107,16 @@ class BoardSpec:
     legacy: bool = False
     #: locate_pulse_floor_pct: the dimmest point of a locator's breath.
     pulse_floor_pct: int = 20
+    #: din_column: the column DIN enters every row at (1, or the rack's last
+    #: column, mirrored as bin_first_led does). None: not known - each row
+    #: at its dearer orientation for the most, its cheaper for the least
+    #: (a located bin at its dearer and cheaper count).
+    din_column: int | None = None
+
+    def feeds(self) -> tuple[Feed, ...]:
+        """Every rack row's feed as far as this board knows: its own rows."""
+        mine = range(self.first_row, self.first_row + self.row_count)
+        return tuple(self.din_column if r in mine else None for r in range(self.rack.rows))
 
     @property
     def standing_ma(self) -> float:
@@ -136,11 +147,13 @@ def board_bounds(
     rack = spec.rack
     mine = range(spec.first_row, spec.first_row + spec.row_count)
     standing = row_leds(rack) * IDLE_MA_PER_LED
+    feeds = spec.feeds()
     if locator is None:
         drawn = "." * rack.cells if grid == BOOT_PICTURE else grid
-        rows = picture_rows(rack, drawn, levels.level, levels.ambient)
-        high = tuple(min(rows[r], spec.strand_ma) for r in mine)
-        return high, sum(high)
+        most = picture_rows(rack, drawn, levels.level, levels.ambient, feeds)
+        least = picture_rows(rack, drawn, levels.level, levels.ambient, feeds, least=True)
+        high = tuple(min(most[r], spec.strand_ma) for r in mine)
+        return high, sum(min(least[r], spec.strand_ma) for r in mine)
     cell = parse_bin(locator[0])
     colour = locator[1]
     full = [scale_channel(int(c), levels.locate) for c in colour]
@@ -149,9 +162,9 @@ def board_bounds(
     for r in mine:
         row_high = row_low = standing
         if cell is not None and cell[0] == r and 0 <= cell[1] < rack.cols:
-            leds = bin_leds(cell[1])
-            row_high += leds * MA_PER_FULL_CHANNEL * sum(full) / 255
-            row_low += leds * MA_PER_FULL_CHANNEL * sum(floor) / 255
+            fewest, most_leds = bin_led_counts(rack.cols, cell[1], spec.din_column)
+            row_high += most_leds * MA_PER_FULL_CHANNEL * sum(full) / 255
+            row_low += fewest * MA_PER_FULL_CHANNEL * sum(floor) / 255
         high_rows.append(min(row_high, spec.strand_ma))
         low_total += min(row_low, spec.strand_ma)
     return tuple(high_rows), low_total
@@ -986,6 +999,8 @@ __all__ = [
     "BoardSpec",
     "Want",
     "WantLocator",
+    "bin_led_counts",
+    "board_bounds",
     "board_illumination_ma",
     "board_rows",
 ]
