@@ -956,6 +956,50 @@ tests connect, so in Home Assistant no boot is established yet.
   listeners and its one-second timer and deletes its Repairs issues; every
   callback of a closed link does nothing.
 
+### 8.6 Sending (stage 4B) - proposal for review
+
+**Who decides.** Once the link is up, `BoardPower` is the only admission for
+every board it has a spec for (0.0.48 boards and legacy racks). `rack_power`
+keeps working out what each rack is asked for - picture, locator, Manual
+control, and the effective levels (one common factor within the budget) - and
+hands each rack to the controller as a `Want`. It no longer sends anything
+itself for a rack the controller drives; its 0.0.47 path stays only for an
+installation with no rack board known at all.
+
+**0.0.48 boards: the integration calls the board.** Each command
+`BoardPower.step` returns goes to the board's own ESPHome action,
+`esphome.<node>_<action>` (`board_dispatch.action_call`: `paint_v2`,
+`locate_v2`, `levels_v2`, `manual_v2`, `probe_v2`, `open_v2`). `<node>` is the
+ESPHome node name Home Assistant's ESPHome integration stores with the
+board's config entry (`device_name`, dashes as underscores), never the
+device's display name. Per board the calls go one at a time, in the order
+decided. A queued call is dropped, not sent, when the link has closed, or
+when it no longer targets the board's established boot and owned session
+(it would be refused anyway). A call that cannot be made (no such action,
+the board unreachable, an exception, a timeout) changes nothing the
+controller holds: the command stays outstanding and reserved until a report
+covers it, and the ordinary retry and recovery (section 6) send it again.
+Sequenced commands are sent only in a session this run owns on an
+established boot; probes and opens are what establish them.
+
+**Older boards: still the paint blueprint.** A legacy action the controller
+admits for a legacy rack goes as the event the 0.0.47 paint blueprint
+answers (paint, locate, Manual control) with its levels on the grid sensor,
+as 0.0.47 sends them. Nothing else sends to a legacy rack.
+
+**No second sender.** The grid sensor of a rack driven by 0.0.48 boards says
+so (attribute `driver: boards`), and the paint blueprint sends nothing to
+such a rack: no paint, levels, reconnect or sync repaint. The blueprint has
+to be re-imported with 0.0.48 (as with every firmware change so far).
+
+**Lights off and decreases.** Lights off is an all-dark replace paint, a
+provable decrease: it is admitted whatever is unknown or contested (8.2.1),
+so the dashboard's Lights off always reaches every reachable board.
+
+**Reload.** Closing the link stops its timer and listeners and drops every
+queued call; a call already in flight finishes, and its report counts in
+the next run only if that run established the boot and owns the session.
+
 ## 9. Shared scenarios
 
 `tests/board_protocol_vectors.txt` lists command scenarios (tab separated, the
