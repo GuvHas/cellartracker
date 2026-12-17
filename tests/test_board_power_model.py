@@ -472,7 +472,9 @@ class World:
         while True:
             due = [m for m in self.queue if m.due <= end]
             step_to = min([m.due for m in due] + [math.floor(self.now * 2 + 1) / 2, end])
-            for board in self.boards.values():
+            # The shadows keep the same time as their boards: a hold runs
+            # out on both.
+            for board in [*self.boards.values(), *self.shadow.values()]:
                 board.tick(step_to - self.now)
             self.now = step_to
             for key in self.boards:
@@ -1519,6 +1521,92 @@ def test_the_oracle_catches_an_increase_admitted_after_the_overrun_is_known():
     world.asks["Rack 1"]["grid"] = ROW_H
     with pytest.raises(AssertionError, match="admitted"):
         world.advance(1.0)
+
+
+# --- the shadow's own clock (Gustav, 2026-12-17 16:49Z) -------------------------------
+
+BRIGHT = "W" * RACK1.cells
+DARK = "." * RACK1.cells
+
+
+def shadowed(grid: str, hold: float | None, *, manual: bool = False) -> World:
+    """1A shows ``grid`` with a white locator on A1 held ``hold`` seconds
+    (None: indefinitely), optionally under Manual control; then an outside
+    action paints 1A dark and the controller's commands to 1A are lost, so
+    it stays unreconciled and 1A has a shadow."""
+    world = World(random.Random(61))
+    world.asks["Rack 1"].update(grid=grid, brightness=60)
+    world.asks["Rack 2"].update(grid="." * RACK2.cells)
+    world.advance(60)
+    world.reached()
+    until = None if hold is None else world.now + hold
+    world.asks["Rack 1"].update(locator=("A1", WHITE, until), ident=1)
+    world.advance(1.0)
+    assert world.boards["1A"].locator is not None
+    if manual:
+        world.asks["Rack 1"]["manual"] = True
+        world.advance(1.0)
+        assert world.boards["1A"].manual
+    outside(world, "1A", DARK)
+    world.advance(0.5)
+    assert "1A" in world.shadow
+    return world
+
+
+def outside(world: World, key: str, grid: str) -> None:
+    action = Legacy("light_rack", grid=grid)
+    world.outside.append(action)
+    for name in ("Paint", "SetLevels", "Locate", "Manual"):
+        world.blocked.add((key, name))
+    world._send(True, key, action)
+
+
+def overview_ma(world: World, grid: str) -> float:
+    levels = world.boards["1A"].levels
+    return firmware_draw(world.fw["1A"], grid, None, levels)[1]
+
+
+def test_a_shadow_locator_runs_out_over_a_bright_overview():
+    world = shadowed(BRIGHT, 3.0)
+    located = world._shadow_ma("1A")
+    world.advance(5.0)
+    assert "1A" in world.legacy_pending, "still unreconciled"
+    assert world.shadow["1A"].locator is None, "the shadow's hold ran out too"
+    assert world._shadow_ma("1A") == pytest.approx(overview_ma(world, BRIGHT))
+    assert world._shadow_ma("1A") > located
+
+
+def test_a_shadow_locator_runs_out_over_a_dark_overview():
+    world = shadowed(DARK, 3.0)
+    assert world._shadow_ma("1A") > 0.0
+    world.advance(5.0)
+    assert world.shadow["1A"].locator is None
+    assert world._shadow_ma("1A") == 0.0
+
+
+def test_an_indefinite_shadow_locator_stays():
+    world = shadowed(BRIGHT, None)
+    located = world._shadow_ma("1A")
+    world.advance(60.0)
+    assert world.shadow["1A"].locator is not None
+    assert world._shadow_ma("1A") == pytest.approx(located)
+
+
+def test_a_shadow_under_manual_control_keeps_its_rows_past_the_hold():
+    world = shadowed(BRIGHT, 4.0, manual=True)
+    frozen = world._shadow_ma("1A")
+    world.advance(6.0)
+    assert world.shadow["1A"].manual
+    assert world._shadow_ma("1A") == pytest.approx(frozen), "Manual keeps what it drew"
+
+
+def test_a_second_outside_action_leaves_the_shadow_and_its_clock_alone():
+    world = shadowed(BRIGHT, 3.0)
+    outside(world, "1A", BRIGHT)
+    world.advance(5.0)
+    assert world.boards["1A"].grid == BRIGHT, "the second action landed"
+    assert world.shadow["1A"].grid == BRIGHT.upper() and world.shadow["1A"].locator is None
+    assert world._shadow_ma("1A") == pytest.approx(overview_ma(world, BRIGHT))
 
 
 def overrun_run(seed: int) -> World:
