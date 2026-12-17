@@ -144,10 +144,24 @@ def test_the_next_send_waits_for_the_confirmation():
     cellar.hass.bus.events.clear()
     ask(cellar, ROW2)
     (first,) = sends(cellar)
-    ask(cellar, "." * 49)
+    other = "." * 7 + "U" * 7 + "." * 35  # Lights off would not wait (re-review P2)
+    ask(cellar, other)
     assert len(sends(cellar)) == 1
     confirm(cellar, first)
-    assert [a["data"]["grid"] for a in sends(cellar)[-1]["actions"]] == ["." * 49]
+    assert [a["data"]["grid"] for a in sends(cellar)[-1]["actions"]] == [other]
+
+
+def test_lights_off_goes_while_an_earlier_send_waits_and_the_older_run_is_superseded():
+    cellar = legacy_cellar()
+    settled(cellar, ALL2)
+    cellar.hass.bus.events.clear()
+    ask(cellar, ROW2)
+    (first,) = sends(cellar)
+    ask(cellar, "." * 49)
+    assert len(sends(cellar)) == 2
+    dark = sends(cellar)[-1]
+    assert [a["data"]["grid"] for a in dark["actions"]] == ["." * 49]
+    assert dark["op"] != first["op"], "a new number: the older run stops at its next call"
 
 
 def test_the_sink_hears_each_send_before_the_event():

@@ -21,6 +21,7 @@ WHITE = (255, 255, 255)
 DARK = "." * 49
 ONE_ROW = "W" * 7 + "." * 42
 ALL = "W" * 49
+TWO_ROWS = "." * 7 + "W" * 7 + "." * 35
 FULL = Levels(100, 100, WHITE)
 
 
@@ -155,15 +156,129 @@ def test_manual_control_needs_no_confirmation_and_holds_everything():
 
 def test_one_send_at_a_time_so_the_board_takes_them_in_order():
     """The blueprint runs in parallel: a second send could interleave with
-    the first's calls. The next send waits for the confirmation."""
+    the first's calls. The next send waits for the confirmation (Lights off
+    aside, below)."""
     c = ctrl()
     t = settle_on(c, ALL, 0.0)
     c.want("Rack 2", Want(ONE_ROW, None, FULL))
     (first,) = legacy(c.step(t))
-    c.want("Rack 2", Want(DARK, None, FULL))
+    c.want("Rack 2", Want(TWO_ROWS, None, FULL))
     assert legacy(c.step(t + 0.5)) == [], "waits for the first to be confirmed"
     c.dispatched(SPEC.key, first.op, t + 0.6)
-    assert [a.grid for a in legacy(c.step(t + 1.0))] == [DARK]
+    assert [a.grid for a in legacy(c.step(t + 1.0))] == [TWO_ROWS]
+
+
+def resend_times(c: BoardPower, t: float, until: float) -> list[float]:
+    times = []
+    k = t + 0.5
+    while k < until:
+        if legacy(c.step(k)):
+            times.append(k)
+        k += 0.5
+    return times
+
+
+@pytest.mark.parametrize("interval", [0, 1, 2, 3])
+def test_lights_off_does_not_wait_for_an_unconfirmed_sends_retry(interval):
+    """Gustav's re-review of 62c7916 (P2): a bright send never confirmed is
+    in its 10, 20, 40 or 60 s retry wait when Lights off is asked. The dark
+    send goes at once, with a new number (the blueprint's held-up run stops
+    at its next call), and everything the bright send may light stays
+    reserved until the dark send is confirmed and settled."""
+    c = ctrl()
+    t = settle_on(c, ONE_ROW, 0.0)
+    c.want("Rack 2", Want(ALL, None, FULL))
+    (bright,) = legacy(c.step(t))
+    sends = [t, *resend_times(c, t, t + 10 + 20 + 40 + 1)]
+    assert len(sends) == 4
+    gaps = [b - a for a, b in zip(sends, sends[1:], strict=False)]
+    assert gaps == pytest.approx([10, 20, 40], abs=0.6)
+    start = sends[interval]
+    asked = start + 3.0
+    c.step(asked - 0.5)  # nothing due yet
+    high = c.range(SPEC.key).high
+    c.want("Rack 2", Want(DARK, None, FULL))
+    (dark,) = legacy(c.step(asked))
+    assert dark.grid == DARK and dark.op > bright.op
+    for later in (0.5, 5.0, 20.0):
+        c.step(asked + later)
+        assert c.range(SPEC.key).high == pytest.approx(high), "kept until confirmed"
+    c.dispatched(SPEC.key, dark.op, asked + 21.0)
+    c.step(asked + 23.5)
+    assert c.range(SPEC.key).high == pytest.approx(0.0)
+
+
+def test_lights_off_already_on_its_way_is_not_sent_twice_at_once():
+    c = ctrl()
+    t = settle_on(c, ALL, 0.0)
+    c.want("Rack 2", Want(DARK, None, FULL))
+    (dark,) = legacy(c.step(t))
+    assert [legacy(c.step(t + k * 0.5)) for k in range(1, 18)] == [[]] * 17
+
+
+# --- Manual control is delivered, retried and confirmed (re-review P2) ----------
+
+
+def manual_sends(c: BoardPower, t: float, until: float) -> list[tuple[float, Legacy]]:
+    out = []
+    k = t
+    while k < until:
+        out += [(k, a) for a in legacy(c.step(k)) if a.action == "set_manual_control"]
+        k += 0.5
+    return out
+
+
+def test_a_lost_manual_control_is_sent_again_and_awaited():
+    c = ctrl()
+    t = settle_on(c, ALL, 0.0)
+    c.want("Rack 2", Want(ALL, None, FULL, manual=True))
+    sent = manual_sends(c, t, t + 200)
+    assert len(sent) >= 4, "sent again while unconfirmed"
+    numbers = [a.op for _, a in sent]
+    assert len(set(numbers)) == len(numbers), "each with a new number"
+    gaps = [b[0] - a[0] for a, b in zip(sent, sent[1:], strict=False)]
+    assert gaps[0] == pytest.approx(10, abs=0.6) and max(gaps) <= 60.5
+    assert gaps == sorted(gaps)
+    assert c.awaiting(SPEC.key) == t, "the Repairs issue sees it waiting"
+
+
+def test_a_confirmed_manual_control_stops_the_retries_and_releases_nothing():
+    c = ctrl()
+    t = settle_on(c, ONE_ROW, 0.0)
+    c.want("Rack 2", Want(ALL, None, FULL))
+    c.step(t)  # a bright send, never confirmed
+    c.want("Rack 2", Want(ALL, None, FULL, manual=True))
+    ((at, manual),) = manual_sends(c, t + 0.5, t + 1.0)
+    high = c.range(SPEC.key).high
+    c.dispatched(SPEC.key, manual.op, at + 1.0)
+    assert manual_sends(c, at + 1.5, at + 300) == []
+    assert c.range(SPEC.key).high == pytest.approx(high), "frozen: everything kept"
+
+
+def test_an_earlier_manual_numbers_confirmation_counts():
+    """A run whose number was replaced by a retry may still have made every
+    call: its confirmation says Manual control reached every board."""
+    c = ctrl()
+    t = settle_on(c, ALL, 0.0)
+    c.want("Rack 2", Want(ALL, None, FULL, manual=True))
+    sent = manual_sends(c, t, t + 11)
+    assert len(sent) == 2
+    c.dispatched(SPEC.key, sent[0][1].op, t + 11)
+    assert c.awaiting(SPEC.key) is None
+    assert manual_sends(c, t + 11.5, t + 200) == []
+
+
+def test_back_to_automatic_while_a_manual_retry_waits():
+    c = ctrl()
+    t = settle_on(c, ALL, 0.0)
+    c.want("Rack 2", Want(ALL, None, FULL, manual=True))
+    assert len(manual_sends(c, t, t + 5)) == 1
+    c.want("Rack 2", Want(ONE_ROW, None, FULL))
+    (paint,) = legacy(c.step(t + 5.5))
+    assert paint.grid == ONE_ROW
+    c.dispatched(SPEC.key, paint.op, t + 6)
+    assert manual_sends(c, t + 6.5, t + 200) == [], "no Manual retry once it is left"
+    assert c.awaiting(SPEC.key) is None
 
 
 def test_a_finished_locator_hold_is_no_longer_reserved():
@@ -210,14 +325,17 @@ def test_manual_control_keeps_a_located_bin_past_its_hold():
     assert c.range(SPEC.key).low < row_low - 1e-9, "the frozen bin alone may be lit"
 
 
-def test_manual_control_is_sent_once_while_a_send_waits():
+def test_manual_control_goes_at_once_while_a_send_waits_and_until_confirmed():
     c = ctrl()
     t = settle_on(c, ALL, 0.0)
     c.want("Rack 2", Want(ONE_ROW, None, FULL))
     c.step(t)
     c.want("Rack 2", Want(ONE_ROW, None, FULL, manual=True))
     sent = [a for k in range(1, 200) for a in legacy(c.step(t + k * 0.5))]
-    assert [a.action for a in sent] == ["set_manual_control"]
+    assert {a.action for a in sent} == {"set_manual_control"}
+    assert sent and len(sent) >= 2, "sent at once, again until confirmed"
+    c.dispatched(SPEC.key, sent[-1].op, t + 100)
+    assert [a for k in range(1, 200) for a in legacy(c.step(t + 100 + k * 0.5))] == []
 
 
 # --- a rack of older boards is several boards (Gustav, 19:39Z P1-1) -------------

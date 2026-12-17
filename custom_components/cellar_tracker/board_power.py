@@ -86,6 +86,9 @@ SETTLE_SECONDS = 2.0
 #: up to ACK_RESEND_MAX, back to ACK_RESEND once one is confirmed.
 ACK_RESEND = 10.0
 ACK_RESEND_MAX = 60.0
+#: Manual control's latest unconfirmed send numbers kept: a confirmation of
+#: any of them counts (its run made every call).
+MANUAL_NUMBERS_KEPT = 8
 #: An older board's state from before this run: costed at its maximum.
 UNKNOWN = "?"
 #: Pictures this run can cost from a fingerprint, newest kept.
@@ -288,6 +291,17 @@ class _Board:
     schedule_sent: tuple[Any, ...] | None = None
     schedule_held: bool = False
     resend_wait: float = ACK_RESEND
+    #: Manual control's delivery, apart from what is reserved (Gustav's
+    #: re-review of 62c7916, P2): the numbers of its sends not confirmed yet,
+    #: since when it has waited, when it was last sent and the wait before
+    #: the next try; ``manual_done`` once a confirmation said it reached
+    #: every board. A confirmation settles nothing: under Manual control
+    #: everything sent stays reserved.
+    manual_ops: set[int] = field(default_factory=set)
+    manual_since: float | None = None
+    manual_last: float = -math.inf
+    manual_wait: float = ACK_RESEND
+    manual_done: bool = False
     #: When a report last showed an action from outside this controller (an
     #: older paint blueprint, an automation) on a board it drives.
     outside_at: float | None = None
@@ -421,6 +435,8 @@ class BoardPower:
             # what it was last sent again, as 0.0.47's recovery paint did;
             # anything sent before may be what it shows until that settles.
             st.schedule_sent = None
+            # A restart ends Manual control: it is delivered again.
+            st.manual_done = False
             if st.schedule:
                 # It may show anything sent before, or have restarted dark:
                 # one op, so the resend that follows settles over all of it.
@@ -606,6 +622,14 @@ class BoardPower:
         st = self._boards.get(key)
         if st is None or not st.spec.legacy or op <= 0:
             return
+        if op in st.manual_ops:
+            # Manual control reached every board: no more tries. Nothing is
+            # released by it.
+            st.manual_ops.clear()
+            st.manual_since = None
+            st.manual_wait = ACK_RESEND
+            st.manual_done = True
+            return
         for i, found in enumerate(st.schedule):
             if found.number == op and found.at == math.inf:
                 st.schedule[i] = replace(found, at=at)
@@ -625,7 +649,10 @@ class BoardPower:
         if st is None or not st.spec.legacy:
             return None
         waiting = self._unconfirmed(st)
-        return waiting[0].sent if waiting else None
+        since = [waiting[0].sent] if waiting else []
+        if st.manual_since is not None:
+            since.append(st.manual_since)
+        return min(since) if since else None
 
     @staticmethod
     def _unconfirmed(st: _Board) -> list[_Op]:
@@ -1101,8 +1128,29 @@ class BoardPower:
         if want is None or not st.online:
             return []
         pending = self._unconfirmed(st)
+        if not want.manual:
+            # Left (or never asked): no Manual retry; the picture sent next
+            # ends it on the boards (replace_rack_levels).
+            st.manual_ops.clear()
+            st.manual_since = None
+            st.manual_wait = ACK_RESEND
+            st.manual_done = False
+        dark = "." * st.spec.rack.cells
         if want.manual:
-            pass  # Manual control sends nothing that needs confirming
+            pass  # Manual control is delivered on its own schedule, below
+        elif (
+            pending
+            and want.locator is None
+            and want.grid == dark
+            and (st.schedule_sent is None or st.schedule_sent[0] != (dark, None, None))
+        ):
+            # Lights off does not wait for an unconfirmed send's retry
+            # (Gustav's re-review of 62c7916, P2): it goes now, with a new
+            # number, so a blueprint run still making the older send's calls
+            # stops at its next one. Everything the older send may light
+            # stays reserved until the dark send has settled (FIFO for the
+            # calls already made).
+            st.schedule_sent = None
         elif pending and now >= pending[-1].sent + st.resend_wait:
             # Not confirmed: it may never have been sent (no automation, a
             # failed call). Sent again, with a new number; the unconfirmed
@@ -1119,16 +1167,30 @@ class BoardPower:
         if shown and shown[1] is not None and shown[2] is not None and shown[2] <= now:
             sent = ((shown[0], None, None), *sent[1:])  # type: ignore[index]  # ended there
         if want.manual:
-            if sent is not None and sent[2]:
-                return []
-            st.schedule_held = True
-            # Manual control may freeze a located bin past its hold: no
-            # hold sent so far ends it any more.
-            st.schedule = [replace(op, hold=0.0) for op in st.schedule]
-            st.schedule_sent = (sent[0] if sent else None, sent[1] if sent else None, True)
-            # Numbered too (never settled: Manual control keeps everything
+            if st.manual_done and sent is not None and sent[2]:
+                return []  # confirmed: it reached every board
+            if st.manual_ops and now < st.manual_last + st.manual_wait:
+                return []  # waiting for its confirmation
+            if st.manual_ops:
+                # Not confirmed: perhaps no automation ran, or a call failed
+                # after some boards took it (1A but not 1B). Again, with a
+                # new number and a growing wait.
+                st.manual_wait = min(st.manual_wait * 2, ACK_RESEND_MAX)
+            if sent is None or not sent[2]:
+                st.schedule_held = True
+                # Manual control may freeze a located bin past its hold: no
+                # hold sent so far ends it any more.
+                st.schedule = [replace(op, hold=0.0) for op in st.schedule]
+                st.schedule_sent = (sent[0] if sent else None, sent[1] if sent else None, True)
+            # Numbered (never settled: Manual control keeps everything
             # reserved), so a blueprint run it supersedes stops calling.
             self._ops += 1
+            st.manual_ops.add(self._ops)
+            if len(st.manual_ops) > MANUAL_NUMBERS_KEPT:
+                st.manual_ops.discard(min(st.manual_ops))  # bounded
+            st.manual_last = now
+            if st.manual_since is None:
+                st.manual_since = now
             return [Legacy("set_manual_control", manual=True, op=self._ops)]
         if not st.schedule:
             # Whatever it shows from before this run counts until the first
@@ -1153,7 +1215,6 @@ class BoardPower:
             new_states = [(g, loc, want.levels) for g, loc, _ in self._op_states(last)]
         new = self._schedule_range(st, new_states)
         if not self._admit_legacy(key, new_states, ranges, contested):
-            dark = "." * st.spec.rack.cells
             others = sum(r.high for name, r in ranges.items() if name != key)
             from_dark = self.standing_a() + self.external_a + others + new.high
             already = sent is not None and sent[0] == (dark, None, None) and not sent[2]

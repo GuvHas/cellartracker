@@ -45,6 +45,7 @@ class Faults:
     stall: float = 0.0  # a run held up between two calls (5-30 s)
     fail: float = 0.0  # a call that fails, stopping its run
     lost_ack: float = 0.0  # a run that made every call but confirms nothing
+    fail_at: int = -1  # every run's call at this index fails (one board only)
 
 
 @dataclass
@@ -133,7 +134,7 @@ class Rack:
             self.runs.remove(run)
             return
         name, action = run.calls[run.done]
-        if self.rng.random() < self.faults.fail:
+        if self.rng.random() < self.faults.fail or run.done == self.faults.fail_at:
             self.count("failed")
             self.runs.remove(run)
             return
@@ -203,6 +204,11 @@ class Rack:
             colour = self.rng.choice([(0, 0, 0), WHITE, (255, 0, 0)])
             locator = WantLocator(f"{'ABCDEFGHIJKLMN'[row]}{col + 1}", colour, until, self.now)
         level = self.rng.choice([1, 10, 25, 50, 100])
+        if self.rng.random() < 0.1:
+            # Manual control: what is shown stays (frozen), whatever was asked.
+            self.ask = Want(self.ask.grid, self.ask.locator, self.ask.levels, manual=True)
+            self.count("manual")
+            return
         self.ask = Want(grid, locator, self.levels(level))
 
 
@@ -258,6 +264,45 @@ def test_a_run_stalled_before_lights_off_never_lights_a_half_after_it():
     assert all(set(b.grid) == {"."} for b in rack.boards.values())
 
 
+def test_manual_control_that_reached_only_1a_is_sent_again_until_both_have_it():
+    """Gustav's re-review of 62c7916 (P2): the run calls 1A, then fails on
+    1B. Unconfirmed, Manual control is sent again (a new number) until a run
+    reaches both halves; nothing reserved is released by it."""
+    rack = Rack(random.Random(3))
+    rack.ask = Want("W" * 91 + "." * 91, None, rack.levels(10))
+    rack.advance(20)
+    rack.ask = Want(rack.ask.grid, None, rack.ask.levels, manual=True)
+    rack.faults = Faults(fail_at=1)
+    rack.advance(5)
+    assert rack.boards["1A"].manual and not rack.boards["1B"].manual
+    assert rack.ctrl.awaiting(LOGICAL.key) is not None, "raised as unconfirmed"
+    high = rack.ctrl.range(LOGICAL.key).high
+    rack.faults = Faults()
+    rack.advance(30)
+    assert all(b.manual for b in rack.boards.values())
+    assert rack.ctrl.awaiting(LOGICAL.key) is None
+    assert rack.ctrl.range(LOGICAL.key).high == pytest.approx(high)
+    assert rack.events["failed"] >= 1
+
+
+def test_lights_off_during_every_retry_wait_goes_at_once():
+    """No confirmation ever comes back (no automation) for a bright send:
+    Lights off asked during each of the 10, 20, 40 and 60 s waits goes out
+    at the controller's next step."""
+    for wait in range(4):
+        rack = Rack(random.Random(4))
+        rack.advance(10)
+        rack.faults = Faults(lost_ack=1.0)
+        rack.ask = Want("W" * 91 + "." * 91, None, rack.levels(10))
+        rack.advance(3 + sum([10, 20, 40][:wait]))
+        sent = rack.send
+        rack.ask = Want("." * RACK1.cells, None, rack.levels(10))
+        rack.advance(0.5)
+        assert rack.send != sent, ("a new send at once", wait)
+        rack.advance(2.5)  # its calls land (checked after every landing)
+        assert all(set(b.grid) == {"."} for b in rack.boards.values()), wait
+
+
 # --- randomized -----------------------------------------------------------------
 
 
@@ -281,4 +326,4 @@ def test_the_random_runs_reach_every_fault():
         rack = run(1100 + seed, 80, Faults(stall=0.1, fail=0.05, lost_ack=0.05))
         for key, n in rack.events.items():
             seen[key] = seen.get(key, 0) + n
-    assert {"superseded", "failed", "stalled", "unconfirmed"} <= set(seen), seen
+    assert {"superseded", "failed", "stalled", "unconfirmed", "manual"} <= set(seen), seen
