@@ -1,0 +1,207 @@
+"""Stage 5: why a board is not confirmed, and since when it is failing.
+
+docs/board-protocol.md 8.7, with Gustav's amendments of 2026-12-17 22:42Z:
+``pending_reason`` comes from the controller's own decision - a board
+waiting for power is not failing, however long - and ``failing_since``
+counts from the original failure, which no retry restarts. Confirmation
+timing is measured from a command's first actual call.
+"""
+
+from __future__ import annotations
+
+import pytest
+from test_board_link import SPEC_1A, SPEC_R2, model, own
+
+from cellar_tracker.board_power import BoardPower, Want
+from cellar_tracker.board_protocol import Levels, Open, Probe
+from cellar_tracker.board_report import parse_report
+
+AMBER = (255, 140, 40)
+WHITE = (255, 255, 255)
+LV = Levels(50, 100, AMBER)
+ROW = "U" * 7 + "." * 42
+ALL_WHITE = "W" * 49
+
+
+class Bench:
+    """One board, the controller, and what reaches the board."""
+
+    def __init__(self, spec=SPEC_R2, budget=14.0, others=()):
+        self.spec = spec
+        self.ctrl = BoardPower([spec, *others], budget)
+        self.board = model(spec)
+        self.now = 0.0
+        own(self.ctrl, spec.key, self.board)
+        self.lose = False
+
+    def ask(self, grid, levels=LV):
+        self.ctrl.want(self.spec.rack.location, Want(grid, None, levels))
+
+    def step(self, seconds=1.0):
+        self.now += seconds
+        for key, command in self.ctrl.step(self.now):
+            if key != self.spec.key:
+                continue
+            self.ctrl.called(key, command, self.now)
+            if not self.lose or isinstance(command, (Probe, Open)):
+                self.board.accept(command)
+        self.ctrl.report(self.spec.key, parse_report(self.board.reports[-1]), self.now)
+
+    def health(self):
+        return self.ctrl.health(self.spec.key, self.now)
+
+
+def test_a_confirmed_board_has_no_reason_and_its_timing():
+    b = Bench()
+    b.ask(ROW)
+    for _ in range(3):
+        b.step()
+    h = b.health()
+    assert h["delivery"] == "confirmed"
+    assert h["pending_reason"] is None
+    assert h["failing_since"] is None
+    assert h["last_confirmed_at"] is not None and h["last_confirmed_at"] <= b.now
+    assert h["last_confirmation_ms"] is not None and h["last_confirmation_ms"] < 5000
+    assert h["slow_confirmations"] == 0
+    assert h["sent"] >= 1
+    assert h["behind"] is False
+
+
+def test_nothing_asked_is_awaiting_a_request():
+    b = Bench()
+    b.step()
+    assert b.health()["pending_reason"] == "awaiting_request"
+    assert b.health()["failing_since"] is None
+
+
+def test_a_board_waiting_for_power_is_not_failing_however_long():
+    """1A offline holding a bright picture; rack 2 asks for more than is
+    left. Everything sent was confirmed: rack 2 waits for power."""
+    b = Bench(budget=4.0, others=(SPEC_1A,))
+    b.ctrl.online(SPEC_1A.key, False, 0.0)  # unknown: held at its maximum
+    b.ask(ALL_WHITE, Levels(100, 100, WHITE))
+    for _ in range(600):
+        b.step()
+    h = b.health()
+    assert h["delivery"] == "pending"
+    assert h["pending_reason"] == "power_budget"
+    assert h["failing_since"] is None
+    assert b.ctrl.outstanding(SPEC_R2.key) == []
+
+
+def test_lost_commands_fail_from_the_original_call_and_retries_do_not_restart_it():
+    b = Bench()
+    b.lose = True
+    b.ask(ROW)
+    b.step()
+    first = b.now
+    for _ in range(4):
+        b.step()
+    assert b.health()["pending_reason"] == "awaiting_report"
+    assert b.health()["failing_since"] is None, "not yet past the 5 s retry"
+    for _ in range(70):
+        b.step()
+    h = b.health()
+    assert h["failing_since"] == pytest.approx(first)
+    assert h["retried"] >= 1
+    assert h["last_failure_reason"] == "missed_report"
+    b.lose = False
+    for _ in range(5):
+        b.step()
+    h = b.health()
+    assert h["delivery"] == "confirmed"
+    assert h["failing_since"] is None
+    assert h["slow_confirmations"] >= 1
+    assert h["slowest_confirmation_ms"] >= 60_000, "from the first call, not the retry"
+
+
+def test_a_failed_call_is_a_dispatch_failure_from_that_call():
+    b = Bench()
+    b.ask(ROW)
+    b.now += 1.0
+    sent = [(k, c) for k, c in b.ctrl.step(b.now) if k == SPEC_R2.key]
+    assert sent
+    for key, command in sent:
+        b.ctrl.call_failed(key, command, b.now, "call_failed")
+    failed_at = b.now
+    h = b.health()
+    assert h["pending_reason"] == "dispatch_failed"
+    assert h["last_failure_reason"] == "call_failed"
+    assert h["last_failure_at"] == pytest.approx(failed_at)
+    assert h["failing_since"] == pytest.approx(failed_at)
+    assert h["failed"] == len(sent)
+    for _ in range(20):
+        b.step()  # retried, delivered
+    h = b.health()
+    assert h["delivery"] == "confirmed"
+    assert h["failing_since"] is None
+    assert h["last_failure_reason"] == "call_failed", "kept for diagnostics"
+
+
+def test_a_board_whose_session_never_opens_fails_from_when_it_was_first_unowned():
+    ctrl = BoardPower([SPEC_R2], 14.0)
+    board = model(SPEC_R2)
+    ctrl.report(SPEC_R2.key, parse_report(board.reports[-1]), 0.0)
+    for t in range(1, 40):
+        ctrl.step(float(t))  # probes and opens never answered
+    h = ctrl.health(SPEC_R2.key, 39.0)
+    assert h["delivery"] == "unknown"
+    assert h["pending_reason"] == "awaiting_session"
+    assert h["failing_since"] is not None and h["failing_since"] <= 1.0
+
+
+def test_a_distrusted_board_is_topology_incomplete():
+    b = Bench()
+    b.ctrl.trusted(SPEC_R2.key, False)
+    b.step()
+    assert b.health()["pending_reason"] == "topology_incomplete"
+    assert b.health()["failing_since"] is None
+
+
+def test_an_offline_board_has_no_reason():
+    b = Bench()
+    b.ctrl.online(SPEC_R2.key, False, b.now)
+    assert b.health()["delivery"] == "offline"
+    assert b.health()["pending_reason"] is None
+    assert b.health()["failing_since"] is None
+
+
+def test_health_reports_reservation_boot_session_and_report_time():
+    b = Bench()
+    b.ask(ROW)
+    for _ in range(3):
+        b.step()
+    h = b.health()
+    assert h["reserved_a"] == pytest.approx(
+        SPEC_R2.standing_ma / 1000 + b.ctrl.range(SPEC_R2.key).high
+    )
+    assert h["boot"] == b.board.boot
+    assert h["session"] > 0
+    assert h["last_report_at"] is not None and h["last_report_at"] <= b.now
+    assert h["confirmed_levels"] == [LV.level, LV.locate, *LV.ambient]
+
+
+def test_an_older_rack_reports_its_sends_and_confirmations():
+    from cellar_tracker.board_power import BoardSpec
+    from cellar_tracker.racks import Rack
+
+    spec = BoardSpec("rack:rack 2", Rack("Rack 2", 7, 7), 0, 7, 750.0, legacy=True, din_column=7)
+    c = BoardPower([spec], 14.0)
+    c.want("Rack 2", Want(ROW, None, LV))
+    (action,) = [a for _, a in c.step(1.0)]
+    h = c.health(spec.key, 1.0)
+    assert h["delivery"] == "unconfirmed"
+    assert h["pending_reason"] == "awaiting_confirmation"
+    assert h["awaiting_since"] == 1.0
+    assert h["last_send"] == action.op and h["last_confirmed"] is None
+    assert h["next_resend_at"] == pytest.approx(11.0)
+    c.dispatched(spec.key, action.op, 2.0)
+    h = c.health(spec.key, 2.0)
+    assert h["last_confirmed"] == action.op and h["last_confirmed_at"] == 2.0
+    assert h["awaiting_since"] is None and h["next_resend_at"] is None
+    assert h["pending_reason"] is None
+    c.want("Rack 2", Want(ROW, None, LV, manual=True))
+    (manual,) = [a for _, a in c.step(3.0)]
+    assert c.health(spec.key, 3.0)["manual_delivery"] == "waiting"
+    c.dispatched(spec.key, manual.op, 4.0)
+    assert c.health(spec.key, 4.0)["manual_delivery"] == "confirmed"

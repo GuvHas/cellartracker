@@ -200,7 +200,14 @@ class BoardLink:
         #: actions (board_dispatch, docs 8.6).
         self.dispatch: BoardDispatch | None = None
         if send is None:
-            self.dispatch = BoardDispatch(hass, self._node, self._current, clock)
+            self.dispatch = BoardDispatch(
+                hass,
+                self._node,
+                self._current,
+                clock,
+                called=lambda key, command, at: self.ctrl.called(key, command, at),
+                failed=lambda key, command, at, why: self.ctrl.call_failed(key, command, at, why),
+            )
             send = self.dispatch.send
         self._send = send
         self._clock = clock

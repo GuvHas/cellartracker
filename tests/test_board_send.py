@@ -562,3 +562,37 @@ def test_superseded_work_does_not_pile_up_behind_a_slow_board():
     assert len(cellar.link.dispatch._queues[R2]) <= MAX_QUEUED
     cellar.hass.settle()
     assert given_to(esphome, "r2")[-1].grid == (ROW2 if (3 * MAX_QUEUED - 1) % 2 else DARK2)
+
+
+# --- what the dispatcher tells the controller's diagnostics (stage 5, 8.7) ------
+
+
+def test_a_call_made_is_counted_and_timed_from_the_call():
+    cellar, esphome = live()
+    want_r2(cellar)
+    cellar.ticks(3)
+    h = cellar.link.ctrl.health(R2, cellar.clock.now)
+    assert h["delivery"] == "confirmed"
+    assert h["sent"] >= 1
+    assert h["last_confirmation_ms"] is not None and h["last_confirmation_ms"] < 5000
+
+
+def test_a_failing_call_is_a_dispatch_failure_with_its_reason():
+    cellar, esphome = live()
+    esphome.raising.add("r2")
+    want_r2(cellar)
+    cellar.ticks(2)
+    h = cellar.link.ctrl.health(R2, cellar.clock.now)
+    assert h["pending_reason"] == "dispatch_failed"
+    assert h["last_failure_reason"] == "call_failed"
+    assert h["failed"] >= 1
+
+
+def test_a_missing_action_is_a_dispatch_failure_with_its_reason():
+    cellar, esphome = live()
+    esphome.unregister("r2")
+    want_r2(cellar)
+    cellar.ticks(2)
+    h = cellar.link.ctrl.health(R2, cellar.clock.now)
+    assert h["pending_reason"] == "dispatch_failed"
+    assert h["last_failure_reason"] == "no_action"

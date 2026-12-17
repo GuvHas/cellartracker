@@ -181,11 +181,18 @@ class BoardDispatch:
         node: Callable[[str], str | None],
         current: Callable[[str, Command], bool],
         clock: Callable[[], float] = time.monotonic,
+        called: Callable[[str, Command, float], None] | None = None,
+        failed: Callable[[str, Command, float, str], None] | None = None,
     ) -> None:
         self.hass = hass
         self._node = node
         self._current = current
         self._clock = clock
+        #: Told of each call made (docs 8.7: timing counts from it) and of
+        #: each call that could not be made, failed, timed out or was dropped
+        #: from a full queue, with the reason.
+        self._called = called
+        self._failed = failed
         self._queues: dict[str, list[tuple[Command, float]]] = {}
         self._draining: set[str] = set()
         self.closed = False
@@ -209,8 +216,9 @@ class BoardDispatch:
             kept.append(queue[-1])
             self.dropped += len(queue) - len(kept)
             while len(kept) > MAX_QUEUED:
-                kept.pop(0)
+                command, _ = kept.pop(0)
                 self.dropped += 1
+                self._failure(key, command, "dropped")
             self._queues[key] = kept
         if key not in self._draining:
             self._draining.add(key)
@@ -238,12 +246,17 @@ class BoardDispatch:
         finally:
             self._draining.discard(key)
 
+    def _failure(self, key: str, command: Command, reason: str) -> None:
+        if self._failed is not None:
+            self._failed(key, command, self._clock(), reason)
+
     async def _call(self, key: str, command: Command) -> None:
         action, data = action_call(command)
         node = self._node(key)
         service = f"{node}_{action}" if node else None
         if service is None or not self.hass.services.has_service("esphome", service):
             self.failed += 1
+            self._failure(key, command, "no_action")
             _LOGGER.warning(
                 "Rack board %s has no ESPHome action %s: kept reserved, sent again later",
                 key,
@@ -252,11 +265,14 @@ class BoardDispatch:
             return
         self.calls.append((key, action))
         self.made += 1
+        if self._called is not None:
+            self._called(key, command, self._clock())
         try:
             async with asyncio.timeout(CALL_TIMEOUT):
                 await self.hass.services.async_call("esphome", service, data, blocking=True)
         except TimeoutError:
             self.timed_out += 1
+            self._failure(key, command, "timed_out")
             _LOGGER.warning(
                 "Sending %s to rack board %s took over %s s: its outcome is unknown, "
                 "kept reserved, sent again later",
@@ -266,6 +282,7 @@ class BoardDispatch:
             )
         except Exception as err:  # noqa: BLE001 - any failure is the same to us
             self.failed += 1
+            self._failure(key, command, "call_failed")
             _LOGGER.warning(
                 "Sending %s to rack board %s failed (%s): kept reserved, sent again later",
                 action,

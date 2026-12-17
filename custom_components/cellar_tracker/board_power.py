@@ -247,6 +247,59 @@ class _Out:
     command: Sequenced
     sent_at: float
     retried: bool = False
+    #: Its first actual call (BoardPower.called): confirmation timing and a
+    #: failure count from it, never from a retry.
+    called_at: float | None = None
+
+
+#: A confirmation slower than this (s, from the first call) is counted.
+SLOW_CONFIRMATION = 5.0
+
+
+@dataclass
+class _Health:
+    """What diagnostics show of a board (docs 8.7): this run's counters,
+    confirmation timing, the last failure, and since when it is failing."""
+
+    sent: int = 0
+    retried: int = 0
+    failed: int = 0
+    timed_out: int = 0
+    dropped: int = 0
+    outside_actions: int = 0
+    slow_confirmations: int = 0
+    last_confirmation_ms: int | None = None
+    slowest_confirmation_ms: int | None = None
+    last_confirmed_at: float | None = None
+    last_report_at: float | None = None
+    last_failure_at: float | None = None
+    last_failure_reason: str | None = None
+    #: The last call could not be made, failed or timed out (cleared by a
+    #: call that is made).
+    dispatch_failed_at: float | None = None
+    #: Why a wanted change waits with nothing outstanding: power_budget or
+    #: contested (None: it does not wait).
+    blocked: str | None = None
+    #: Online with no owned session since.
+    unowned_since: float | None = None
+    #: Older firmware: the newest send's number, and the newest confirmed.
+    last_send: int | None = None
+    last_confirmed_send: int | None = None
+    #: A genuine delivery failure since (the original failure; sticky until
+    #: it is no longer failing).
+    failing_since: float | None = None
+
+
+def _same(a: Command, b: Command) -> bool:
+    """The same command, a retry included (same kind and numbers; a
+    locate's seconds may differ)."""
+    return (
+        type(a) is type(b)
+        and getattr(a, "boot", None) == getattr(b, "boot", None)
+        and getattr(a, "session", None) == getattr(b, "session", None)
+        and getattr(a, "pseq", None) == getattr(b, "pseq", None)
+        and getattr(a, "lseq", None) == getattr(b, "lseq", None)
+    )
 
 
 def _merged(older: _Op, newer: _Op) -> _Op:
@@ -329,6 +382,8 @@ class _Board:
     #: What Home Assistant shows of it cannot be trusted (an invalid report,
     #: an ambiguous entity, geometry or limits not vouched for): unknown.
     distrusted: bool = False
+    #: Diagnostics only (docs 8.7): never read by admission.
+    health: _Health = field(default_factory=_Health)
 
     def clear(self) -> None:
         """No session owned: nothing known, nothing outstanding."""
@@ -487,6 +542,8 @@ class BoardPower:
         if verdict not in ("accepted", "confirmed"):
             return
         seen = self.sessions.observe(key, report, now)
+        if st is not None:
+            st.health.last_report_at = now
         if st is None:
             # No spec yet (not placed): boot and session are followed, so
             # the directory can trust its placement; nothing is reserved here.
@@ -503,6 +560,7 @@ class BoardPower:
     def _kept(self, st: _Board, report: Report, now: float) -> None:
         st.observed = report
         if report.legacy != st.legacy:
+            st.health.outside_actions += 1
             # Anything may have changed: unknown until a new picture and new
             # levels, both numbered above everything sent so far, confirm.
             st.legacy = report.legacy
@@ -518,7 +576,10 @@ class BoardPower:
         if report.pseq > st.last_p or report.lseq > st.last_l:
             # Numbers this run never sent: another controller (unsupported).
             st.diverged = (report.pseq, report.lseq)
+        covered = [o for o in st.outstanding if _covered(o.command, report)]
         st.outstanding = [o for o in st.outstanding if not _covered(o.command, report)]
+        for o in covered:
+            self._confirmed(st, o, now)
         self._diverged_content(st, report, now)
         if not report.manual and not any(
             isinstance(o.command, Manual) and o.command.manual for o in st.outstanding
@@ -652,6 +713,9 @@ class BoardPower:
         st = self._boards.get(key)
         if st is None or not st.spec.legacy or op <= 0:
             return
+        if op in st.manual_ops or any(o.number == op for o in st.schedule):
+            st.health.last_confirmed_send = max(st.health.last_confirmed_send or 0, op)
+            st.health.last_confirmed_at = at
         if op in st.manual_ops:
             # Manual control reached every board: no more tries. Nothing is
             # released by it.
@@ -865,6 +929,185 @@ class BoardPower:
         also lets ten quiet minutes clear it, report or not."""
         return any([self.sessions.contested(key, now) for key in self._boards])
 
+    # --- diagnostics (docs 8.7)
+
+    def called(self, key: str, command: Command, at: float) -> None:
+        """The dispatcher made the call for ``command`` (its outcome may still
+        be unknown): timing counts from a command's first call."""
+        st = self._boards.get(key)
+        if st is None:
+            return
+        st.health.sent += 1
+        st.health.dispatch_failed_at = None
+        for o in st.outstanding:
+            if o.called_at is None and _same(o.command, command):
+                o.called_at = at
+
+    def call_failed(self, key: str, command: Command, at: float, reason: str) -> None:
+        """The call for ``command`` could not be made, failed, timed out or
+        was dropped from the queue: the command stays outstanding."""
+        st = self._boards.get(key)
+        if st is None:
+            return
+        h = st.health
+        if reason == "timed_out":
+            h.timed_out += 1
+            # Made, outcome unknown: timing counts from it.
+            for o in st.outstanding:
+                if o.called_at is None and _same(o.command, command):
+                    o.called_at = at
+        elif reason == "dropped":
+            h.dropped += 1
+        else:
+            h.failed += 1
+        h.last_failure_at, h.last_failure_reason = at, reason
+        if reason != "dropped" and h.dispatch_failed_at is None:
+            h.dispatch_failed_at = at
+
+    def _confirmed(self, st: _Board, o: _Out, now: float) -> None:
+        h = st.health
+        start = o.called_at if o.called_at is not None else o.sent_at
+        ms = max(0, round((now - start) * 1000))
+        h.last_confirmation_ms = ms
+        h.slowest_confirmation_ms = max(h.slowest_confirmation_ms or 0, ms)
+        h.last_confirmed_at = now
+        if now - start > SLOW_CONFIRMATION:
+            h.slow_confirmations += 1
+
+    def _update_health(self, st: _Board, now: float) -> None:
+        """Since when the board is genuinely failing: commands unanswered past
+        the retry, a call that failed, or a session that does not open while
+        the board reports. Waiting for power, contention or an untrusted
+        placement never count; a retry never restarts the count."""
+        h = st.health
+        key = st.spec.key
+        if not st.online:
+            h.unowned_since = None
+            h.failing_since = None
+            return
+        if self._owned(key) is None:
+            if h.unowned_since is None:
+                h.unowned_since = now
+        else:
+            h.unowned_since = None
+        origins: list[float] = []
+        missed = False
+        for o in st.outstanding:
+            start = o.called_at if o.called_at is not None else o.sent_at
+            if now >= start + RETRY_AFTER:
+                origins.append(start)
+                missed = missed or o.called_at is not None
+        if missed and h.last_failure_reason != "missed_report":
+            h.last_failure_at, h.last_failure_reason = now, "missed_report"
+        if h.dispatch_failed_at is not None and st.outstanding:
+            origins.append(h.dispatch_failed_at)
+        contested = self.sessions.contested(key, now)
+        if (
+            h.unowned_since is not None
+            and now >= h.unowned_since + RETRY_AFTER
+            and not contested
+            and not st.distrusted
+        ):
+            origins.append(h.unowned_since)
+        if not origins:
+            h.failing_since = None
+        elif h.failing_since is None:
+            h.failing_since = min(origins)
+
+    def pending_reason(self, key: str, now: float) -> str | None:
+        """Why the board is not confirmed, from the controller's own state
+        (docs 8.7); None while confirmed or offline."""
+        st = self._boards[key]
+        delivery = self.delivery(key)
+        if delivery in ("confirmed", "offline"):
+            return None
+        if st.spec.legacy:
+            if st.health.blocked is not None:
+                return st.health.blocked
+            return "awaiting_confirmation" if self.awaiting(key) is not None else None
+        if st.distrusted:
+            return "topology_incomplete"
+        if self._unknown_session(key):
+            return "contested" if self.sessions.contested(key, now) else "awaiting_session"
+        if delivery == "unconfirmed":
+            return "outside_action"
+        if st.health.dispatch_failed_at is not None and st.outstanding:
+            return "dispatch_failed"
+        if st.outstanding:
+            return "awaiting_report"
+        if self._wants.get(st.spec.rack.location) is None:
+            return "awaiting_request"
+        if st.health.blocked is not None:
+            return st.health.blocked
+        return "awaiting_report"
+
+    def health(self, key: str, now: float) -> dict[str, Any]:
+        """Everything diagnostics show of one board (docs 8.7). Times are
+        this controller's clock; the link turns them into timestamps."""
+        st = self._boards[key]
+        if st.spec.legacy:
+            return self._legacy_health(st, now)
+        self._update_health(st, max(self._now, now))
+        h = st.health
+        delivery = self.delivery(key)
+        obs = st.observed
+        want = self._wants.get(st.spec.rack.location)
+        return {
+            "delivery": delivery,
+            "pending_reason": self.pending_reason(key, now),
+            "reserved_a": st.spec.standing_ma / 1000 + self.range(key).high,
+            "behind": want is not None and delivery != "confirmed",
+            "boot": None if obs is None else obs.boot,
+            "session": None if obs is None else obs.session,
+            "confirmed_picture": None if obs is None else f"{obs.picture:08x}",
+            "confirmed_levels": (None if obs is None else [obs.level, obs.locate, *obs.ambient]),
+            "outstanding": len(st.outstanding),
+            "failing_since": h.failing_since,
+            "last_report_at": h.last_report_at,
+            "last_confirmed_at": h.last_confirmed_at,
+            "last_failure_at": h.last_failure_at,
+            "last_failure_reason": h.last_failure_reason,
+            "last_confirmation_ms": h.last_confirmation_ms,
+            "slowest_confirmation_ms": h.slowest_confirmation_ms,
+            "slow_confirmations": h.slow_confirmations,
+            "sent": h.sent,
+            "retried": h.retried,
+            "failed": h.failed,
+            "timed_out": h.timed_out,
+            "dropped": h.dropped,
+            "outside_actions": h.outside_actions,
+        }
+
+    def _legacy_health(self, st: _Board, now: float) -> dict[str, Any]:
+        """A rack of older boards (one sensor per rack, docs 8.7)."""
+        key = st.spec.key
+        h = st.health
+        pending = self._unconfirmed(st)
+        if st.manual_done:
+            manual = "confirmed"
+        elif st.manual_ops:
+            manual = "waiting"
+        else:
+            manual = None
+        if st.manual_ops:
+            resend: float | None = st.manual_last + st.manual_wait
+        elif pending:
+            resend = pending[-1].sent + st.resend_wait
+        else:
+            resend = None
+        return {
+            "delivery": self.delivery(key),
+            "pending_reason": self.pending_reason(key, now),
+            "reserved_a": st.spec.standing_ma / 1000 + self.range(key).high,
+            "awaiting_since": self.awaiting(key),
+            "last_send": h.last_send,
+            "last_confirmed": h.last_confirmed_send,
+            "last_confirmed_at": h.last_confirmed_at,
+            "next_resend_at": resend,
+            "manual_delivery": manual,
+            "sent": h.sent,
+        }
+
     def delivery(self, key: str) -> str:
         """offline, unconfirmed (a legacy action, spec 7), unknown, pending or
         confirmed: confirmed only when a
@@ -987,10 +1230,17 @@ class BoardPower:
                 out.extend((key, c) for c in self._retries(st, now, contested))
             if st.spec.legacy:
                 self._prune_schedule(st)
+        for st in self._boards.values():
+            if not st.spec.legacy:
+                self._update_health(st, now)
         ranges = {key: self.range(key) for key in self._boards}
         for key in sorted(self._boards):
             if self._boards[key].spec.legacy:
                 actions = self._next_legacy(key, now, ranges, contested)
+                if actions:
+                    st = self._boards[key]
+                    st.health.sent += 1
+                    st.health.last_send = actions[0].op
                 out.extend((key, action) for action in actions)
                 ranges[key] = self.range(key)
                 continue
@@ -1030,6 +1280,7 @@ class BoardPower:
             o.retried = True
             if again is not None:
                 self.retries += 1
+                st.health.retried += 1
                 out.append(again)
         if now >= st.recovered_at + RECOVER_AFTER:
             late = [
@@ -1071,6 +1322,7 @@ class BoardPower:
             assert number == command.lseq
             st.last_l = number
         st.outstanding.append(_Out(command, now))
+        st.health.blocked = None
         if any(isinstance(o.command, Manual) and o.command.manual for o in st.outstanding):
             self._freeze(st)
         if isinstance(command, (Paint, Locate)):
@@ -1139,7 +1391,9 @@ class BoardPower:
                 return self._send(st, command, now)
             blocked = command
         if blocked is None:
+            st.health.blocked = None
             return None
+        st.health.blocked = "contested" if contested else "power_budget"
         dark = "." * st.spec.rack.cells
         if self._sent_key(st, now) == (dark, None, None) and st.sent_levels is not None:
             return None  # already on its way through dark
