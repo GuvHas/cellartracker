@@ -64,7 +64,7 @@ def report(location="Rack 1", first=0, rows=7, rack_rows=14, cols=13, **kw) -> s
         ambient=(255, 140, 40),
         manual=False,
         strand_ma=1300 if cols == 13 else 750,
-        din_column=1 if cols == 13 else min(7, cols),
+        din_column=1 if cols == 13 else cols,
     )
     fields.update(kw)
     return format_report(Report(**fields))

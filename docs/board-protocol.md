@@ -52,7 +52,7 @@ v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|
 | `x0.0` | `x` + legacy `.` refused, each 0-4294967295 | Unsequenced (legacy) actions accepted this boot; sequenced commands refused this boot |
 | `q0` | `q` + 0-2147483647 | The challenge of the last `probe_v2` this boot answered; 0 for none (section 5.1) |
 | `e3.1849302211` | `e` + session `.` nonce: session 0-4294967295, nonce 0-2147483647, both 0 or neither | The board's current session and the nonce of the `open_v2` that made it; `e0.0` until the first open (5.2) |
-| `h1300.1` | `h` + strand limit `.` feed column: limit 1-65535 mA, column 1 to rack columns | The firmware's `strand_max_current_ma` and `din_column` substitutions. The integration costs a board only with these from a fresh report (8.5); a 12-field report is invalid |
+| `h1300.1` | `h` + strand limit `.` feed column: limit from the row's standing current (1 mA per LED) to 65535 mA, column 1 or the rack's last (`board_report.hardware_ok`, the same rule for stored records) | The firmware's `strand_max_current_ma` and `din_column` substitutions. The integration costs a board only with these from a fresh report (8.5); a 12-field report is invalid |
 
 At most 208 bytes; the longest possible report is 197 (the boards format it
 into a 208-byte buffer). The report is ASCII throughout. A report failing any check is **invalid**: the board
@@ -869,17 +869,26 @@ tests connect, so in Home Assistant no boot is established yet.
 * **Boards.** Each directory change (`SIGNAL_BOARDS`) reconfigures the
   controller (`BoardPower.reconfigure`).
 * **One accounting rule.** What is reserved is the sum of:
-  1. each reporting board with a trusted placement on a current rack: a
+  1. each reporting board with a trusted placement on a current rack whose
+     status is `reporting` or offline (unavailable, disabled, missing): a
      spec of its rows, costed as 8.2.1 says, with its trusted strand limit
      and feed column (8.4: only a fresh report's `h` field makes them
-     trusted; unknown limit: full white with standing current, 61 mA per
-     LED; unknown feed column: either end, the dearer);
+     trusted). An unknown limit costs a strand at full white with standing
+     current (61 mA per LED) at the most, and at its standing current alone
+     at the least - its real limit may cut everything lit - so no change is
+     taken for a provable decrease on the strength of it. An unknown feed
+     column costs either end (the dearer for the most, the cheaper for the
+     least);
   2. each rack the directory settles as legacy: one legacy spec over all its
      rows at full white (older firmware reports no limit), always reachable
      until 4B tracks its boards' availability;
   3. every other rack row no spec covers: full white (a board not yet
      discovered, or unplaced, may drive it);
-  4. each unplaced reporting board, on its own: the largest board maximum -
+  4. each unplaced reporting board, and each placed one whose status is
+     anything else (invalid, ambiguous, unknown location, wrong dimensions,
+     unverified: what it shows disagrees with what is trusted, so its
+     trusted limits may be obsolete, as after a reflash), on its own: the
+     largest board maximum -
      full white on every row of the largest current rack, or of the rack
      its trusted history names if that is larger. Never anything a report
      not vouched for claims, so no delayed report lowers it.
@@ -894,9 +903,12 @@ tests connect, so in Home Assistant no boot is established yet.
   status is `reporting` (its report matches the trusted placement and
   limits). Offline (unavailable, disabled, missing) it keeps its range.
   Invalid, ambiguous, unknown location, wrong dimensions or unverified, it
-  is at its maximum at once - an invalid report within that same state
-  change - and its boot and session are forgotten, so only a fresh probe,
-  a new open and reports in that session bring it back.
+  leaves the controller at once (an invalid report within that same state
+  change) and is reserved as rule 4 says; its boot and session are
+  forgotten, so only a fresh probe, a new open and reports in that session
+  bring it back - with its new limits trusted only then. A limit that
+  reaches the controller below a strand's standing current anyway is
+  costed as the standing current: no reservation is ever negative.
 * **Reports.** Each Display state change of a board whose status is
   `reporting` or `unverified` goes to the controller, placed or not: boot
   freshness, then the session. A lost session puts the board at its maximum

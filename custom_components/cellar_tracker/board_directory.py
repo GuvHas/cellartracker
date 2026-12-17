@@ -43,7 +43,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 
-from .board_report import Report
+from .board_report import Report, hardware_ok
 from .board_store import Loaded, Unreadable, VerifiedStore
 from .board_topology import Board, Directory, Known, RackShape, classify, identity
 from .const import DOMAIN, PROJECT_NAME
@@ -166,8 +166,10 @@ def _record(key: Any, value: Any) -> Known | None:
     limits = [value.get(n) for n in ("strand_ma", "din_column")]
     if any(v is None for v in limits) and any(v is not None for v in limits):
         return None  # so are its limits; a record from before 0.0.48's h field has none
-    if limits[0] is not None and placement[0] is None:
-        return None
+    if limits[0] is not None and (
+        placement[0] is None or not hardware_ok(limits[0], limits[1], value["cols"])
+    ):
+        return None  # the same rule as a report's h field
     return Known(**value)
 
 

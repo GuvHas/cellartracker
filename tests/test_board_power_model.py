@@ -24,7 +24,7 @@ import math
 import random
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -222,6 +222,9 @@ class World:
     external_a: float = 0.0
     external_peak_at_action: float = 0.0
     pending_draw: dict[str, float] = field(default_factory=dict)
+    # A board changed from outside: what the controller reserved for it (mA,
+    # illumination) when the action landed - what it admitted others against.
+    pending_reserved: dict[str, float] = field(default_factory=dict)
     # How often the no-rise-while-over-budget recovery check ran.
     recovery_checks: int = 0
     # The highest total any outside action caused (never reset).
@@ -234,13 +237,18 @@ class World:
     # Legacy actions from outside the controller (an automation).
     outside: set[int] = field(default_factory=set)
     specs: list[BoardSpec] = field(default_factory=lambda: list(SPECS))
+    # What the boards' firmware actually has (strand limits): the controller's
+    # specs may know less (unknown limit: full white) - never more.
+    firmware: list[BoardSpec] | None = None
+    ambient: tuple[int, int, int] = AMBIENT
     fifo: dict[str, float] = field(default_factory=dict)
     _targets: dict[str, Levels] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.boards: dict[str, BoardModel] = {}
         self.spec = {spec.key: spec for spec in self.specs}
-        for spec in self.specs:
+        self.fw = {spec.key: spec for spec in (self.firmware or self.specs)}
+        for spec in self.fw.values():
             self.boards[spec.key] = BoardModel(
                 location=spec.rack.location,
                 first_row=spec.first_row,
@@ -248,7 +256,7 @@ class World:
                 rack_rows=spec.rack.rows,
                 cols=spec.rack.cols,
                 boot=self._boot(),
-                ambient=AMBIENT,
+                ambient=self.ambient,
                 locate_default=LOCATE_DEFAULT,
                 strand_ma=int(spec.strand_ma),
                 din_column=FIRMWARE_DIN[spec.key],
@@ -326,13 +334,15 @@ class World:
                 feeds=self.feeds(location),
             )
         room = self.budget - self.external_a - self._manual_reserved()
-        levels = effective_levels(loads, AMBIENT, room) if loads else {}
+        levels = effective_levels(loads, self.ambient, room) if loads else {}
         out = {}
         for location, ask in self.asks.items():
             if location in levels:
-                out[location] = Levels(levels[location], ask["locate"], AMBIENT)
+                out[location] = Levels(levels[location], ask["locate"], self.ambient)
             else:
-                out[location] = self._targets.get(location, Levels(100, ask["locate"], AMBIENT))
+                out[location] = self._targets.get(
+                    location, Levels(100, ask["locate"], self.ambient)
+                )
         return out
 
     def push_wants(self, force: bool = False) -> None:
@@ -415,6 +425,7 @@ class World:
             self.external_peak_at_action = max(self.external_peak_at_action, total)
             self.outside_peak = max(self.outside_peak, total)
             self.pending_draw[key] = self.actual(key)[1]  # a new starting point
+            self.pending_reserved.setdefault(key, self.ctrl.range(key).high * 1000)
         self.verdicts[(type(message.payload).__name__, verdict.value)] += 1
         if board.manual and not was_manual:
             self.frozen[key] = before
@@ -473,6 +484,7 @@ class World:
         self.boards[key].reboot(self._boot())
         self.frozen.pop(key, None)
         self.legacy_pending.pop(key, None)
+        self.pending_reserved.pop(key, None)
         if self.spec[key].legacy and self.online[key]:
             # Home Assistant saw it drop off and come back.
             self.ctrl.online(key, False, self.now)
@@ -510,7 +522,7 @@ class World:
         board = self.boards[key]
         grid, locator, levels = self.frozen.get(key, self._drawn(board))
         located = None if locator is None else (locator[0], locator[1])
-        return firmware_draw(self.spec[key], grid, located, levels)
+        return firmware_draw(self.fw[key], grid, located, levels)
 
     def actual_ma(self, key: str) -> float:
         return self.actual(key)[1]
@@ -547,16 +559,23 @@ class World:
             # picture and levels confirmed above it.
             if not self._unreported(key) and self.ctrl.delivery(key) in ("pending", "confirmed"):
                 del self.legacy_pending[key]
+                self.pending_reserved.pop(key, None)
         if self.legacy_pending:
             # An outside action may have taken the racks over budget before
             # the controller could know. Two things hold until it has
-            # reconciled the board: the total never passes what it was right
-            # after the action (the recovery ceiling), and while over budget
-            # a board the action changed never draws more than it did at the
-            # previous check - recovery only takes it down. The other boards
-            # stay within their reservations (checked above), which the
-            # controller admitted before or within budget.
-            assert total <= max(budget, self.external_peak_at_action) + EPS, (where, total)
+            # reconciled the board. Everything else, with the changed boards
+            # counted at what the controller reserved for them when the
+            # action landed, stays within budget: the controller admitted
+            # the others against that (a command in flight may still land),
+            # and once it knows it only lets through what fits with them at
+            # their maximum. And while over budget a changed board never
+            # draws more than it did at the previous check - recovery only
+            # takes it down.
+            others = total - sum(
+                self.actual(key)[1] - min(self.actual(key)[1], self.pending_reserved[key])
+                for key in self.legacy_pending
+            )
+            assert others <= budget, (where, total, others)
             for key in self.legacy_pending:
                 most = self.actual(key)[1]
                 before = self.pending_draw.get(key)
@@ -567,6 +586,7 @@ class World:
             return
         self.external_peak_at_action = 0.0
         self.pending_draw.clear()
+        self.pending_reserved.clear()
         assert total <= budget, (where, total)
 
     # -- random requests
@@ -656,6 +676,7 @@ def run(
     budget: float = BUDGET_A,
     external_a: float = 0.0,
     keep_manual: bool = False,
+    firmware: list[BoardSpec] | None = None,
 ) -> World:
     world = World(
         random.Random(seed),
@@ -663,6 +684,7 @@ def run(
         specs=specs or list(SPECS),
         budget=budget,
         external_a=external_a,
+        firmware=firmware,
     )
     world.advance(30)
     for _ in range(steps):
@@ -1304,3 +1326,132 @@ def test_an_outside_light_rack_over_budget_only_falls_until_reconciled():
     world.reached()
     total = standing_a() * 1000 + sum(world.actual(k)[1] for k in world.boards)
     assert total <= BUDGET_A * 1000 + EPS
+
+
+# --- unknown and obsolete hardware knowledge (Gustav, 2026-12-17 13:13Z) ---------
+
+
+def unknown_limits(spec: BoardSpec) -> BoardSpec:
+    """What the controller knows of a board that has not said its limits:
+    a strand at full white, either feed end."""
+    from cellar_tracker.board_link import full_white_row_ma
+
+    return replace(
+        spec,
+        strand_ma=full_white_row_ma(spec.rack.cols),
+        strand_known=False,
+        din_column=None,
+    )
+
+
+ONE_WHITE_ROW = "W" * 7 + "." * 42
+TWO_WHITE_ROWS = "W" * 14 + "." * 35
+
+
+def test_an_unknown_limit_costs_the_least_as_dark():
+    """Full white is the most a strand with an unknown limit draws; the
+    least it can be proven to draw is nothing (its limit may be tiny)."""
+    spec = unknown_limits(MIXED[2])
+    high, low = board_bounds(spec, ONE_WHITE_ROW, None, Levels(100, 100, WHITE))
+    assert sum(high) - spec.standing_ma == pytest.approx(2400.0)
+    assert low == pytest.approx(spec.standing_ma), "no illumination can be counted on"
+
+
+def test_rack2_unknown_limit_is_no_decrease_while_contested():
+    """Gustav's reproduction: rack 2 on older firmware with a 750 mA limit the
+    controller does not know, one white row at 100 % (0.71 A drawn, 2.40 A
+    estimated) to two white rows at 20 % (0.96 A): not a decrease."""
+    world = World(
+        random.Random(51),
+        specs=[SPECS[0], SPECS[1], unknown_limits(MIXED[2])],
+        firmware=MIXED,
+        ambient=WHITE,
+    )
+    world.asks["Rack 2"].update(grid=ONE_WHITE_ROW, brightness=100)
+    world.advance(60)
+    assert world.actual("R2")[1] == pytest.approx(710.0)
+    contest(world, "1A")
+    assert world.ctrl.contested(world.now)
+    world.asks["Rack 2"].update(grid=TWO_WHITE_ROWS, brightness=20)
+    world.advance(30)
+    assert world.ctrl.contested(world.now)
+    assert world.actual("R2")[1] <= 710.0 + EPS, "no increase while contested"
+
+
+def test_rack2_unknown_limit_is_no_decrease_over_budget():
+    """The same transition while the budget has no room for it: the
+    controller must not take it for a provable decrease."""
+    spec = unknown_limits(MIXED[2])
+    ctrl = BoardPower([spec], 14.0)
+    one = Levels(100, 100, WHITE)
+    ctrl.want("Rack 2", Want(ONE_WHITE_ROW, None, one))
+    sent = ctrl.step(0.0) + ctrl.step(3.0)  # unknown at first: through dark
+    assert ONE_WHITE_ROW in [a.grid for _, a in sent if isinstance(a, Legacy)]
+    ctrl.step(6.0)  # its two seconds have passed: the schedule settles on it
+    ctrl.budget_a = spec.standing_ma / 1000 + 0.85  # no room for 0.96 A
+    ctrl.want("Rack 2", Want(TWO_WHITE_ROWS, None, Levels(20, 100, WHITE)))
+    later = ctrl.step(7.0) + ctrl.step(10.0)
+    assert not [a for _, a in later if isinstance(a, Legacy) and a.grid == TWO_WHITE_ROWS]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_random_runs_with_limits_the_controller_does_not_know(seed):
+    """Every board's strand limit and feed end unknown to the controller
+    (full white, either end) while its firmware has the real ones: every
+    bound still holds after every delivery, and it still converges."""
+    run(
+        700 + seed,
+        120,
+        Faults(loss=0.15, max_delay=4.0, offline=0.03, reboot=0.03, restart=0.02, legacy=0.03),
+        [unknown_limits(spec) for spec in SPECS],
+        firmware=SPECS,
+    )
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_random_runs_with_older_rack2_whose_limit_is_unknown(seed):
+    run(
+        720 + seed,
+        120,
+        Faults(loss=0.15, max_delay=4.0, offline=0.03, reboot=0.03, legacy=0.03),
+        [SPECS[0], SPECS[1], unknown_limits(MIXED[2])],
+        firmware=MIXED,
+    )
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_random_contested_runs_with_unknown_limits_never_rise(seed):
+    """Contention only lets provable decreases through: with limits unknown,
+    the board's actual draw must never rise while any board is contested."""
+    world = World(
+        random.Random(740 + seed),
+        Faults(loss=0.1, max_delay=3.0),
+        specs=[SPECS[0], SPECS[1], unknown_limits(MIXED[2])],
+        firmware=MIXED,
+        ambient=WHITE,
+    )
+    world.advance(30)
+    for _ in range(40):
+        world.random_ask()
+        world.advance(world.rng.choice([0.5, 2.0, 6.0]))
+    world.settle()
+    contest(world, "1B")
+    before = {key: world.actual(key)[1] for key in world.boards}
+    for _ in range(20):
+        world.random_ask()
+        world.advance(world.rng.choice([0.5, 2.0, 6.0]))
+        if not world.ctrl.contested(world.now):
+            break
+        for key in world.boards:
+            assert world.actual(key)[1] <= before[key] + EPS, key
+            before[key] = world.actual(key)[1]
+
+
+@pytest.mark.parametrize("strand", [0.0, 1.0, 39.0])
+def test_no_reservation_is_negative_whatever_limit_reaches_the_controller(strand):
+    spec = replace(MIXED[2], legacy=False, strand_ma=strand)
+    assert spec.max_illumination_ma == 0.0
+    high, low = board_bounds(spec, "W" * 49, None, Levels(100, 100, WHITE))
+    assert sum(high) >= spec.standing_ma and low >= spec.standing_ma - EPS
+    ctrl = BoardPower([spec], 14.0)
+    assert ctrl.range("R2").high >= 0.0 and ctrl.range("R2").low >= 0.0

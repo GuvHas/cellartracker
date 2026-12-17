@@ -879,7 +879,18 @@ def test_a_record_stored_before_the_h_field_still_loads_without_limits(hass):
     assert d.boards[KEY["r2"]].status == "unverified", "until a fresh report says its limits"
 
 
-@pytest.mark.parametrize("bad", [{"strand_ma": 750}, {"din_column": 7}, {"strand_ma": -1}])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"strand_ma": 750},
+        {"din_column": 7},
+        {"strand_ma": -1},
+        {"strand_ma": 0, "din_column": 7},  # Gustav: -280 mA maximum illumination
+        {"strand_ma": 1, "din_column": 7},  # -273 mA
+        {"strand_ma": 39, "din_column": 7},  # below standing (40 LEDs)
+        {"strand_ma": 750, "din_column": 3},  # neither end of the row
+    ],
+)
 def test_half_a_limits_pair_marks_the_history_damaged(hass, bad):
     healthy(hass)
     setup(hass)()

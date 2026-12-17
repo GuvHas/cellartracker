@@ -67,6 +67,9 @@ TICK = 1.0
 #: Board statuses (board_topology) that leave a board unreachable: offline,
 #: everything it may hold stays reserved.
 OFFLINE = frozenset({"unavailable", "disabled", "missing"})
+#: Statuses under which a placed board's trusted limits still hold: what it
+#: reports matches them, or it is unreachable (it keeps what it had).
+TRUSTED = frozenset({"reporting"}) | OFFLINE
 #: Statuses whose reports are followed (boot freshness, sessions, probes).
 FOLLOWED = frozenset({"reporting", "unverified"})
 _QUIET = (None, "", "unavailable", "unknown")
@@ -95,17 +98,34 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
     by_key = {location_key(rack.location): rack for rack in racks}
     specs: list[BoardSpec] = []
     covered: dict[str, set[int]] = {}
+    unsure = set(result.unplaced)
     for key, status in sorted(result.boards.items()):
         rack = by_key.get(status.location or "")
         if status.capability != REPORTING or rack is None or not status.rows:
             continue
+        if status.status not in TRUSTED:
+            # What it shows disagrees with what is trusted (a reflash with
+            # other limits, rows or feed end; a report that cannot be read):
+            # its trusted limits may be obsolete, so it is reserved as an
+            # unplaced board until a fresh report settles it.
+            unsure.add(key)
+            continue
         rows = sorted(status.rows)
+        known = status.strand_ma is not None
         strand = (
-            float(status.strand_ma)
-            if status.strand_ma is not None
-            else full_white_row_ma(rack.cols)
+            full_white_row_ma(rack.cols) if status.strand_ma is None else float(status.strand_ma)
         )
-        specs.append(BoardSpec(key, rack, rows[0], len(rows), strand, din_column=status.din_column))
+        specs.append(
+            BoardSpec(
+                key,
+                rack,
+                rows[0],
+                len(rows),
+                strand,
+                din_column=status.din_column,
+                strand_known=known,
+            )
+        )
         covered.setdefault(location_key(rack.location), set()).update(rows)
     external_ma = 0.0
     for loc, rack in sorted(by_key.items()):
@@ -114,14 +134,20 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
             # Older firmware reports neither its limit nor its feed end.
             specs.append(
                 BoardSpec(
-                    f"rack:{loc}", rack, 0, rack.rows, full_white_row_ma(rack.cols), legacy=True
+                    f"rack:{loc}",
+                    rack,
+                    0,
+                    rack.rows,
+                    full_white_row_ma(rack.cols),
+                    legacy=True,
+                    strand_known=False,
                 )
             )
             continue
         uncovered = set(range(rack.rows)) - covered.get(loc, set())
         external_ma += len(uncovered) * full_white_row_ma(rack.cols)
     largest = max((r.rows * full_white_row_ma(r.cols) for r in racks), default=0.0)
-    for key in sorted(result.unplaced):
+    for key in sorted(unsure):
         record = result.known.get(key)
         if record is not None and record.rack_rows and record.cols:
             # Trusted history (a rack since renamed or resized) only ever adds.

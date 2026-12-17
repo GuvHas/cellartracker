@@ -112,6 +112,11 @@ class BoardSpec:
     #: at its dearer orientation for the most, its cheaper for the least
     #: (a located bin at its dearer and cheaper count).
     din_column: int | None = None
+    #: Whether ``strand_ma`` is the firmware's own limit (from a fresh
+    #: report). When not, ``strand_ma`` is a strand at full white: right for
+    #: the most it may draw, never for the least - its real limit may be far
+    #: lower, so no illumination is counted on (board_bounds).
+    strand_known: bool = True
 
     def feeds(self) -> tuple[Feed, ...]:
         """Every rack row's feed as far as this board knows: its own rows."""
@@ -123,12 +128,19 @@ class BoardSpec:
         return row_leds(self.rack) * IDLE_MA_PER_LED * self.row_count
 
     @property
+    def strand_cap_ma(self) -> float:
+        """The most a strand draws: its limit, but never below its standing
+        current, which no limit cuts (a limit that low is refused on the way
+        in; this keeps every reservation non-negative regardless)."""
+        return max(self.strand_ma, row_leds(self.rack) * IDLE_MA_PER_LED)
+
+    @property
     def max_ma(self) -> float:
-        return self.strand_ma * self.row_count
+        return self.strand_cap_ma * self.row_count
 
     @property
     def max_illumination_ma(self) -> float:
-        return self.max_ma - self.standing_ma
+        return max(0.0, self.max_ma - self.standing_ma)
 
 
 @lru_cache(maxsize=8192)
@@ -148,12 +160,16 @@ def board_bounds(
     mine = range(spec.first_row, spec.first_row + spec.row_count)
     standing = row_leds(rack) * IDLE_MA_PER_LED
     feeds = spec.feeds()
+    # The least a strand is proven to draw: with its limit unknown, only its
+    # standing current (the limit may cut it to nothing lit).
+    cap = spec.strand_cap_ma
+    floor_cap = cap if spec.strand_known else standing
     if locator is None:
         drawn = "." * rack.cells if grid == BOOT_PICTURE else grid
         most = picture_rows(rack, drawn, levels.level, levels.ambient, feeds)
         least = picture_rows(rack, drawn, levels.level, levels.ambient, feeds, least=True)
-        high = tuple(min(most[r], spec.strand_ma) for r in mine)
-        return high, sum(min(least[r], spec.strand_ma) for r in mine)
+        high = tuple(min(most[r], cap) for r in mine)
+        return high, sum(min(least[r], floor_cap) for r in mine)
     cell = parse_bin(locator[0])
     colour = locator[1]
     full = [scale_channel(int(c), levels.locate) for c in colour]
@@ -165,8 +181,8 @@ def board_bounds(
             fewest, most_leds = bin_led_counts(rack.cols, cell[1], spec.din_column)
             row_high += most_leds * MA_PER_FULL_CHANNEL * sum(full) / 255
             row_low += fewest * MA_PER_FULL_CHANNEL * sum(floor) / 255
-        high_rows.append(min(row_high, spec.strand_ma))
-        low_total += min(row_low, spec.strand_ma)
+        high_rows.append(min(row_high, cap))
+        low_total += min(row_low, floor_cap)
     return tuple(high_rows), low_total
 
 
@@ -583,7 +599,7 @@ class BoardPower:
         lows: list[float] = []
         for g, loc, lv in states:
             if g == UNKNOWN:  # anything, dark included
-                rows.append((st.spec.strand_ma,) * st.spec.row_count)
+                rows.append((st.spec.strand_cap_ma,) * st.spec.row_count)
                 lows.append(st.spec.standing_ma)
                 continue
             high_rows, low = board_bounds(st.spec, g, loc, lv)

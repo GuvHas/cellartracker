@@ -9,6 +9,8 @@ opens go to an injected sender that only these tests connect.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from test_board_directory import KEY, RACKS, Hass, add_board
 from test_board_directory import setup as setup_directory
@@ -124,11 +126,12 @@ class Cellar:
     """Home Assistant with the directory, the link and three board models
     whose Display state is the newest report each published."""
 
-    def __init__(self, *, boards=("1a", "1b", "r2"), connect=True, disabled=()):
+    def __init__(self, *, boards=("1a", "1b", "r2"), connect=True, disabled=(), specs=None):
         self.hass = Hass()
         self.clock = Clock()
         self.racks = list(RACKS)
-        self.models = {name: model(NAMES[name], BOOTS[name]) for name in boards}
+        specs = {**NAMES, **(specs or {})}
+        self.models = {name: model(specs[name], BOOTS[name]) for name in boards}
         self.sent: list[tuple[str, object]] = []
         for name in boards:
             add_board(
@@ -431,13 +434,13 @@ def test_trusted_limits_and_feed_columns_come_from_the_fresh_reports():
 def test_an_unknown_strand_limit_is_full_white_with_standing_current():
     result = Directory(
         boards={
-            "b": BoardStatus("b", "b", "unverified", "reporting", "rack 2", frozenset(range(7)))
+            "b": BoardStatus("b", "b", "unavailable", "reporting", "rack 2", frozenset(range(7)))
         },
         racks={"rack 2": RackStatus("rack 2", "unknown", frozenset(), frozenset(range(7)), ())},
     )
     specs, external = board_specs(result, [RACK2])
     assert specs[0].strand_ma == full_white_row_ma(7) == 40 * 61
-    assert specs[0].din_column is None
+    assert specs[0].din_column is None and not specs[0].strand_known
     assert specs[0].max_ma == 7 * 40 * 61
     assert external == 0.0
 
@@ -480,16 +483,28 @@ def at_max(ctrl, key, spec) -> bool:
     return ctrl.range(key).high * 1000 == pytest.approx(spec.max_illumination_ma)
 
 
+def held_as_unplaced(ctrl, key, others) -> bool:
+    """No longer costed from its reports: reserved as an unplaced board (the
+    largest board maximum) and its rows at full white."""
+    largest = 14 * 74 * 61
+    return (
+        key not in ctrl.board_keys()
+        and reserved_ma(ctrl) >= others_ma(ctrl, *others) + largest - 1e-6
+    )
+
+
 def test_a_malformed_report_puts_a_dark_board_at_its_maximum_at_once():
     cellar = Cellar()
     cellar.owned_all()
     ctrl, key = cellar.link.ctrl, KEY["1a"]
     assert ctrl.range(key).high == 0.0, "1A dark, as reported"
+    others = (KEY["1b"], KEY["r2"])
     cellar.set_state("1a", "v1|garbage")  # one state change
-    assert at_max(ctrl, key, ctrl.spec(key))
-    assert ctrl.delivery(key) == "unknown"
+    assert held_as_unplaced(ctrl, key, others)
     cellar.publish("1a")  # valid again: recovered through a fresh probe and open
-    assert at_max(ctrl, key, ctrl.spec(key)), "not on the strength of one report"
+    assert key not in ctrl.board_keys() or at_max(ctrl, key, ctrl.spec(key)), (
+        "not on the strength of one report"
+    )
     cellar.ticks(20)
     assert ctrl.session_owned(key) and ctrl.range(key).high == 0.0
 
@@ -507,7 +522,7 @@ def test_an_ambiguous_display_state_puts_the_board_at_its_maximum():
     cellar.hass.bus.deliver("entity_registry_updated", {"action": "create"})
     cellar.hass.settle()
     assert directory(cellar.hass).boards[key].status == "ambiguous"
-    assert at_max(ctrl, key, ctrl.spec(key))
+    assert held_as_unplaced(ctrl, key, (KEY["1b"], KEY["r2"]))
 
 
 @pytest.mark.parametrize("how", ["wrong_dimensions", "unknown_location", "unverified"])
@@ -525,7 +540,7 @@ def test_incompatible_or_unverified_geometry_puts_the_board_at_its_maximum(how):
     cellar.models["r2"]._publish()
     cellar.publish("r2")
     assert directory(cellar.hass).boards[key].status == how
-    assert at_max(ctrl, key, ctrl.spec(key))
+    assert held_as_unplaced(ctrl, key, (KEY["1a"], KEY["1b"]))
     assert ctrl.range(KEY["1a"]).high == 0.0, "1A unaffected"
 
 
@@ -576,3 +591,55 @@ def test_a_reload_while_a_board_stays_disabled_keeps_it_offline():
     cellar.ticks(20)
     assert probes_to(cellar, KEY["1b"]) == []
     assert KEY["1b"] not in cellar.link._reachable
+
+
+def reserved_ma(ctrl) -> float:
+    return ctrl.reserved_a() * 1000
+
+
+def others_ma(ctrl, *keys) -> float:
+    """What the other boards hold reserved, standing current included."""
+    return sum(ctrl.range(k).high * 1000 + ctrl.spec(k).standing_ma for k in keys)
+
+
+def reflash(cellar, name, spec, boot_step=11):
+    cellar.models[name] = model(spec, BOOTS[name] + boot_step)
+    cellar.publish(name)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (1300.0, 1500.0),  # the old maximum would underestimate the new board
+        (1500.0, 750.0),  # a lower claim must not release anything early
+    ],
+)
+def test_a_reflash_with_other_limits_is_reserved_conservatively(before, after):
+    cellar = Cellar(specs={"1a": replace(SPEC_1A, strand_ma=before)})
+    cellar.owned_all()
+    ctrl, key = cellar.link.ctrl, KEY["1a"]
+    assert ctrl.spec(key).strand_ma == before
+    reflash(cellar, "1a", replace(SPEC_1A, strand_ma=after))
+    assert directory(cellar.hass).boards[key].status == "unverified"
+    floor = others_ma(ctrl, KEY["1b"], KEY["r2"]) + 7 * max(before, after, 74 * 61)
+    assert reserved_ma(ctrl) >= floor - 1e-6, "full white until fresh evidence"
+    cellar.ticks(20)  # probed, fresh: the new limit is trusted
+    assert directory(cellar.hass).boards[key].status == "reporting"
+    assert ctrl.spec(key).strand_ma == after
+
+
+@pytest.mark.parametrize("change", ["rows", "feed"])
+def test_a_reflash_with_other_geometry_or_feed_is_reserved_conservatively(change):
+    cellar = Cellar()
+    cellar.owned_all()
+    ctrl, key = cellar.link.ctrl, KEY["r2"]
+    held = reserved_ma(ctrl)
+    new = BoardSpec("X", RACK2, 0, 5, 750.0) if change == "rows" else SPEC_R2
+    cellar.models["r2"] = model(new, BOOTS["r2"] + 3)
+    if change == "feed":
+        cellar.models["r2"] = replace(cellar.models["r2"], din_column=1, reports=[])
+        cellar.models["r2"]._publish()
+    cellar.publish("r2")
+    assert directory(cellar.hass).boards[key].status == "unverified"
+    assert reserved_ma(ctrl) >= held
+    assert reserved_ma(ctrl) >= others_ma(ctrl, KEY["1a"], KEY["1b"]) + 7 * 40 * 61 - 1e-6

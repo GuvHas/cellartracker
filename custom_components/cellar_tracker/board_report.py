@@ -37,6 +37,8 @@ import re
 import zlib
 from dataclasses import dataclass
 
+from .power import IDLE_MA_PER_LED, bin_first_led
+
 PROTOCOL = 1
 #: The picture a board holds after it boots, before anything is sent.
 BOOT_PICTURE = "-"
@@ -228,19 +230,32 @@ def parse_report(text: str | None) -> Report:
     )
 
 
+def hardware_ok(strand_ma: object, din_column: object, cols: int) -> bool:
+    """A strand limit and feed column a board can have: the limit an int from
+    the row's standing current (1 mA per LED, which no limit cuts) to
+    MAX_STRAND_MA, DIN entering at either end of the row (column 1 or the
+    last). The one rule for reports and stored records alike."""
+    if not all(type(v) is int for v in (strand_ma, din_column, cols)):
+        return False
+    assert isinstance(strand_ma, int) and isinstance(din_column, int)
+    standing = bin_first_led(cols) * IDLE_MA_PER_LED
+    return standing <= strand_ma <= MAX_STRAND_MA and din_column in (1, cols)
+
+
 def _hardware(field: str, cols: int) -> tuple[int, int]:
     strand_text, din_text = _ints(_prefixed(field, "h", "hardware"), 2, "hardware")
-    return (
-        _uint(strand_text, "hardware", 1, MAX_STRAND_MA),
-        _uint(din_text, "hardware", 1, cols),
-    )
+    strand_ma = _uint(strand_text, "hardware", 1, MAX_STRAND_MA)
+    din_column = _uint(din_text, "hardware", 1, cols)
+    if not hardware_ok(strand_ma, din_column, cols):
+        raise ReportError("hardware", field)
+    return strand_ma, din_column
 
 
 def format_report(report: Report) -> str:
     """The report as a board publishes it (the inverse of parse_report)."""
     if not _location_ok(report.location):
         raise ReportError("location", report.location)
-    if not (1 <= report.strand_ma <= MAX_STRAND_MA and 1 <= report.din_column <= report.cols):
+    if not hardware_ok(report.strand_ma, report.din_column, report.cols):
         raise ReportError("hardware", f"{report.strand_ma}.{report.din_column}")
     r, g, b = report.ambient
     return (

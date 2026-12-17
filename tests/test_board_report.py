@@ -291,13 +291,16 @@ def test_a_report_carries_its_strand_limit_and_feed_column():
     configured with, so the integration never assumes either."""
     r = parse_report(REPORT.replace("|h1300.1", "|h1500.13"))
     assert (r.strand_ma, r.din_column) == (1500, 13)
+    assert parse_report(REPORT.replace("|h1300.1", "|h74.1")).strand_ma == 74, "standing only"
     assert format_report(r).endswith("|e3.1849302211|h1500.13")
 
 
 @pytest.mark.parametrize(
     "bad",
     ["|h", "|h1300", "|h0.1", "|h65536.1", "|h1300.0", "|h1300.14", "|h1300.1.2", "|g1300.1",
-     "|h01300.1", "|h1300.-1"],
+     "|h01300.1", "|h1300.-1",
+     "|h73.1",  # below the row's standing current (74 LEDs at 1 mA)
+     "|h1300.5"],  # DIN enters a row at either end: column 1 or 13
 )  # fmt: skip
 def test_a_bad_strand_limit_or_feed_column_is_refused(bad):
     with pytest.raises(ReportError) as caught:
@@ -329,3 +332,12 @@ def test_the_longest_report_fits_a_text_sensor():
     assert parse_report(longest).probe == 2147483647
     assert len(longest.encode()) == 197
     assert len(longest.encode()) <= 208  # bytes, as the boards' buffer
+
+
+def test_reports_and_stored_records_share_one_hardware_rule():
+    from cellar_tracker.board_report import hardware_ok
+
+    assert hardware_ok(1300, 1, 13) and hardware_ok(750, 7, 7) and hardware_ok(40, 1, 7)
+    for strand, din, cols in [(0, 1, 7), (1, 7, 7), (39, 7, 7), (65536, 1, 7), (750, 3, 7),
+                              (750, 0, 7), (750, 8, 7), (True, 1, 7), (750.0, 1, 7)]:  # fmt: skip
+        assert not hardware_ok(strand, din, cols), (strand, din, cols)
