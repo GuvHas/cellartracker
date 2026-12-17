@@ -1166,6 +1166,76 @@ so the dashboard's Lights off always reaches every reachable board.
 queued call; a call already in flight finishes, and its report counts in
 the next run only if that run established the boot and owns the session.
 
+### 8.7 Diagnostics and the dashboard (stage 5) - PROPOSAL
+
+For Gustav's review before any code (stage 4B approved 2026-12-17 22:05Z).
+It covers the rest of the 0.0.48 priorities: per-board diagnostics, detecting
+missed or delayed commands (P2) and board health on the dashboard (P3).
+Phase 7 (README, release notes, version bump) stays separate.
+
+**1. A delivery sensor per board.** Each 0.0.48 board gets one diagnostic
+enum sensor, *Delivery*, attached to the board's existing ESPHome device
+(matched by its MAC, so it appears on the board's own device page, not on a
+device of the integration's). States are `BoardPower.delivery`: `confirmed`,
+`pending`, `unknown`, `unconfirmed` and `offline`. Attributes:
+
+- `rack`, `rows` (e.g. `A-G`) and `firmware` (`reporting`);
+- `reserved_a`: what the controller holds for the board (standing + highest);
+- `confirmed_picture` and `confirmed_levels`: the fingerprint id and levels
+  the board last reported for this run's session; `behind`: whether that is
+  not what is asked now;
+- `boot`, `session` and `last_report` (seconds since the last report);
+- `outstanding` (commands sent and not yet covered by a report) and
+  `oldest_outstanding` (seconds);
+- this run's counters: `sent`, `retried`, `dropped` (queue revalidation or
+  cap), `timed_out`, `refused`, `legacy_actions` (section 7) and
+  `outside_actions`;
+- `slow_confirmations`: confirmations that took more than 5 s from the call.
+
+A rack of older boards cannot be told apart board by board (0.0.47 reports
+nothing), so it gets one *Delivery* sensor per rack instead, on the
+integration's rack device, always `unconfirmed` or `offline`, with
+`awaiting` (seconds since the oldest send still waiting), `last_send`,
+`last_confirmed`, `resend_in`, `manual_delivery` (`confirmed`, `waiting`,
+none) and the same counters where they apply.
+
+**2. Missed and delayed commands.** A 0.0.48 board online but not
+`confirmed` for 60 s while something is asked raises a new Repairs issue,
+`board_unconfirmed` (naming the boards; cleared once confirmed), the
+counterpart of `rack_sends_unconfirmed`. Delayed confirmations are counted
+(`slow_confirmations`), not raised.
+
+**3. Diagnostics download.** The config entry's diagnostics gain a `boards`
+section: each board's directory record (MAC redacted to its last three
+bytes), delivery, counters, reservation, the last report text and the
+controller's budget, external reservation and drivers.
+
+**4. The lighting API and the dashboard.** `/api/cellartracker/lighting`
+(open to every signed-in user, like the inventory) adds per rack a
+`boards` list - `{name, rows, delivery, since}` - and a rack `delivery`,
+the least good of its boards. The rack status card shows one small chip per
+board - *1A*, *1B*, *Rack 2* - with a tick when confirmed, an hourglass and
+the seconds while pending, a question mark for unknown, *unconfirmed* in
+amber for older firmware, and red for offline. The power line shows the
+estimate as *x.x of 14 A*, with *estimate incomplete* when it is. Tapping a
+chip shows the board's last report age, retries and timeouts. Opening the
+page still lights nothing; non-admin users see the same.
+
+**Decisions for Gustav**
+
+1. Attach the per-board sensor to the ESPHome board device (recommended)
+   rather than to a device of the integration's.
+2. One sensor per older rack (recommended): the boards of an older rack
+   cannot be told apart.
+3. Add the `board_unconfirmed` Repairs issue after 60 s (recommended), or
+   only show it on the sensor and the dashboard.
+4. Chips always visible, compact (recommended), or only when a board is not
+   confirmed.
+
+Tests first throughout: sensors and attributes against the controller and
+the real setup lifecycle, the API with the board link, the dashboard with
+screenshots against a mock Home Assistant (light and dark, phone width).
+
 ## 9. Shared scenarios
 
 `tests/board_protocol_vectors.txt` lists command scenarios (tab separated, the
