@@ -1,0 +1,233 @@
+"""Stage 4B: commands reach the boards through their ESPHome actions (0.0.48).
+
+The link's own dispatcher (board_dispatch.BoardDispatch) against mocked
+ESPHome actions: each board's ``esphome.<node>_<action>`` runs the board
+model and publishes its Display state, as the firmware does. Calls may fail,
+be delayed (queued, not yet run), find the board gone, or outlive a reload.
+"""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+from test_board_directory import KEY
+from test_board_link import Cellar
+
+from cellar_tracker.board_power import RETRY_AFTER, Want
+from cellar_tracker.board_protocol import (
+    Levels,
+    Locate,
+    Manual,
+    Open,
+    Paint,
+    Probe,
+    SetLevels,
+)
+from conftest import FakeServices
+
+LV = Levels(60, 100, (255, 140, 40))
+DARK2 = "." * 49
+ROW2 = "U" * 7 + "." * 42
+
+
+def command_of(action, data):
+    """The board_protocol command an ESPHome action call stands for."""
+    boot = int(data["boot"], 16)
+    if action in ("probe_v2", "open_v2"):
+        return (Probe if action == "probe_v2" else Open)(boot, data["nonce"])
+    session = int(data["session"])
+    if action == "manual_v2":
+        return Manual(boot, data["pseq"], data["manual"], session=session)
+    levels = Levels(
+        data["level"],
+        data["locate_level"],
+        (data["ambient_r"], data["ambient_g"], data["ambient_b"]),
+    )
+    if action == "levels_v2":
+        return SetLevels(boot, data["lseq"], levels, session=session)
+    if action == "locate_v2":
+        return Locate(
+            boot, data["pseq"], data["lseq"], data["grid"], data["bin_id"],
+            (data["r"], data["g"], data["b"]), data["seconds"], levels, session=session,
+        )  # fmt: skip
+    return Paint(
+        boot, data["pseq"], data["lseq"], data["grid"], data["replace"], levels, session=session
+    )
+
+
+class Esphome:
+    """Each board's v2 actions, registered as the ESPHome integration does."""
+
+    ACTIONS = ("paint_v2", "locate_v2", "levels_v2", "manual_v2", "probe_v2", "open_v2")
+
+    def __init__(self, cellar: Cellar):
+        self.cellar = cellar
+        hass = cellar.hass
+        hass.services = FakeServices(hass)
+        entries = {}
+        hass.config_entries = types.SimpleNamespace(async_get_entry=entries.get)
+        from homeassistant.helpers import device_registry as dr
+
+        self.raising: set[str] = set()
+        self.calls: list[tuple[str, str]] = []
+        #: What each board was actually given: (board, command).
+        self.given: list[tuple[str, object]] = []
+        for name in cellar.models:
+            entry_id = f"esphome_{name}"
+            entries[entry_id] = types.SimpleNamespace(
+                domain="esphome", data={"device_name": f"winerack{name}led"}
+            )
+            dr.async_get(hass).devices[f"dev_{name}"].config_entries = {entry_id}
+            for action in self.ACTIONS:
+                hass.services.async_register(
+                    "esphome", f"winerack{name}led_{action}", self._handler(name, action)
+                )
+
+    def _handler(self, name, action):
+        async def handle(call):
+            self.calls.append((name, action))
+            if name in self.raising:
+                raise RuntimeError(f"winerack{name}led is not connected")
+            board = self.cellar.models[name]
+            command = command_of(action, call.data)
+            self.given.append((name, command))
+            board.accept(command)
+            # The firmware publishes; the outer settle runs what that starts.
+            entity = f"sensor.winerack{name}led_display_state"
+            self.cellar.hass.states._states[entity] = board.reports[-1]
+            self.cellar.hass.bus.deliver("state_changed", {"entity_id": entity})
+
+        return handle
+
+    def unregister(self, name):
+        for action in self.ACTIONS:
+            self.cellar.hass.services.registered.pop(("esphome", f"winerack{name}led_{action}"))
+
+
+def live() -> tuple[Cellar, Esphome]:
+    cellar = Cellar(connect=False)  # no injected sender: the real dispatcher
+    esphome = Esphome(cellar)
+    cellar.owned_all()
+    return cellar, esphome
+
+
+def want_r2(cellar, grid=ROW2):
+    cellar.link.ctrl.want("Rack 2", Want(grid, None, LV))
+
+
+R2 = KEY["r2"]
+
+
+def test_boards_are_established_and_opened_through_their_esphome_actions():
+    cellar, esphome = live()
+    sent = {(name, action) for name, action in esphome.calls}
+    for name in ("1a", "1b", "r2"):
+        assert (name, "probe_v2") in sent and (name, "open_v2") in sent
+    assert {a for _, a in esphome.calls} <= {"probe_v2", "open_v2"}, "nothing asked yet"
+
+
+def test_a_wanted_picture_is_sent_and_confirmed():
+    cellar, esphome = live()
+    want_r2(cellar)
+    cellar.ticks(3)
+    assert cellar.models["r2"].grid == ROW2.upper()
+    assert cellar.link.ctrl.delivery(R2) == "confirmed"
+    assert ("r2", "paint_v2") in esphome.calls
+
+
+def test_no_sequenced_command_before_the_session_is_owned():
+    cellar = Cellar(connect=False)
+    esphome = Esphome(cellar)
+    want_r2(cellar)
+    cellar.ticks(1)
+    firsts = [a for n, a in esphome.calls if n == "r2"]
+    assert firsts and firsts[0] == "probe_v2"
+    before_open = firsts[: firsts.index("open_v2")] if "open_v2" in firsts else firsts
+    assert set(before_open) <= {"probe_v2"}
+
+
+def test_a_failing_call_keeps_the_reservation_and_is_sent_again():
+    cellar, esphome = live()
+    esphome.raising.add("r2")
+    want_r2(cellar)
+    cellar.ticks(2)
+    ctrl = cellar.link.ctrl
+    assert cellar.link.dispatch.failed >= 1
+    assert ctrl.delivery(R2) == "pending"
+    assert ctrl.range(R2).high > 0.0, "the picture that may have landed stays reserved"
+    esphome.raising.clear()
+    cellar.ticks(int(RETRY_AFTER) + 2)
+    assert ctrl.delivery(R2) == "confirmed", "the retry got through"
+
+
+def test_a_board_whose_actions_are_gone_keeps_its_reservation():
+    cellar, esphome = live()
+    esphome.unregister("r2")
+    want_r2(cellar)
+    cellar.ticks(2)
+    assert cellar.link.dispatch.failed >= 1
+    assert cellar.link.ctrl.delivery(R2) == "pending"
+    assert cellar.link.ctrl.range(R2).high > 0.0
+
+
+def test_a_delayed_call_for_a_lost_session_is_dropped_not_sent():
+    cellar, esphome = live()
+    want_r2(cellar)
+    cellar.clock.now += 1.0
+    cellar.link.send_due()  # queued, not yet run
+    # Meanwhile another controller opens a session on rack 2.
+    board = cellar.models["r2"]
+    board.accept(Open(board.boot, 999))
+    cellar.publish("r2")  # this run's session is lost
+    calls = len(esphome.calls)
+    cellar.hass.settle()
+    assert cellar.link.dispatch.dropped >= 1
+    assert ("r2", "paint_v2") not in esphome.calls[calls:]
+    assert board.grid != ROW2.upper()
+
+
+def test_a_reload_drops_every_queued_call():
+    cellar, esphome = live()
+    want_r2(cellar)
+    cellar.clock.now += 1.0
+    cellar.link.send_due()  # queued
+    old = cellar.link
+    cellar.unload()
+    calls = len(esphome.calls)
+    cellar.hass.settle()
+    assert esphome.calls[calls:] == [], "an unloaded link sends nothing"
+    assert old.dispatch.closed
+
+
+def test_a_board_going_unavailable_while_its_call_waits():
+    cellar, esphome = live()
+    want_r2(cellar)
+    cellar.clock.now += 1.0
+    cellar.link.send_due()
+    esphome.raising.add("r2")  # ESPHome cannot reach it any more
+    cellar.set_state("r2", "unavailable")  # the queued call runs, and fails
+    ctrl = cellar.link.ctrl
+    assert ctrl.delivery(R2) == "offline"
+    assert ctrl.range(R2).high > 0.0, "everything it may hold stays reserved"
+
+
+def test_each_command_is_sent_once_retries_aside():
+    cellar, esphome = live()
+    for grid in (ROW2, DARK2, ROW2):
+        want_r2(cellar, grid)
+        cellar.ticks(1)
+    cellar.ticks(3)
+    given = [c for n, c in esphome.given if n == "r2" and not isinstance(c, (Probe, Open))]
+    assert given, "something was painted"
+    assert len(given) == len(set(given)), "no command twice"
+    assert cellar.link.dispatch.failed == 0 and cellar.link.ctrl.retries == 0
+    assert cellar.link.ctrl.delivery(R2) == "confirmed"
+
+
+@pytest.mark.parametrize("name", ["1a", "1b"])
+def test_rack1_boards_get_their_own_node(name):
+    cellar, esphome = live()
+    cellar.link.ctrl.want("Rack 1", Want("U" * 182, None, LV))
+    cellar.ticks(3)
+    assert (name, "paint_v2") in esphome.calls

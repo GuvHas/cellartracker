@@ -371,9 +371,11 @@ class FakeDeviceRegistry:
         name_by_user=None,
         connections=frozenset(),
         disabled_by=None,
+        config_entries=frozenset(),
     ):
         self.devices[device_id] = types.SimpleNamespace(
             id=device_id,
+            config_entries=set(config_entries),
             name=name,
             name_by_user=name_by_user,
             manufacturer=manufacturer,
@@ -1130,7 +1132,9 @@ class FakeServices:
     def has_service(self, domain, service):
         return (domain, service) in self.registered
 
-    async def async_call(self, domain, service, data=None, *, return_response=False):
+    async def async_call(
+        self, domain, service, data=None, *, blocking=False, return_response=False
+    ):
         entry = self.registered[(domain, service)]
         validated = entry.schema(dict(data or {})) if entry.schema else dict(data or {})
         call = ServiceCall(self.hass, domain, service, validated, return_response=return_response)

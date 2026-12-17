@@ -9,9 +9,16 @@ the session as a decimal string.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from typing import Any
 
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
+
 from .board_protocol import Command, Levels, Locate, Manual, Open, Paint, Probe, SetLevels
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _boot(boot: int) -> str:
@@ -75,3 +82,105 @@ def action_call(command: Command) -> tuple[str, dict[str, Any]]:
     if isinstance(command, Open):
         return "open_v2", {"boot": _boot(command.boot), "nonce": command.nonce}
     raise TypeError(f"not a sequenced command: {command!r}")
+
+
+# --- sending (docs/board-protocol.md 8.6) -------------------------------------
+
+#: The ESPHome integration's config entry key for a board's node name.
+CONF_DEVICE_NAME = "device_name"
+
+
+def node_name(hass: HomeAssistant, device_id: str | None) -> str | None:
+    """The ESPHome node name of a board's device, as its actions are named
+    (``esphome.<node>_<action>``, dashes as underscores); None if the device
+    or its ESPHome config entry is gone."""
+    if device_id is None:
+        return None
+    device = dr.async_get(hass).async_get(device_id)
+    if device is None:
+        return None
+    for entry_id in sorted(getattr(device, "config_entries", ()) or ()):
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is None or entry.domain != "esphome":
+            continue
+        name = entry.data.get(CONF_DEVICE_NAME)
+        if isinstance(name, str) and name:
+            return name.replace("-", "_")
+    return None
+
+
+class BoardDispatch:
+    """Sends each board its commands, one call at a time, in order.
+
+    ``node`` finds a board's node name; ``current`` says whether a queued
+    command still targets what the board is now (its established boot and
+    the session this run owns): one that does not is dropped. A call that
+    cannot be made is counted and logged; the controller keeps the command
+    outstanding and reserved, and retries it as for a lost one.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        node: Callable[[str], str | None],
+        current: Callable[[str, Command], bool],
+    ) -> None:
+        self.hass = hass
+        self._node = node
+        self._current = current
+        self._queues: dict[str, list[Command]] = {}
+        self._draining: set[str] = set()
+        self.closed = False
+        #: (board, action) of every call made, for diagnostics and tests.
+        self.calls: list[tuple[str, str]] = []
+        self.dropped = 0
+        self.failed = 0
+
+    @callback
+    def send(self, key: str, command: Command) -> None:
+        if self.closed:
+            return
+        self._queues.setdefault(key, []).append(command)
+        if key not in self._draining:
+            self._draining.add(key)
+            self.hass.async_create_task(self._drain(key))
+
+    @callback
+    def close(self) -> None:
+        self.closed = True
+        self._queues.clear()
+
+    async def _drain(self, key: str) -> None:
+        try:
+            while not self.closed and self._queues.get(key):
+                command = self._queues[key].pop(0)
+                if not self._current(key, command):
+                    self.dropped += 1
+                    continue
+                await self._call(key, command)
+        finally:
+            self._draining.discard(key)
+
+    async def _call(self, key: str, command: Command) -> None:
+        action, data = action_call(command)
+        node = self._node(key)
+        service = f"{node}_{action}" if node else None
+        if service is None or not self.hass.services.has_service("esphome", service):
+            self.failed += 1
+            _LOGGER.warning(
+                "Rack board %s has no ESPHome action %s: kept reserved, sent again later",
+                key,
+                action,
+            )
+            return
+        self.calls.append((key, action))
+        try:
+            await self.hass.services.async_call("esphome", service, data, blocking=True)
+        except Exception as err:  # noqa: BLE001 - any failure is the same to us
+            self.failed += 1
+            _LOGGER.warning(
+                "Sending %s to rack board %s failed (%s): kept reserved, sent again later",
+                action,
+                key,
+                err,
+            )

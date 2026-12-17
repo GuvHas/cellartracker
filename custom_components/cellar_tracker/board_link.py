@@ -52,8 +52,9 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_call_later
 
 from .board_directory import SIGNAL_BOARDS, async_board_report_fresh, directory_tracker
+from .board_dispatch import BoardDispatch, node_name
 from .board_power import BoardPower, BoardSpec
-from .board_protocol import Command
+from .board_protocol import Command, Legacy, Open, Probe
 from .board_report import ReportError, parse_report
 from .board_sessions import BoardSessions
 from .board_topology import LEGACY, REPORTING, Directory
@@ -175,6 +176,12 @@ class BoardLink:
         self.hass = hass
         self._racks = racks
         self._budget_a = budget_a
+        #: Without an injected sender, commands go to the boards' ESPHome
+        #: actions (board_dispatch, docs 8.6).
+        self.dispatch: BoardDispatch | None = None
+        if send is None:
+            self.dispatch = BoardDispatch(hass, self._node, self._current)
+            send = self.dispatch.send
         self._send = send
         self._clock = clock
         self.ctrl = BoardPower([], budget_a())
@@ -221,6 +228,8 @@ class BoardLink:
         if self._cancel_tick is not None:
             self._cancel_tick()
             self._cancel_tick = None
+        if self.dispatch is not None:
+            self.dispatch.close()  # queued calls are dropped
         self.sessions.unload()
 
     # --- discovery
@@ -390,14 +399,45 @@ class BoardLink:
         if self.closed:
             return
         now = self._clock()
-        if self._send is not None:
-            for key, command in self.ctrl.handshakes(sorted(self._reachable), now):
-                self._send(key, command)
+        self.send_due(now)
         # Ten quiet minutes clear contention (and its Repairs issue), report
         # or not.
         self.ctrl.contested(now)
         self.sessions.refresh()
         self._schedule_tick()
+
+    # --- sending
+
+    @callback
+    def send_due(self, now: float | None = None) -> None:
+        """Send what is due: probes and opens for reachable boards without a
+        spec (unplaced), and everything the controller decides."""
+        if self.closed or self._send is None:
+            return
+        now = self._clock() if now is None else now
+        placed = set(self.ctrl.board_keys())
+        due = self.ctrl.handshakes(sorted(self._reachable - placed), now)
+        due += self.ctrl.step(now)
+        for key, command in due:
+            if isinstance(command, Legacy):
+                continue  # a legacy rack's actions go as rack events (8.6)
+            self._send(key, command)
+
+    def _node(self, key: str) -> str | None:
+        tracker = directory_tracker(self.hass)
+        record = tracker.result.known.get(key) if tracker is not None else None
+        return node_name(self.hass, record.device_id if record is not None else None)
+
+    def _current(self, key: str, command: Command) -> bool:
+        """A queued command is still worth sending: the link is open and it
+        targets the board's owned session on its established boot (probes
+        and opens establish them, so they always go)."""
+        if self.closed:
+            return False
+        if isinstance(command, (Probe, Open)):
+            return True
+        session = getattr(command, "session", None)
+        return self.ctrl.sessions.owned(key) == (command.boot, session)  # type: ignore[union-attr]
 
 
 def board_link(hass: HomeAssistant) -> BoardLink | None:
