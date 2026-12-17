@@ -63,6 +63,8 @@ def report(location="Rack 1", first=0, rows=7, rack_rows=14, cols=13, **kw) -> s
         locate=100,
         ambient=(255, 140, 40),
         manual=False,
+        strand_ma=1300 if cols == 13 else 750,
+        din_column=1 if cols == 13 else min(7, cols),
     )
     fields.update(kw)
     return format_report(Report(**fields))
@@ -141,6 +143,8 @@ def test_reporting_boards_are_remembered_with_their_rows():
         rack_rows=14,
         cols=13,
         device_id="dev-1b",
+        strand_ma=1300,
+        din_column=1,
     )
 
 
@@ -542,3 +546,37 @@ def test_a_new_mac_on_the_same_device_is_a_different_board():
     assert d.boards["mac:bb"].status == "unverified"
     assert "mac:bb" in d.unplaced, "trust is not inherited"
     assert not d.topology_complete
+
+
+# --- the strand limit and feed column (h field, stage 4A review) -------------
+
+
+def test_a_fresh_report_makes_its_strand_limit_and_feed_column_trusted():
+    d = classify(healthy(), {}, RACKS)
+    assert (d.known["r2"].strand_ma, d.known["r2"].din_column) == (750, 7)
+    assert (d.boards["r2"].strand_ma, d.boards["r2"].din_column) == (750, 7)
+    assert (d.boards["1a"].strand_ma, d.boards["1a"].din_column) == (1300, 1)
+
+
+def test_a_report_with_other_limits_is_unverified_until_vouched_for():
+    """A raised strand limit (or another feed end) is trusted only from a
+    fresh report: a delayed report may speak of an earlier boot."""
+    first = trusted_installation()
+    raised = report(location="Rack 2", rack_rows=7, cols=7, strand_ma=900)
+    boards = [board("1a", A), board("1b", B), board("r2", raised)]
+    d = classify_as_seen(boards, first.known, RACKS, vouched(healthy()))
+    assert d.boards["r2"].status == "unverified"
+    assert d.boards["r2"].strand_ma == 750, "the trusted limit stands"
+    d = classify_as_seen(boards, first.known, RACKS, vouched(boards))
+    assert d.boards["r2"].status == "reporting"
+    assert d.known["r2"].strand_ma == 900
+
+
+def test_a_record_from_before_the_h_field_has_no_trusted_limits():
+    from dataclasses import replace
+
+    first = trusted_installation()
+    old = {k: replace(v, strand_ma=None, din_column=None) for k, v in first.known.items()}
+    d = classify_as_seen(healthy(), old, RACKS, {})
+    assert d.boards["r2"].status == "unverified", "its report says more than is trusted"
+    assert d.boards["r2"].strand_ma is None and d.boards["r2"].din_column is None

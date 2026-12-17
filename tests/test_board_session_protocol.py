@@ -58,7 +58,7 @@ L100 = Levels(100, 100, AMBIENT)
 
 
 def board(boot=BOOT) -> BoardModel:
-    return BoardModel("Rack 2", 0, 7, 7, 7, boot, AMBIENT, DEFAULT)
+    return BoardModel("Rack 2", 0, 7, 7, 7, boot, AMBIENT, DEFAULT, 750, 7)
 
 
 def report(b: BoardModel):

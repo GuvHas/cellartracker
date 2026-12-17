@@ -387,6 +387,7 @@ TEST_SUITE("board protocol") {
     sim.session_nonce = 2147483647u;
     sim.manual = true;
     r2::publish(sim);
-    CHECK(sim.reports.back().find("|q2147483647|e4294967295.2147483647") != std::string::npos);
+    CHECK(sim.reports.back().find("|q2147483647|e4294967295.2147483647|h750.7") !=
+          std::string::npos);
   }
 }

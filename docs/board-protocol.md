@@ -35,7 +35,7 @@ Three rules come before everything else:
 Each board has one diagnostic text sensor, *Display state*:
 
 ```
-v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e3.1849302211
+v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e3.1849302211|h1300.1
 ```
 
 | Field | Format | Meaning |
@@ -52,9 +52,10 @@ v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|
 | `x0.0` | `x` + legacy `.` refused, each 0-4294967295 | Unsequenced (legacy) actions accepted this boot; sequenced commands refused this boot |
 | `q0` | `q` + 0-2147483647 | The challenge of the last `probe_v2` this boot answered; 0 for none (section 5.1) |
 | `e3.1849302211` | `e` + session `.` nonce: session 0-4294967295, nonce 0-2147483647, both 0 or neither | The board's current session and the nonce of the `open_v2` that made it; `e0.0` until the first open (5.2) |
+| `h1300.1` | `h` + strand limit `.` feed column: limit 1-65535 mA, column 1 to rack columns | The firmware's `strand_max_current_ma` and `din_column` substitutions. The integration costs a board only with these from a fresh report (8.5); a 12-field report is invalid |
 
-At most 192 bytes; the longest possible report is 186 (the boards format it
-into a 192-byte buffer). The report is ASCII throughout. A report failing any check is **invalid**: the board
+At most 208 bytes; the longest possible report is 197 (the boards format it
+into a 208-byte buffer). The report is ASCII throughout. A report failing any check is **invalid**: the board
 counts as unknown (section 8) and a Repairs issue names it.
 
 **When a board publishes**: once at boot (`s0`); after every `open_v2`,
@@ -569,8 +570,8 @@ the commands sent in that session that no report has covered.
   LEDs, so which bins get 5 depends on the end. Rack 1 (1A, 1B) is fed from
   bin 1 (columns 2, 5, 9, 12 have 5 LEDs); rack 2 from bin 7, mirrored
   first, so in logical order its bins have 6, 6, 5, 6, 6, 5, 6. A board's
-  `din_column` is configuration it is given, never inferred from a rack's
-  Location name. When it is not known, each row costs the dearer of its two
+  `din_column` comes from its own report (the `h` field, trusted only from
+  a fresh report, 8.4/8.5), never inferred from a rack's Location name. When it is not known, each row costs the dearer of its two
   orientations for the upper bound and the cheaper for the lower (a located
   bin at its dearer and its cheaper count). The 0.0.47 planner (`power`)
   takes the same feeds and, without them, the same conservative rule. The
@@ -708,7 +709,7 @@ not merely observed:
 |---|---|
 | observed | the report on show (the entity's state), any boot |
 | candidate | an observed placement that differs from the trusted one |
-| trusted | changed only by a report the boot-freshness tracker vouches for (section 5: the report of an established boot), and only if the LED racks option accepts its Location and size |
+| trusted | changed only by a report the boot-freshness tracker vouches for (section 5: the report of an established boot), and only if the LED racks option accepts its Location and size. The board's strand limit and feed column (`h` field) are trusted the same way, with the placement: a report whose `h` differs from the trusted one is unverified. A record stored before the `h` field has none trusted |
 | persisted | the trusted placement; storage holds nothing else |
 
 `async_board_report_fresh(hass, key, report)` is the interface: phase 4's
@@ -744,8 +745,8 @@ fresh report places it again or the option is put back.
 
 **Unplaced boards.** A reporting board that is not `reporting` and has no
 trusted placement the racks option accepts is **unplaced** (`Directory.unplaced`): it could be any
-rack's board. Phase 4 reserves each unplaced board once, at the largest
-board maximum (9.10 A), and not again through any rack's rows.
+rack's board. How it is reserved is section 8.5's one accounting rule:
+never from what an unverified report claims.
 `Directory.topology_complete` is true only with the stored records read
 (`history_complete`), no unplaced board and no unknown rack.
 
@@ -866,33 +867,48 @@ probes and opens that fall due go to an injected sender, which only the
 tests connect, so in Home Assistant no boot is established yet.
 
 * **Boards.** Each directory change (`SIGNAL_BOARDS`) reconfigures the
-  controller (`BoardPower.reconfigure`). A reporting board with a trusted
-  placement on a current rack is a spec of its rows. A rack the directory
-  settles as legacy is one legacy spec over all its rows, always reachable
-  (its boards do not say which rows are whose). Rows of any other rack
-  that no spec covers, and each unplaced board on its own (its report's
-  rows, else the largest rack), are reserved outside the boards
-  (`external_a`) at their maximum: strand limit plus standing current per
-  row.
+  controller (`BoardPower.reconfigure`).
+* **One accounting rule.** What is reserved is the sum of:
+  1. each reporting board with a trusted placement on a current rack: a
+     spec of its rows, costed as 8.2.1 says, with its trusted strand limit
+     and feed column (8.4: only a fresh report's `h` field makes them
+     trusted; unknown limit: full white with standing current, 61 mA per
+     LED; unknown feed column: either end, the dearer);
+  2. each rack the directory settles as legacy: one legacy spec over all its
+     rows at full white (older firmware reports no limit), always reachable
+     until 4B tracks its boards' availability;
+  3. every other rack row no spec covers: full white (a board not yet
+     discovered, or unplaced, may drive it);
+  4. each unplaced reporting board, on its own: the largest board maximum -
+     full white on every row of the largest current rack, or of the rack
+     its trusted history names if that is larger. Never anything a report
+     not vouched for claims, so no delayed report lowers it.
+  Rows of an unplaced board's own rack are counted in both 3 and 4: an
+  overestimate, never an underestimate. 3 and 4 are `external_a`.
 * **Reconfiguring** keeps everything of a board whose spec is unchanged. A
   changed spec starts the board unknown (maximum), keeping its boot and
   session. A board no longer listed (forgotten, or its rack gone) is dropped
   with its boot and session, and is established and opened afresh if it
   comes back.
-* **Feed end and strand limit.** No board reports either. `din_column` is
-  always unknown here (each row at its dearer orientation) and is never
-  inferred from a Location or device name. The strand limit is the shipped
-  firmware's for the row length (74 LEDs: 1300 mA, 40 LEDs: 750 mA), else a
-  strand at full white.
-* **Reports.** Each Display state change goes to the controller, placed or
-  not: boot freshness, then the session. A lost session puts the board at
-  its maximum within that state change. A report the freshness tracker
-  establishes as the board's newest goes to the directory
-  (`async_board_report_fresh`), the only way a placement is trusted.
+* **Trust.** A placed board is costed from its reports only while its
+  status is `reporting` (its report matches the trusted placement and
+  limits). Offline (unavailable, disabled, missing) it keeps its range.
+  Invalid, ambiguous, unknown location, wrong dimensions or unverified, it
+  is at its maximum at once - an invalid report within that same state
+  change - and its boot and session are forgotten, so only a fresh probe,
+  a new open and reports in that session bring it back.
+* **Reports.** Each Display state change of a board whose status is
+  `reporting` or `unverified` goes to the controller, placed or not: boot
+  freshness, then the session. A lost session puts the board at its maximum
+  within that state change. A report the freshness tracker establishes as
+  the board's newest goes to the directory (`async_board_report_fresh`), the
+  only way a placement and its limits are trusted. Only those boards are
+  probed and opened.
 * **Availability.** A board the directory sees as unavailable, disabled or
   missing, or whose state turns quiet, is offline: nothing is sent to it and
-  it keeps its range. Removing a board from Home Assistant never drops it;
-  only `forget_board` does.
+  it keeps its range. A disabled or missing board's cached state is never
+  read, so it cannot become reachable until it is enabled again. Removing a
+  board from Home Assistant never drops it; only `forget_board` does.
 * **Lifecycle.** One link per config entry, registered after the directory
   so it unloads first. A second setup closes the first. Unload removes its
   listeners and its one-second timer and deletes its Repairs issues; every

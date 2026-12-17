@@ -79,6 +79,8 @@ def rack2(boot: int = BOOT, *, opened: bool = True) -> BoardModel:
         boot=boot,
         ambient=AMBIENT,
         locate_default=LOCATE_DEFAULT,
+        strand_ma=750,
+        din_column=7,
     )
     if opened:
         assert board.accept(Open(boot=boot, nonce=7001)) == Verdict.APPLIED
@@ -112,7 +114,7 @@ def test_a_board_reports_the_boot_picture_once_at_boot():
     board = rack2(opened=False)
     assert board.reports == [
         "v1|Rack 2|0.7.7.7|b8fa21c04|s0|c0.0|p"
-        f"{fingerprint('-', None):08x}|l100.100.255.140.40|m0|x0.0|q0|e0.0"
+        f"{fingerprint('-', None):08x}|l100.100.255.140.40|m0|x0.0|q0|e0.0|h750.7"
     ]
 
 

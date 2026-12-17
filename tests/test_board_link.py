@@ -19,7 +19,7 @@ from cellar_tracker.board_link import (
     async_setup_board_link,
     board_link,
     board_specs,
-    strand_limit_ma,
+    full_white_row_ma,
 )
 from cellar_tracker.board_power import BoardPower, BoardSpec
 from cellar_tracker.board_protocol import BoardModel, Open, Probe
@@ -37,8 +37,13 @@ BOOT = 0x8FA21C04
 def model(spec: BoardSpec, boot: int = BOOT) -> BoardModel:
     return BoardModel(
         spec.rack.location, spec.first_row, spec.row_count, spec.rack.rows,
-        spec.rack.cols, boot, (255, 140, 40), LOCATE,
+        spec.rack.cols, boot, (255, 140, 40), LOCATE, int(spec.strand_ma),
+        FIRMWARE_DIN.get(spec.key, 1),
     )  # fmt: skip
+
+
+#: The shipped boards' din_column.
+FIRMWARE_DIN = {"1A": 1, "1B": 1, "R2": 7}
 
 
 def own(ctrl: BoardPower, key: str, board: BoardModel, now: float = 0.0) -> None:
@@ -119,21 +124,31 @@ class Cellar:
     """Home Assistant with the directory, the link and three board models
     whose Display state is the newest report each published."""
 
-    def __init__(self, *, boards=("1a", "1b", "r2"), connect=True):
+    def __init__(self, *, boards=("1a", "1b", "r2"), connect=True, disabled=()):
         self.hass = Hass()
         self.clock = Clock()
+        self.racks = list(RACKS)
         self.models = {name: model(NAMES[name], BOOTS[name]) for name in boards}
         self.sent: list[tuple[str, object]] = []
         for name in boards:
-            add_board(self.hass, name, state=self.models[name].reports[-1])
-        self.unload_directory = setup_directory(self.hass, vouch=False)
+            add_board(
+                self.hass, name, state=self.models[name].reports[-1],
+                entity_disabled=name in disabled,
+            )  # fmt: skip
+        self.unload_directory = setup_directory(self.hass, lambda: self.racks, vouch=False)
         self.unload = self.link_up(connect)
 
     def link_up(self, connect=True):
         return async_setup_board_link(
-            self.hass, lambda: RACKS, lambda: 14.0,
+            self.hass, lambda: self.racks, lambda: 14.0,
             self.send if connect else None, self.clock,
         )  # fmt: skip
+
+    def reload(self, connect=True):
+        self.unload()
+        self.unload_directory()
+        self.unload_directory = setup_directory(self.hass, lambda: self.racks, vouch=False)
+        self.unload = self.link_up(connect)
 
     @property
     def link(self):
@@ -187,9 +202,7 @@ def test_boards_are_established_opened_and_placed_through_the_link():
     assert sorted(ctrl.board_keys()) == sorted(KEY.values()), "placed from fresh reports"
     assert {s.status for s in directory(cellar.hass).boards.values()} == {"reporting"}
     assert ctrl.external_a == 0.0, "every row on a placed board"
-    assert ctrl.spec(KEY["r2"]).din_column is None, "feed end never inferred"
-    assert ctrl.spec(KEY["1a"]).strand_ma == 1300.0
-    assert ctrl.spec(KEY["r2"]).strand_ma == 750.0
+    assert ctrl.spec(KEY["r2"]).din_column == 7, "as its fresh report says"
 
 
 def test_nothing_is_sent_to_a_board_in_home_assistant_yet():
@@ -342,7 +355,7 @@ def test_a_forgotten_board_leaves_the_controller():
     ctrl = cellar.link.ctrl
     assert KEY["1b"] not in ctrl.board_keys()
     assert ctrl.sessions.owned(KEY["1b"]) is None
-    assert ctrl.external_a * 1000 == pytest.approx(7 * (1300 + 74)), "its rows, at their maximum"
+    assert ctrl.external_a * 1000 == pytest.approx(7 * 74 * 61), "its rows, at full white"
 
 
 def test_unloading_takes_the_contested_issue_with_it():
@@ -365,10 +378,10 @@ def test_unloading_takes_the_contested_issue_with_it():
 # --- specs from the directory (pure) -----------------------------------------
 
 
-def test_strand_limits_are_the_shipped_firmware_by_row_length():
-    assert strand_limit_ma(RACK1) == 1300.0
-    assert strand_limit_ma(RACK2) == 750.0
-    assert strand_limit_ma(Rack("Rack 3", 5, 4)) == 23 * 60, "unknown length: full white"
+def test_full_white_includes_standing_current():
+    assert full_white_row_ma(13) == 74 * 61
+    assert full_white_row_ma(7) == 40 * 61
+    assert full_white_row_ma(4) == 23 * 61, "the 1403 mA of a 23-LED row"
 
 
 def test_a_legacy_rack_is_one_legacy_spec_over_all_its_rows():
@@ -381,10 +394,10 @@ def test_a_legacy_rack_is_one_legacy_spec_over_all_its_rows():
         }
     )
     specs, external = board_specs(result, RACKS)
-    assert [(s.key, s.legacy, s.row_count, s.din_column) for s in specs] == [
-        ("rack:rack 2", True, 7, None)
-    ]
-    assert external * 1000 == pytest.approx(14 * (1300 + 74)), "rack 1's rows, no board yet"
+    assert [(s.key, s.legacy, s.row_count, s.din_column, s.strand_ma) for s in specs] == [
+        ("rack:rack 2", True, 7, None, 40 * 61)
+    ], "older firmware reports no limit: full white"
+    assert external * 1000 == pytest.approx(14 * 74 * 61), "rack 1's rows, no board yet"
 
 
 def test_mixed_firmware_rack2_older_while_rack1_reports():
@@ -400,3 +413,166 @@ def test_mixed_firmware_rack2_older_while_rack1_reports():
     assert ctrl.delivery("rack:rack 2") == "unknown", "nothing sent: at its maximum"
     assert ctrl.range("rack:rack 2").high * 1000 == pytest.approx(legacy.max_illumination_ma)
     assert all(k != "rack:rack 2" for k, _ in cellar.sent), "no probe to older firmware"
+
+
+# --- stage 4A review: trusted limits, unplaced boards, distrust, disabled ----
+
+from cellar_tracker.board_topology import BoardStatus, Directory, RackStatus  # noqa: E402
+
+
+def test_trusted_limits_and_feed_columns_come_from_the_fresh_reports():
+    cellar = Cellar()
+    cellar.owned_all()
+    ctrl = cellar.link.ctrl
+    assert (ctrl.spec(KEY["1a"]).strand_ma, ctrl.spec(KEY["1a"]).din_column) == (1300, 1)
+    assert (ctrl.spec(KEY["r2"]).strand_ma, ctrl.spec(KEY["r2"]).din_column) == (750, 7)
+
+
+def test_an_unknown_strand_limit_is_full_white_with_standing_current():
+    result = Directory(
+        boards={
+            "b": BoardStatus("b", "b", "unverified", "reporting", "rack 2", frozenset(range(7)))
+        },
+        racks={"rack 2": RackStatus("rack 2", "unknown", frozenset(), frozenset(range(7)), ())},
+    )
+    specs, external = board_specs(result, [RACK2])
+    assert specs[0].strand_ma == full_white_row_ma(7) == 40 * 61
+    assert specs[0].din_column is None
+    assert specs[0].max_ma == 7 * 40 * 61
+    assert external == 0.0
+
+
+def unplaced_directory(report=None) -> Directory:
+    status = BoardStatus("u", "u", "unverified", "reporting", report=report)
+    return Directory(
+        boards={"u": status},
+        racks={"rack 2": RackStatus("rack 2", "unknown", frozenset(), frozenset(range(7)), ())},
+        unplaced=frozenset({"u"}),
+    )
+
+
+def test_an_unverified_report_never_lowers_an_unplaced_boards_reservation():
+    small = parse_report(model(BoardSpec("x", RACK2, 0, 1, 750.0)).reports[-1])
+    _, without = board_specs(unplaced_directory(), [RACK2])
+    _, claimed = board_specs(unplaced_directory(small), [RACK2])
+    assert claimed == without
+    # Its rows unknown, and the board itself at the largest board maximum.
+    assert without * 1000 == pytest.approx(2 * 7 * full_white_row_ma(7))
+
+
+def test_a_known_1a_unplaced_by_a_racks_change_keeps_its_reservation():
+    cellar = Cellar()
+    cellar.owned_all()
+    cellar.racks[0] = Rack("Rack 1", 14, 12)  # resized: 1A's placement no longer fits
+    cellar.hass.bus.deliver("entity_registry_updated", {"action": "update"})
+    cellar.hass.settle()
+    ctrl = cellar.link.ctrl
+    assert KEY["1a"] in directory(cellar.hass).unplaced
+    held = ctrl.external_a
+    smaller = model(BoardSpec("1A", Rack("Rack 1", 14, 12), 0, 1, 750.0), BOOTS["1a"] + 1)
+    cellar.models["1a"] = smaller  # a delayed report claiming one row
+    cellar.publish("1a")
+    assert ctrl.external_a >= held, "never lowered by an unverified report"
+    assert ctrl.external_a * 1000 >= 14 * full_white_row_ma(13)
+
+
+def at_max(ctrl, key, spec) -> bool:
+    return ctrl.range(key).high * 1000 == pytest.approx(spec.max_illumination_ma)
+
+
+def test_a_malformed_report_puts_a_dark_board_at_its_maximum_at_once():
+    cellar = Cellar()
+    cellar.owned_all()
+    ctrl, key = cellar.link.ctrl, KEY["1a"]
+    assert ctrl.range(key).high == 0.0, "1A dark, as reported"
+    cellar.set_state("1a", "v1|garbage")  # one state change
+    assert at_max(ctrl, key, ctrl.spec(key))
+    assert ctrl.delivery(key) == "unknown"
+    cellar.publish("1a")  # valid again: recovered through a fresh probe and open
+    assert at_max(ctrl, key, ctrl.spec(key)), "not on the strength of one report"
+    cellar.ticks(20)
+    assert ctrl.session_owned(key) and ctrl.range(key).high == 0.0
+
+
+def test_an_ambiguous_display_state_puts_the_board_at_its_maximum():
+    from homeassistant.helpers import entity_registry as er
+
+    cellar = Cellar()
+    cellar.owned_all()
+    ctrl, key = cellar.link.ctrl, KEY["1a"]
+    er.async_get(cellar.hass).add_entry(
+        "sensor.winerack1aled_display_state_2", device_id="dev_1a",
+        unique_id=f"{KEY['1a'][4:]}-text_sensor-display_state",
+    )  # fmt: skip
+    cellar.hass.bus.deliver("entity_registry_updated", {"action": "create"})
+    cellar.hass.settle()
+    assert directory(cellar.hass).boards[key].status == "ambiguous"
+    assert at_max(ctrl, key, ctrl.spec(key))
+
+
+@pytest.mark.parametrize("how", ["wrong_dimensions", "unknown_location", "unverified"])
+def test_incompatible_or_unverified_geometry_puts_the_board_at_its_maximum(how):
+    cellar = Cellar()
+    cellar.owned_all()
+    ctrl, key = cellar.link.ctrl, KEY["r2"]
+    shape = {
+        "wrong_dimensions": BoardSpec("X", Rack("Rack 2", 7, 6), 0, 7, 750.0),
+        "unknown_location": BoardSpec("R2", Rack("Rack 9", 7, 7), 0, 7, 750.0),
+        "unverified": BoardSpec("R2", RACK2, 0, 3, 750.0),
+    }[how]
+    cellar.models["r2"] = model(shape, BOOTS["r2"])  # same boot: an odd report
+    cellar.models["r2"].counter = 99
+    cellar.models["r2"]._publish()
+    cellar.publish("r2")
+    assert directory(cellar.hass).boards[key].status == how
+    assert at_max(ctrl, key, ctrl.spec(key))
+    assert ctrl.range(KEY["1a"]).high == 0.0, "1A unaffected"
+
+
+def probes_to(cellar, key, since=0):
+    return [c for k, c in cellar.sent[since:] if k == key]
+
+
+def test_a_board_disabled_at_startup_with_a_valid_cached_report_stays_offline():
+    cellar = Cellar(disabled=("1b",))
+    cellar.ticks(20)
+    ctrl, key = cellar.link.ctrl, KEY["1b"]
+    assert probes_to(cellar, key) == []
+    assert key not in cellar.link._reachable
+    assert not ctrl.session_owned(key)
+    assert directory(cellar.hass).boards[key].status == "disabled"
+
+
+def test_a_disabled_board_whose_cached_state_changes_stays_offline():
+    cellar = Cellar(disabled=("1b",))
+    cellar.models["1b"] = model(SPEC_1B, BOOTS["1b"] + 5)
+    cellar.publish("1b")
+    cellar.ticks(20)
+    assert probes_to(cellar, KEY["1b"]) == []
+    assert KEY["1b"] not in cellar.link._reachable
+
+
+def test_disabling_a_board_while_its_probe_is_outstanding_stops_the_probes():
+    from homeassistant.helpers import entity_registry as er
+
+    cellar = Cellar()
+    cellar.owned_all()
+    cellar.models["1b"] = model(SPEC_1B, BOOTS["1b"] + 5)  # restarted: a candidate
+    cellar.publish("1b")
+    entity = er.async_get(cellar.hass).entities["sensor.winerack1bled_display_state"]
+    entity.disabled_by = "user"
+    cellar.hass.bus.deliver("entity_registry_updated", {"action": "update"})
+    cellar.hass.settle()
+    since = len(cellar.sent)
+    cellar.ticks(60)
+    assert probes_to(cellar, KEY["1b"], since) == []
+    assert cellar.link.ctrl.delivery(KEY["1b"]) == "offline"
+
+
+def test_a_reload_while_a_board_stays_disabled_keeps_it_offline():
+    cellar = Cellar(disabled=("1b",))
+    cellar.ticks(20)
+    cellar.reload()
+    cellar.ticks(20)
+    assert probes_to(cellar, KEY["1b"]) == []
+    assert KEY["1b"] not in cellar.link._reachable

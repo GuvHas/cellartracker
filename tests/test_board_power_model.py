@@ -250,6 +250,8 @@ class World:
                 boot=self._boot(),
                 ambient=AMBIENT,
                 locate_default=LOCATE_DEFAULT,
+                strand_ma=int(spec.strand_ma),
+                din_column=FIRMWARE_DIN[spec.key],
             )
             self.online[spec.key] = True
             self.sent[spec.key] = 0

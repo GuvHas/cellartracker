@@ -38,7 +38,8 @@ RACKS = [Rack("Rack 1", 14, 13), Rack("Rack 2", 7, 7)]
 def report(location="Rack 1", first=0, rows=7, rack_rows=14, cols=13) -> str:
     return format_report(
         Report(location, first, rows, rack_rows, cols, 0x8FA21C04, 1, 0, 0, 0xB78AB558,
-               100, 100, (255, 140, 40), False)
+               100, 100, (255, 140, 40), False, strand_ma=1300 if cols == 13 else 750,
+               din_column=1 if cols == 13 else cols)
     )  # fmt: skip
 
 
@@ -126,7 +127,8 @@ def healthy(hass):
 def setup(hass, racks=RACKS, *, vouch=True):
     """Set up the directory; ``vouch`` stands for an established freshness
     tracker that vouches for every report on show."""
-    unload = asyncio.run(async_setup_board_directory(hass, lambda: racks))
+    get = racks if callable(racks) else (lambda: racks)
+    unload = asyncio.run(async_setup_board_directory(hass, get))
     hass.settle()
     if vouch:
         vouch_all(hass)
@@ -861,6 +863,33 @@ def test_a_malformed_record_marks_the_history_damaged(hass):
     assert not d.history_complete
     assert d.known[KEY["1b"]].first_row == 7, "the valid records are kept"
     assert "board_history_lost_store" in issues(hass)
+
+
+def test_a_record_stored_before_the_h_field_still_loads_without_limits(hass):
+    healthy(hass)
+    setup(hass)()
+    for key in (STORAGE_KEY, MIRROR_KEY):
+        for record in hass.storage_backend[key]["boards"].values():
+            record.pop("strand_ma"), record.pop("din_column")
+    hass.data.clear()
+    setup(hass, vouch=False)
+    d = directory(hass)
+    assert d.history_complete, "an older record is not damage"
+    assert d.known[KEY["r2"]].first_row == 0 and d.known[KEY["r2"]].strand_ma is None
+    assert d.boards[KEY["r2"]].status == "unverified", "until a fresh report says its limits"
+
+
+@pytest.mark.parametrize("bad", [{"strand_ma": 750}, {"din_column": 7}, {"strand_ma": -1}])
+def test_half_a_limits_pair_marks_the_history_damaged(hass, bad):
+    healthy(hass)
+    setup(hass)()
+    for key in (STORAGE_KEY, MIRROR_KEY):
+        record = hass.storage_backend[key]["boards"][KEY["r2"]]
+        record.pop("strand_ma"), record.pop("din_column")
+        record.update(bad)
+    hass.data.clear()
+    setup(hass, vouch=False)
+    assert not directory(hass).history_complete
 
 
 @pytest.mark.parametrize("payload", [{"boards": []}, {"generation": "x", "boards": {}}, [1]])

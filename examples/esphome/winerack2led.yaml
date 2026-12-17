@@ -306,7 +306,8 @@ substitutions:
   # The Display state line: protocol, Location, rows, boot id, report counter,
   # last accepted picture.levels commands, picture fingerprint, levels, Manual,
   # unsequenced actions taken.sequenced commands refused, last probe challenge
-  # answered, current session.the nonce that opened it. docs/board-protocol.md
+  # answered, current session.the nonce that opened it, strand current limit.
+  # the column DIN enters at. docs/board-protocol.md
   # is the specification. tests/cpp compiles this text.
   report_text: |-
     auto report_text = [](uint32_t boot, uint32_t counter, uint32_t pseq, uint32_t lseq,
@@ -314,15 +315,16 @@ substitutions:
                           int amb_b, bool manual, uint32_t legacy, uint32_t refused,
                           uint32_t probe, uint32_t session,
                           uint32_t session_nonce) -> std::string {
-      char line[192];  // the longest report is 186 bytes; docs/board-protocol.md
+      char line[208];  // the longest report is 197 bytes; docs/board-protocol.md
       snprintf(line, sizeof line,
                "v1|%s|%d.%d.%d.%d|b%08lx|s%lu|c%lu.%lu|p%08lx|l%d.%d.%d.%d.%d|m%d|x%lu.%lu|q%lu"
-               "|e%lu.%lu",
+               "|e%lu.%lu|h%d.%d",
                "${rack_location}", ${node_first_row}, ${node_rows}, ${rack_rows}, ${rack_cols},
                (unsigned long) boot, (unsigned long) counter, (unsigned long) pseq,
                (unsigned long) lseq, (unsigned long) picture, level, locate, amb_r, amb_g,
                amb_b, manual ? 1 : 0, (unsigned long) legacy, (unsigned long) refused,
-               (unsigned long) probe, (unsigned long) session, (unsigned long) session_nonce);
+               (unsigned long) probe, (unsigned long) session, (unsigned long) session_nonce,
+               ${strand_max_current_ma}, ${din_column});
       return std::string(line);
     };
 

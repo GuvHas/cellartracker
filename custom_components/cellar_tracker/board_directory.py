@@ -139,7 +139,7 @@ def directory_tracker(hass: HomeAssistant) -> BoardDirectory | None:
     return tracker
 
 
-_OPTIONAL_INT = ("first_row", "row_count", "rack_rows", "cols")
+_OPTIONAL_INT = ("first_row", "row_count", "rack_rows", "cols", "strand_ma", "din_column")
 _OPTIONAL_STR = ("location", "device_id")
 _FIELDS = {"key", "name", "capability", *_OPTIONAL_INT, *_OPTIONAL_STR}
 
@@ -160,9 +160,14 @@ def _record(key: Any, value: Any) -> Known | None:
             return None
     if any(value.get(n) is not None and not isinstance(value[n], str) for n in _OPTIONAL_STR):
         return None
-    placement = [value.get(n) for n in ("location", *_OPTIONAL_INT)]
+    placement = [value.get(n) for n in ("location", *_OPTIONAL_INT[:4])]
     if any(v is None for v in placement) and any(v is not None for v in placement):
         return None  # a placement is whole or absent
+    limits = [value.get(n) for n in ("strand_ma", "din_column")]
+    if any(v is None for v in limits) and any(v is not None for v in limits):
+        return None  # so are its limits; a record from before 0.0.48's h field has none
+    if limits[0] is not None and placement[0] is None:
+        return None
     return Known(**value)
 
 

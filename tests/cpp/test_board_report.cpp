@@ -149,15 +149,15 @@ TEST_SUITE("board report") {
     CHECK(r1a::picture(held.data(), true, 182, 1, 2, 3, 2, 7) == grid + "|-|0.0.0|0");
   }
 
-  TEST_CASE("each board reports its own Location and rows") {
+  TEST_CASE("each board reports its own Location, rows, strand limit and feed column") {
     CHECK(r1a::report(0x8fa21c04u, 184, 41, 9, 0x3f9a21c0u, 50, 70, 255, 140, 40, false, 0, 0) ==
-          "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e0.0");
+          "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e0.0|h1300.1");
     CHECK(r1b::report(1, 0, 0, 0, 0, 100, 100, 255, 140, 40, true, 3, 12, 99, 3, 1849302211u) ==
           "v1|Rack 1|7.7.14.13|b00000001|s0|c0.0|p00000000|l100.100.255.140.40|m1|x3.12|q99"
-          "|e3.1849302211");
+          "|e3.1849302211|h1300.1");
     CHECK(r2::report(0xffffffffu, 4294967295u, 2147483647u, 0, 0xffffffffu, 1, 1, 1, 0, 0, false,
                      4294967295u, 4294967295u, 2147483647u, 4294967295u, 2147483647u) ==
           "v1|Rack 2|0.7.7.7|bffffffff|s4294967295|c2147483647.0|pffffffff|l1.1.1.0.0|m0"
-          "|x4294967295.4294967295|q2147483647|e4294967295.2147483647");
+          "|x4294967295.4294967295|q2147483647|e4294967295.2147483647|h750.7");
   }
 }

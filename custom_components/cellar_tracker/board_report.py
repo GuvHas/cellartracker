@@ -3,7 +3,8 @@
 A board on 0.0.48 firmware has one diagnostic text sensor, *Display state*,
 that it publishes whenever what it holds changes::
 
-    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e3.1849302211
+    v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|
+    e3.1849302211|h1300.1  (one line)
 
 protocol version | rack Location | first row.row count.rack rows.columns |
 boot id | report counter | last accepted picture.levels sequence (this
@@ -11,7 +12,8 @@ session) | picture fingerprint | overview %.locator %.Ambient r.g.b |
 Manual control | unsequenced (legacy) actions taken.sequenced commands
 refused, this boot | the challenge of the last probe this boot answered (0
 for none) | the board's current session and the nonce of the open that made
-it (0.0 before the first open).
+it (0.0 before the first open) | the firmware's per-strand current limit
+(mA).the column DIN enters each row at.
 
 docs/board-protocol.md is the full specification.
 
@@ -42,6 +44,8 @@ BOOT_PICTURE = "-"
 MAX_LOCATION = 32
 #: Highest sequence number: ESPHome action ints are signed 32-bit.
 MAX_SEQ = 2**31 - 1
+#: Highest strand current limit a report may carry (mA).
+MAX_STRAND_MA = 65535
 
 #: A located bin as fingerprinted: bin id, the colour drawn, and the session
 #: and pseq of the locate command that lit it (0, 0 for a legacy light_bin).
@@ -82,6 +86,10 @@ class Report:
     #: of the open_v2 that made it (0 with no session).
     session: int = 0
     session_nonce: int = 0
+    #: The firmware's strand_max_current_ma and din_column (h field). 0: not
+    #: set, which no valid report carries (format_report refuses it).
+    strand_ma: int = 0
+    din_column: int = 0
 
 
 def crc32(text: str) -> int:
@@ -154,11 +162,11 @@ def parse_report(text: str | None) -> Report:
     if not isinstance(text, str):
         raise ReportError("fields")
     fields = text.split("|")
-    if len(fields) != 12:
+    if len(fields) != 13:
         raise ReportError("fields", str(len(fields)))
     (
         version, location, shape, boot, counter, seq, picture, levels, manual, extra, probe,
-        opened,
+        opened, hardware,
     ) = fields  # fmt: skip
     if version != f"v{PROTOCOL}":
         raise ReportError("version", version)
@@ -194,6 +202,7 @@ def parse_report(text: str | None) -> Report:
     session_nonce = _uint(nonce_text, "session", 0, MAX_SEQ)
     if (session == 0) != (session_nonce == 0):
         raise ReportError("session", opened)  # no session has no nonce, and back
+    strand_ma, din_column = _hardware(hardware, cols)
     return Report(
         location=location,
         first_row=first,
@@ -214,6 +223,16 @@ def parse_report(text: str | None) -> Report:
         probe=challenge,
         session=session,
         session_nonce=session_nonce,
+        strand_ma=strand_ma,
+        din_column=din_column,
+    )
+
+
+def _hardware(field: str, cols: int) -> tuple[int, int]:
+    strand_text, din_text = _ints(_prefixed(field, "h", "hardware"), 2, "hardware")
+    return (
+        _uint(strand_text, "hardware", 1, MAX_STRAND_MA),
+        _uint(din_text, "hardware", 1, cols),
     )
 
 
@@ -221,6 +240,8 @@ def format_report(report: Report) -> str:
     """The report as a board publishes it (the inverse of parse_report)."""
     if not _location_ok(report.location):
         raise ReportError("location", report.location)
+    if not (1 <= report.strand_ma <= MAX_STRAND_MA and 1 <= report.din_column <= report.cols):
+        raise ReportError("hardware", f"{report.strand_ma}.{report.din_column}")
     r, g, b = report.ambient
     return (
         f"v{PROTOCOL}|{report.location}"
@@ -229,4 +250,5 @@ def format_report(report: Report) -> str:
         f"|p{report.picture:08x}|l{report.level}.{report.locate}.{r}.{g}.{b}"
         f"|m{1 if report.manual else 0}|x{report.legacy}.{report.refused}"
         f"|q{report.probe}|e{report.session}.{report.session_nonce}"
+        f"|h{report.strand_ma}.{report.din_column}"
     )

@@ -91,6 +91,7 @@ def test_locate_colour_matches_the_boards():
 
 REPORT = (
     "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e3.1849302211"
+    "|h1300.1"
 )
 
 
@@ -116,6 +117,8 @@ def test_a_report_decodes():
         probe=0,
         session=3,
         session_nonce=1849302211,
+        strand_ma=1300,
+        din_column=1,
     )
 
 
@@ -127,84 +130,98 @@ def test_a_report_round_trips():
     ("text", "why"),
     [
         (
-            "v2|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v2|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "version",
         ),
         ("v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40", "fields"),
         (
-            "v1||0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1||0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "location",
         ),
         (
-            "v1|"
-            + "x" * 33
-            + "|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0.0|q0|e1.1",
+            "v1|" + "x" * 33 + "|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "location",
         ),
         (
-            "v1|Rack 1|0.0.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.0.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "rows",
         ),
         (
-            "v1|Rack 1|10.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|10.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "rows",
         ),
         (
-            "v1|Rack 1|0.7.14.0|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.0|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "rows",
         ),
         (
-            "v1|Rack 1|0.7.14.13|bzzzz|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|bzzzz|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "boot",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s-1|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s-1|c41.9|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "counter",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41|p3f9a21c0|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "sequence",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c|l50.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c|l50.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "picture",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l0.70.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l0.70.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "levels",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.101.255.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.101.255.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "levels",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.256.140.40|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.256.140.40|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "levels",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.0.0.0|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.0.0.0|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "levels",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m2|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s184|c41.9|p3f9a21c0|l50.70.255.140.40|m2|x0.0|q0|e1.1"
+            "|h1300.1",
             "manual",
         ),
         ("", "fields"),
         (None, "fields"),
         (
-            "v1|Rack 1|0.7.14.13|b00000000|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b00000000|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0.0|q0|e1.1|h1300.1",
             "boot",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s1|c2147483648.0|p00000000|l50.70.1.1.1|m0|x0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s1|c2147483648.0|p00000000|l50.70.1.1.1|m0|x0.0|q0|e1.1"
+            "|h1300.1",
             "sequence",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|x0|q0|e1.1|h1300.1",
             "unsequenced",
         ),
         (
-            "v1|Rack 1|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|y0.0|q0|e1.1",
+            "v1|Rack 1|0.7.14.13|b8fa21c04|s1|c0.0|p00000000|l50.70.1.1.1|m0|y0.0|q0|e1.1|h1300.1",
             "unsequenced",
         ),
     ],
@@ -229,7 +246,7 @@ def test_a_report_counts_unsequenced_and_refused_commands():
     blueprint is still painting can never look confirmed."""
     r = parse_report(REPORT.replace("|x0.0", "|x3.12"))
     assert (r.legacy, r.refused) == (3, 12)
-    assert format_report(r).endswith("|m0|x3.12|q0|e3.1849302211")
+    assert format_report(r).endswith("|m0|x3.12|q0|e3.1849302211|h1300.1")
 
 
 def test_a_report_echoes_the_last_probe_challenge():
@@ -262,10 +279,38 @@ def test_a_bad_session_is_refused(bad):
     assert caught.value.reason == "session"
 
 
-def test_an_eleven_field_report_is_refused():
+def test_a_twelve_field_report_is_refused():
+    """0.0.48 before the h field: never trusted (it cannot say its limits)."""
     with pytest.raises(ReportError) as caught:
-        parse_report(REPORT.replace("|e3.1849302211", ""))
+        parse_report(REPORT.replace("|h1300.1", ""))
     assert caught.value.reason == "fields"
+
+
+def test_a_report_carries_its_strand_limit_and_feed_column():
+    """h<strand_max_current_ma>.<din_column>: what the board's firmware is
+    configured with, so the integration never assumes either."""
+    r = parse_report(REPORT.replace("|h1300.1", "|h1500.13"))
+    assert (r.strand_ma, r.din_column) == (1500, 13)
+    assert format_report(r).endswith("|e3.1849302211|h1500.13")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["|h", "|h1300", "|h0.1", "|h65536.1", "|h1300.0", "|h1300.14", "|h1300.1.2", "|g1300.1",
+     "|h01300.1", "|h1300.-1"],
+)  # fmt: skip
+def test_a_bad_strand_limit_or_feed_column_is_refused(bad):
+    with pytest.raises(ReportError) as caught:
+        parse_report(REPORT.replace("|h1300.1", bad))
+    assert caught.value.reason == "hardware"
+
+
+def test_a_report_without_its_limits_cannot_be_formatted():
+    from dataclasses import replace
+
+    with pytest.raises(ReportError) as caught:
+        format_report(replace(parse_report(REPORT), strand_ma=0))
+    assert caught.value.reason == "hardware"
 
 
 @pytest.mark.parametrize("location", ["Räck 1", "Rack\t1", "Rack\x7f"])
@@ -279,8 +324,8 @@ def test_the_longest_report_fits_a_text_sensor():
     longest = (
         "v1|" + "~" * 32 + "|0.255.255.255|bffffffff|s4294967295"
         "|c2147483647.2147483647|pffffffff|l100.100.255.255.255|m1|x4294967295.4294967295"
-        "|q2147483647|e4294967295.2147483647"
+        "|q2147483647|e4294967295.2147483647|h65535.255"
     )
     assert parse_report(longest).probe == 2147483647
-    assert len(longest.encode()) == 186
-    assert len(longest.encode()) <= 192  # bytes, as the boards' buffer
+    assert len(longest.encode()) == 197
+    assert len(longest.encode()) <= 208  # bytes, as the boards' buffer

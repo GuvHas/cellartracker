@@ -268,6 +268,9 @@ class BoardModel:
     boot: int
     ambient: tuple[int, int, int]
     locate_default: tuple[int, int, int]
+    #: Its firmware's strand_max_current_ma and din_column, as reported.
+    strand_ma: int
+    din_column: int
     grid: str = BOOT_PICTURE
     locator: Locator | None = None
     hold_left: float | None = None
@@ -334,6 +337,8 @@ class BoardModel:
             probe=self.probe,
             session=self.session,
             session_nonce=self.session_nonce,
+            strand_ma=self.strand_ma,
+            din_column=self.din_column,
         )
 
     def _publish(self, first: bool = False) -> None:
@@ -534,6 +539,8 @@ class BoardModel:
             boot=boot,
             ambient=self.ambient,
             locate_default=self.locate_default,
+            strand_ma=self.strand_ma,
+            din_column=self.din_column,
         )
         self.__dict__.update(fresh.__dict__)
 
@@ -1212,13 +1219,15 @@ def run_scenarios(text: str) -> list[tuple[str, int, str, str]]:
         if word == "scenario":
             name, step, board = args[0], 0, None
         elif word == "board":
-            location, shape, boot, amb, loc = args
+            location, shape, boot, amb, loc, hardware = args
             first, rows, rack_rows, cols = (int(x) for x in shape.split("."))
             ar, ag, ab = (int(x) for x in amb.split("."))
             lr, lg, lb = (int(x) for x in loc.split("."))
+            strand, din = (int(x) for x in hardware.split("."))
             board = BoardModel(
-                location, first, rows, rack_rows, cols, int(boot, 16), (ar, ag, ab), (lr, lg, lb)
-            )
+                location, first, rows, rack_rows, cols, int(boot, 16), (ar, ag, ab),
+                (lr, lg, lb), strand, din,
+            )  # fmt: skip
         elif board is None:
             raise ValueError(f"{name}: {word} before board")
         elif word == "tick":

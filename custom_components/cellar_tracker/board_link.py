@@ -9,17 +9,19 @@ boards, and sends nothing:
   this integration is one more such change. A board whose spec is unchanged
   keeps its boot, session and reservation; one that moved starts unknown;
   one forgotten is dropped (BoardPower.reconfigure).
-* **Specs.** A reporting board with a trusted placement on a current rack is
-  a BoardSpec of its rows. A rack the directory settles as legacy is one
-  legacy spec over all its rows (its boards do not say which rows are
-  whose). Rows of any other rack that no spec covers - a board unplaced, a
-  rack with no boards yet - are reserved outside the boards
-  (``external_a``) at their maximum, and so is every unplaced board on its
-  own. The feed end (``din_column``) is never known here: no board reports
-  it and nothing is inferred from a Location or device name, so every row is
-  costed at its dearer orientation (docs/board-protocol.md 8.2.1). Each
-  strand's current limit is the shipped firmware's for that row length
-  (``SHIPPED_STRAND_MA``), else a strand at full white.
+* **Specs** follow one accounting rule (``board_specs``, docs 8.5): a
+  reporting board with a trusted placement is a BoardSpec of its rows with
+  its trusted strand limit and feed column (from a fresh report's h field;
+  unknown: full white with standing current, either end); a legacy rack is
+  one legacy spec at full white; rack rows no spec covers and each unplaced
+  board are reserved outside the boards (``external_a``) at full white,
+  never from an unverified report. Nothing is inferred from a Location or
+  device name.
+* **Trust.** A placed board is costed from its reports only while its
+  status is ``reporting``; invalid, ambiguous, incompatible or unverified
+  puts it at its maximum at once and forgets its boot and session
+  (BoardPower.trusted). Offline boards keep their range; a disabled or
+  missing board's cached state is never read.
 * **Reports and availability.** Each Display state change goes to the
   controller: the boot-freshness tracker, then the sessions; a lost session
   puts the board at its maximum at once. A report the tracker establishes
@@ -62,29 +64,34 @@ _LOGGER = logging.getLogger(__name__)
 _DATA = f"{DOMAIN}_board_link"
 #: Seconds between looks at what is due: probes, opens, contention clearing.
 TICK = 1.0
-#: The firmware's strand_max_current_ma by LEDs per row (rack 1's halves,
-#: rack 2), as shipped. Not reported by the boards.
-SHIPPED_STRAND_MA = {74: 1300.0, 40: 750.0}
-#: Board statuses (board_topology) that leave a board unreachable.
+#: Board statuses (board_topology) that leave a board unreachable: offline,
+#: everything it may hold stays reserved.
 OFFLINE = frozenset({"unavailable", "disabled", "missing"})
+#: Statuses whose reports are followed (boot freshness, sessions, probes).
+FOLLOWED = frozenset({"reporting", "unverified"})
 _QUIET = (None, "", "unavailable", "unknown")
 
 Send = Callable[[str, Command], None]
 
 
-def strand_limit_ma(rack: Rack) -> float:
-    """A strand's current limit on ``rack``: the shipped firmware's for its
-    row length, else every LED at full white."""
-    leds = row_leds(rack)
-    return SHIPPED_STRAND_MA.get(leds, leds * 3 * MA_PER_FULL_CHANNEL)
-
-
-def _row_max_ma(rack: Rack) -> float:
-    return strand_limit_ma(rack) + row_leds(rack) * IDLE_MA_PER_LED
+def full_white_row_ma(cols: int) -> float:
+    """A row of ``cols`` bins at full white, standing current included: the
+    most a strand can draw whatever its firmware's limit."""
+    leds = row_leds(Rack("", 1, cols))
+    return leds * (3 * MA_PER_FULL_CHANNEL + IDLE_MA_PER_LED)
 
 
 def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], float]:
-    """The controller's boards, and what is reserved outside them (A)."""
+    """The controller's boards, and what is reserved outside them (A).
+
+    One rule (docs/board-protocol.md 8.5): a reporting board with a trusted
+    placement on a current rack is a spec of its rows, its strand limit and
+    feed column as trusted (unknown: full white, either end); a legacy rack
+    is one legacy spec; every other rack row no spec covers is reserved at
+    full white; and every unplaced reporting board is reserved on its own at
+    the largest board maximum any rack it could be on allows - full white on
+    every row of the largest rack, never anything a report claims.
+    """
     by_key = {location_key(rack.location): rack for rack in racks}
     specs: list[BoardSpec] = []
     covered: dict[str, set[int]] = {}
@@ -93,26 +100,35 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
         if status.capability != REPORTING or rack is None or not status.rows:
             continue
         rows = sorted(status.rows)
-        specs.append(BoardSpec(key, rack, rows[0], len(rows), strand_limit_ma(rack)))
+        strand = (
+            float(status.strand_ma)
+            if status.strand_ma is not None
+            else full_white_row_ma(rack.cols)
+        )
+        specs.append(BoardSpec(key, rack, rows[0], len(rows), strand, din_column=status.din_column))
         covered.setdefault(location_key(rack.location), set()).update(rows)
     external_ma = 0.0
     for loc, rack in sorted(by_key.items()):
         rack_status = result.racks.get(loc)
         if rack_status is not None and rack_status.mode == "legacy":
+            # Older firmware reports neither its limit nor its feed end.
             specs.append(
-                BoardSpec(f"rack:{loc}", rack, 0, rack.rows, strand_limit_ma(rack), legacy=True)
+                BoardSpec(
+                    f"rack:{loc}", rack, 0, rack.rows, full_white_row_ma(rack.cols), legacy=True
+                )
             )
             continue
         uncovered = set(range(rack.rows)) - covered.get(loc, set())
-        external_ma += len(uncovered) * _row_max_ma(rack)
+        external_ma += len(uncovered) * full_white_row_ma(rack.cols)
+    largest = max((r.rows * full_white_row_ma(r.cols) for r in racks), default=0.0)
     for key in sorted(result.unplaced):
-        unplaced = result.boards.get(key)
-        report = unplaced.report if unplaced is not None else None
-        if report is not None:
-            shape = Rack(report.location, report.rack_rows, report.cols)
-            external_ma += report.row_count * _row_max_ma(shape)
+        record = result.known.get(key)
+        if record is not None and record.rack_rows and record.cols:
+            # Trusted history (a rack since renamed or resized) only ever adds.
+            mine = record.rack_rows * full_white_row_ma(record.cols)
         else:
-            external_ma += max((r.rows * _row_max_ma(r) for r in racks), default=0.0)
+            mine = 0.0
+        external_ma += max(largest, mine)
     return specs, external_ma / 1000
 
 
@@ -140,6 +156,8 @@ class BoardLink:
         self._reachable: set[str] = set()
         #: The report text last fed per board, so a resync costs nothing.
         self._fed: dict[str, str] = {}
+        #: Each board's status as the directory last classified it.
+        self._status: dict[str, str] = {}
         self._removers: list[Callable[[], None]] = []
         self._cancel_tick: Callable[[], None] | None = None
         self.closed = False
@@ -182,18 +200,25 @@ class BoardLink:
         specs, external_a = board_specs(result, self._racks())
         self.ctrl.reconfigure(specs, budget_a=self._budget_a(), external_a=external_a)
         self._entities = dict(tracker.entities)
+        self._status = {key: status.status for key, status in result.boards.items()}
         now = self._clock()
         for spec in specs:
-            status = result.boards.get(spec.key)
-            up = spec.legacy or (status is not None and status.status not in OFFLINE)
-            self.ctrl.online(spec.key, up, now)
+            if spec.legacy:
+                self.ctrl.online(spec.key, True, now)
+                continue
+            status = self._status.get(spec.key)
+            offline = status is None or status in OFFLINE
+            self.ctrl.online(spec.key, not offline, now)
+            # Offline keeps what it had (it may hold any of it); anything but
+            # a report matching the trusted placement and limits is unknown.
+            self.ctrl.trusted(spec.key, offline or status == "reporting")
         reporting = {
             key
             for key, status in result.boards.items()
             if status.capability == REPORTING and key in self._entities.values()
         }
-        self._reachable = {key for key in reporting if result.boards[key].status not in OFFLINE}
-        self._fed = {key: text for key, text in self._fed.items() if key in reporting}
+        self._reachable = {key for key in reporting if self._status[key] in FOLLOWED}
+        self._fed = {key: text for key, text in self._fed.items() if key in self._reachable}
         self.sessions.follow(reporting)
         for entity_id, key in list(self._entities.items()):
             held = self.hass.states.get(entity_id)
@@ -220,6 +245,9 @@ class BoardLink:
     def _feed(self, key: str, text: str | None) -> None:
         if self.closed:
             return
+        status = self._status.get(key)
+        if status in ("disabled", "missing", "ambiguous"):
+            return  # not followed: a cached state never makes it reachable
         placed = key in self.ctrl.board_keys()
         if text in _QUIET:
             self._fed.pop(key, None)
@@ -234,9 +262,14 @@ class BoardLink:
         try:
             report = parse_report(text)
         except ReportError:
+            # In this very state change: nothing it showed before counts.
+            self._reachable.discard(key)
+            if placed:
+                self.ctrl.trusted(key, False)
             return  # the directory raises board_invalid_report
         now = self._clock()
-        self._reachable.add(key)
+        if status in FOLLOWED:
+            self._reachable.add(key)
         if placed:
             self.ctrl.online(key, True, now)
         self.ctrl.report(key, report, now)

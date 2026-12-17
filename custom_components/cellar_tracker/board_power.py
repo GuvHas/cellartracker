@@ -250,6 +250,9 @@ class _Board:
     schedule: list[_Op] = field(default_factory=list)
     schedule_sent: tuple[Any, ...] | None = None
     schedule_held: bool = False
+    #: What Home Assistant shows of it cannot be trusted (an invalid report,
+    #: an ambiguous entity, geometry or limits not vouched for): unknown.
+    distrusted: bool = False
 
     def clear(self) -> None:
         """No session owned: nothing known, nothing outstanding."""
@@ -344,6 +347,19 @@ class BoardPower:
             self.reports.forget(key)
             self.sessions.forget(key)
         self._boards = new
+
+    def trusted(self, key: str, ok: bool) -> None:
+        """Whether what Home Assistant shows of a reporting board can be
+        trusted. Losing trust puts it at its maximum at once and forgets its
+        boot and session (outstanding commands of that session can never
+        land later: the board refuses them in any other session), so only a
+        fresh probe, a new open and reports in that session bring it back."""
+        st = self._boards[key]
+        if not ok and not st.distrusted:
+            st.clear()
+            self.reports.forget(key)
+            self.sessions.forget(key)
+        st.distrusted = not ok
 
     # --- what is asked
 
@@ -465,7 +481,8 @@ class BoardPower:
         owned = self._owned(key)
         obs = st.observed
         return (
-            self.reports.candidate(key) is not None
+            st.distrusted
+            or self.reports.candidate(key) is not None
             or owned is None
             or obs is None
             or (obs.boot, obs.session) != owned

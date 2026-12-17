@@ -36,7 +36,7 @@ class Hass:
 
 
 def board():
-    return BoardModel("Rack 2", 0, 7, 7, 7, BOOT, (255, 140, 40), (150, 120, 0))
+    return BoardModel("Rack 2", 0, 7, 7, 7, BOOT, (255, 140, 40), (150, 120, 0), 750, 7)
 
 
 def report(b):

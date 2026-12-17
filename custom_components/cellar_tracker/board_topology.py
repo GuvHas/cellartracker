@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from .board_report import Report, ReportError, parse_report
 from .firmware import version_key
@@ -98,10 +99,23 @@ class Known:
     cols: int | None = None
     #: The Home Assistant device it was last seen as, to follow a key change.
     device_id: str | None = None
+    #: Its firmware's strand limit (mA) and feed column, trusted like the
+    #: placement (a fresh report's h field); None before one was trusted.
+    strand_ma: int | None = None
+    din_column: int | None = None
 
     @property
-    def placement(self) -> tuple[str | None, int | None, int | None, int | None, int | None]:
-        return (self.location, self.first_row, self.row_count, self.rack_rows, self.cols)
+    def placement(self) -> tuple[Any, ...]:
+        """What a fresh report vouches for: where it is and what it draws."""
+        return (
+            self.location,
+            self.first_row,
+            self.row_count,
+            self.rack_rows,
+            self.cols,
+            self.strand_ma,
+            self.din_column,
+        )
 
     @property
     def rows(self) -> frozenset[int]:
@@ -129,6 +143,10 @@ class BoardStatus:
     report: Report | None = None
     #: Why a report was refused (ReportError.reason), for an invalid one.
     reason: str | None = None
+    #: The trusted strand limit (mA) and feed column, where placed; None:
+    #: not trusted (never from an unverified report).
+    strand_ma: int | None = None
+    din_column: int | None = None
 
 
 @dataclass(frozen=True)
@@ -204,13 +222,15 @@ def _capability(board: Board, known: Known | None) -> str:
     return known.capability if known is not None else REPORTING
 
 
-def _placement(report: Report) -> tuple[str, int, int, int, int]:
+def _placement(report: Report) -> tuple[Any, ...]:
     return (
         location_key(report.location),
         report.first_row,
         report.row_count,
         report.rack_rows,
         report.cols,
+        report.strand_ma,
+        report.din_column,
     )
 
 
@@ -234,8 +254,25 @@ def _placed(record: Known, shapes: dict[str, RackShape]) -> tuple[str | None, fr
     return record.location, record.rows
 
 
+def _status_of(
+    key: str, name: str, status: str, record: Known, where: str | None, rows: frozenset[int]
+) -> BoardStatus:
+    """A board's status with its trusted strand limit and feed column, where placed."""
+    placed = bool(rows)
+    return BoardStatus(
+        key,
+        name,
+        status,
+        REPORTING if status == "missing" else record.capability,
+        where,
+        rows,
+        strand_ma=record.strand_ma if placed else None,
+        din_column=record.din_column if placed else None,
+    )
+
+
 def _trust(record: Known, report: Report) -> Known:
-    where, first, count, rack_rows, cols = _placement(report)
+    where, first, count, rack_rows, cols, strand_ma, din_column = _placement(report)
     return replace(
         record,
         location=where,
@@ -243,6 +280,8 @@ def _trust(record: Known, report: Report) -> Known:
         row_count=count,
         rack_rows=rack_rows,
         cols=cols,
+        strand_ma=strand_ma,
+        din_column=din_column,
     )
 
 
@@ -263,7 +302,7 @@ def _status(
         # the board's own now (a relocation commits here, atomically).
         record = _trust(record, fresh)
     where, rows = _placed(record, shapes)
-    base = BoardStatus(board.key, board.name, "", capability, where, rows)
+    base = _status_of(board.key, board.name, "", record, where, rows)
     if board.disabled:
         return replace(base, status="disabled"), record
     if board.ambiguous:
@@ -335,7 +374,7 @@ def classify(
         out.known[key] = record
         if record.capability == REPORTING:
             where, rows = _placed(record, shapes)
-            out.boards[key] = BoardStatus(key, record.name, "missing", REPORTING, where, rows)
+            out.boards[key] = _status_of(key, record.name, "missing", record, where, rows)
     out.unplaced = frozenset(
         key
         for key, status in out.boards.items()
