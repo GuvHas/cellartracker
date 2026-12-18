@@ -264,6 +264,14 @@ class _Out:
     #: since a call for it was made. Settled with it by a covering report,
     #: so no later request inherits it (re-review of c9600dc).
     failed_at: float | None = None
+    #: Copies whose call started, newest last: a call that fails or times
+    #: out later is still this command's, a retry sent as another command
+    #: included (review of 9f46d6c, P3). Bounded: a call that succeeds
+    #: reports nothing more.
+    calls: list[Command] = field(default_factory=list)
+
+    def call_started(self, command: Command) -> None:
+        self.calls = [*self.calls[-(CALLS_KEPT - 1) :], command]
 
     @property
     def queued(self) -> int:
@@ -289,6 +297,9 @@ class _Out:
 SLOW_CONFIRMATION = 5.0
 #: Why the dispatcher dropped a command before its call (board_dispatch).
 QUEUE_DROPS = frozenset({"dropped", "superseded", "expired"})
+#: Started calls an outstanding command remembers (board_dispatch makes one
+#: call at a time per board; a call outcome after these is never late).
+CALLS_KEPT = 8
 #: Failures of a call that had started (BoardPower.called came first).
 AFTER_CALL = frozenset({"call_failed", "timed_out"})
 
@@ -987,6 +998,7 @@ class BoardPower:
         st.health.sent += 1
         o = self._dequeued(st, command)
         if o is not None:
+            o.call_started(command)
             o.failed_at = None  # a call for it was made
             if o.called_at is None:
                 o.called_at = at
@@ -996,7 +1008,11 @@ class BoardPower:
         """The outstanding command a dispatcher outcome is about (a retry may
         go as another command: matched by its copies too)."""
         for o in st.outstanding:
-            if _same(o.command, command) or any(_same(c, command) for c, _ in o.copies):
+            if (
+                _same(o.command, command)
+                or any(_same(c, command) for c, _ in o.copies)
+                or any(_same(c, command) for c in o.calls)
+            ):
                 return o
         return None
 

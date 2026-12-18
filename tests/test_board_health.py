@@ -489,3 +489,46 @@ def test_the_oldest_remaining_copy_sets_queued_since():
     for command in first:
         b.ctrl.call_failed(key, command, b.now, "superseded")  # the originals leave
     assert b.health()["queued_since"] == b.now, "the retry's own enqueue time"
+
+
+# --- review of 9f46d6c, P3: a retry sent as another command keeps its
+# --- original through its call
+
+
+@pytest.mark.parametrize("reason", ["call_failed", "timed_out"])
+def test_a_levels_only_retry_that_fails_after_its_call_is_a_dispatch_failure(reason):
+    """1 s the paint finds no action; 2 s Manual control is sent and
+    confirmed; 6 s the paint is retried as levels only (Manual superseded
+    its picture) and the call starts; 6.1 s that call fails."""
+    from cellar_tracker.board_protocol import Manual, SetLevels
+
+    b = Bench()
+    key = b.spec.key
+    b.now = 1.0
+    b.ask(ROW)
+    for command in [c for k, c in b.ctrl.step(b.now) if k == key]:
+        b.ctrl.call_failed(key, command, b.now, "no_action")
+    b.now = 2.0
+    b.ctrl.want(b.spec.rack.location, Want(ROW, None, LV, True))
+    for command in [c for k, c in b.ctrl.step(b.now) if k == key]:
+        assert isinstance(command, Manual)
+        b.ctrl.called(key, command, b.now)
+        b.board.accept(command)
+    b.ctrl.report(key, parse_report(b.board.reports[-1]), b.now)
+    retried = []
+    for t in (3.0, 4.0, 5.0, 6.0):
+        b.now = t
+        retried += [c for k, c in b.ctrl.step(b.now) if k == key]
+    levels = [c for c in retried if isinstance(c, SetLevels)]
+    assert levels, retried
+    for command in levels:
+        b.ctrl.called(key, command, b.now)
+    b.now = 6.1
+    for command in levels:
+        b.ctrl.call_failed(key, command, b.now, reason)
+    b.now = 6.2
+    h = b.health()
+    assert h["queued"] == 0
+    assert h["last_failure_reason"] == reason
+    assert h["pending_reason"] == "dispatch_failed"
+    assert h["failing_since"] is not None and h["failing_since"] <= 6.1
