@@ -585,7 +585,9 @@ class World:
             self.ctrl.call_failed(key, command, self.now, reason)
             return True
         if f.v2_failed and self.rng.random() < f.v2_failed:
+            # The call starts, then fails (as board_dispatch tells it).
             self.events["v2_failed"] += 1
+            self.ctrl.called(key, command, self.now)
             self.ctrl.call_failed(key, command, self.now, "call_failed")
             return True
         self.ctrl.called(key, command, self.now)
