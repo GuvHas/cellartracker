@@ -1219,7 +1219,10 @@ ESPHome device keeps the entity). States: `confirmed`, `pending`,
   apart from failures) and `unanswered` (calls made, no report covering
   them yet). Queue membership is tracked apart from the reservations: a
   command dropped or failed before its call stays reserved and is queued
-  nowhere (re-review of 58e9c4d);
+  nowhere (re-review of 58e9c4d). Each copy has its own enqueue time and
+  leaves the queue exactly once: when its call starts, or when it is
+  dropped or finds no action before it; a call that fails or times out
+  after it started takes no other copy off (re-review of c9600dc);
 - timing: `last_confirmation_ms`, `slowest_confirmation_ms`,
   `slow_confirmations` (over 5 s), each measured from the command's first
   actual call - a retry never restarts it. **Settlement is not delivery**
@@ -1229,7 +1232,10 @@ ESPHome device keeps the entity). States: `confirmed`, `pending`,
   `superseded`, `expired` - is counted in the board's `dropped`, and only a
   full queue is a failure. A missed report counts from a call made, a
   failed call from the failure itself; a queued or dropped command is never
-  blamed on the board;
+  blamed on the board. A dispatch failure belongs to its command: a call
+  made for it, or a report settling it, resolves it, so a later request
+  never inherits it; counters and the last failure stay as history
+  (re-review of c9600dc);
 - this run's counters: `sent`, `retried`, `dropped`, `timed_out`, `failed`,
   `legacy_actions`, `outside_actions`.
 
