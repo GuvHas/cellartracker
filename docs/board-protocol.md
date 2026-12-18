@@ -1214,8 +1214,12 @@ ESPHome device keeps the entity). States: `confirmed`, `pending`,
   `last_failure_at`;
 - `last_failure_reason` (`no_action`, `call_failed`, `timed_out`,
   `missed_report`, `dropped` from a full queue);
-- `queued` (commands with no call made yet) and `unanswered` (calls made,
-  no report covering them yet);
+- `queued` and `queued_since` (copies handed to the dispatcher with no
+  outcome yet, and since when the oldest waits: a stalled queue shows here,
+  apart from failures) and `unanswered` (calls made, no report covering
+  them yet). Queue membership is tracked apart from the reservations: a
+  command dropped or failed before its call stays reserved and is queued
+  nowhere (re-review of 58e9c4d);
 - timing: `last_confirmation_ms`, `slowest_confirmation_ms`,
   `slow_confirmations` (over 5 s), each measured from the command's first
   actual call - a retry never restarts it. **Settlement is not delivery**
@@ -1223,7 +1227,9 @@ ESPHome device keeps the entity). States: `confirmed`, `pending`,
   command's reservation, but a command that never had its call (superseded
   or run out in the queue) gets no timing; every queue drop - `dropped`,
   `superseded`, `expired` - is counted in the board's `dropped`, and only a
-  full queue is a failure;
+  full queue is a failure. A missed report counts from a call made, a
+  failed call from the failure itself; a queued or dropped command is never
+  blamed on the board;
 - this run's counters: `sent`, `retried`, `dropped`, `timed_out`, `failed`,
   `legacy_actions`, `outside_actions`.
 
@@ -1271,7 +1277,9 @@ is the rack's name; boards sharing a rack are its number and a letter for
 the first row they cover, in row order, with uncovered rows keeping their
 place - each position counted once - so 1B stays 1B while 1A is suspect,
 offline or forgotten (review of 09d111f, P2-3). Boards that overlap are
-told apart by name; boards on no rack get a row of their own.
+told apart by name (numbered if the names collide too); each chip carries
+a stable opaque id (a hash of the board key) by which the page keeps its
+details open. Boards on no rack get a row of their own.
 
 An older rack's diagnostics wait for, and show resends of, the same sends as
 `awaiting()`: none that Manual control superseded (review of 09d111f,
