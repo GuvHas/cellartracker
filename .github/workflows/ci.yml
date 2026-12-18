@@ -164,6 +164,22 @@ jobs:
       - run: pip install cellartracker==1.1.1
       - run: python -I tests/real_ha/check_event_loop_targets.py
 
+  real-ha:
+    name: Real Home Assistant (end to end)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      # The integration inside Home Assistant 2026.2.3 itself: setup, reload,
+      # registries, Repairs, the paint blueprint as an automation, the HTTP
+      # API and diagnostics, with ESPHome boards stood in for (tests_ha/).
+      - run: pip install -r requirements_ha_test.txt
+      - run: python -m pytest -c tests_ha/pytest.ini tests_ha -q -p no:sugar
+
   hassfest:
     name: hassfest
     runs-on: ubuntu-latest

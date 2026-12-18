@@ -1,0 +1,9 @@
+# tests_ha/: CellarTracker inside a real Home Assistant (docs/validation-0.0.48.md).
+#
+# pytest-homeassistant-custom-component 0.13.316 pins homeassistant==2026.2.3,
+# the same core the type gate and the event-loop check use. Bump the three
+# together. Kept apart from requirements_test.txt: its pytest plugin replaces
+# the event loop and fixtures the stub-based suite in tests/ relies on.
+pytest-homeassistant-custom-component==0.13.316
+cellartracker==1.1.1
+PyYAML>=6.0
