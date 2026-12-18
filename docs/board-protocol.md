@@ -1196,7 +1196,8 @@ ESPHome device keeps the entity). States: `confirmed`, `pending`,
   directory's) and `reserved_a`;
 - `pending_reason` while not confirmed - why, from the controller's own
   decision, not from elapsed time:
-  - `awaiting_report`: commands were sent and no report covers them yet;
+  - `awaiting_dispatch`: commands are queued and no call was made yet;
+  - `awaiting_report`: calls were made and no report covers them yet;
   - `dispatch_failed`: the last call to the board could not be made, failed
     or timed out;
   - `awaiting_session`: the boot or session is not established yet;
@@ -1212,10 +1213,17 @@ ESPHome device keeps the entity). States: `confirmed`, `pending`,
   nothing): `last_report_at`, `last_confirmed_at`, `failing_since`,
   `last_failure_at`;
 - `last_failure_reason` (`no_action`, `call_failed`, `timed_out`,
-  `missed_report`, `dropped`);
+  `missed_report`, `dropped` from a full queue);
+- `queued` (commands with no call made yet) and `unanswered` (calls made,
+  no report covering them yet);
 - timing: `last_confirmation_ms`, `slowest_confirmation_ms`,
   `slow_confirmations` (over 5 s), each measured from the command's first
-  actual call - a retry never restarts it;
+  actual call - a retry never restarts it. **Settlement is not delivery**
+  (review of 09d111f, P2-2): a report with a newer number settles an older
+  command's reservation, but a command that never had its call (superseded
+  or run out in the queue) gets no timing; every queue drop - `dropped`,
+  `superseded`, `expired` - is counted in the board's `dropped`, and only a
+  full queue is a failure;
 - this run's counters: `sent`, `retried`, `dropped`, `timed_out`, `failed`,
   `legacy_actions`, `outside_actions`.
 
@@ -1227,8 +1235,11 @@ or `offline`, with `awaiting_since`, `last_send`, `last_confirmed`,
 **3. Repairs.** `board_unconfirmed` (naming the boards) is raised for a
 genuine delivery or communication failure only: an online board whose
 commands went unanswered (`awaiting_report` past the 5 s retry, or
-`dispatch_failed`) or whose session is not established while it reports,
-continuously for 60 s counted from the **original** failure - a retry never
+`dispatch_failed`) or whose session is not established while it reports -
+including a new boot whose challenge goes unanswered while the previous
+session is still held (review of 09d111f, P2-1; counted from the report of
+the new boot) - continuously for 60 s counted from the **original**
+failure - a retry never
 restarts it. A board waiting for power (`power_budget`), held by contention
 or not placed never raises it, however long. It clears itself when the board
 confirms.
@@ -1245,9 +1256,26 @@ list with each board's name, rows, delivery, pending reason, reservation,
 last confirmation, retries and failure reason, the rack's uncovered rows,
 and the controller's estimate and effective budget. Every rack card shows
 one compact chip per board, readable without colour - *1A ✓*,
-*Rack 2 · Waiting for power* - and the line *Estimated current · 11.8 /
-14.0 A* (the effective budget; over it, the full value with the reason).
-Tapping a chip shows its details. Elapsed times are worked out in the page.
+*Rack 2 · Waiting for power* - and its uncovered rows, and the card shows
+the line *Estimated current · 11.8 / 14.0 A* against the effective budget.
+Over the budget, or with an incomplete estimate, it reads *Reserved current*
+(no measurement) with the full value and the actual reasons rack by rack:
+a placement unconfirmed, waiting for a board, a board offline, older
+firmware, uncovered rows and what they hold, Manual control, boards on no
+rack, a lowered budget; a power wait is a consequence and is not listed
+(review of 09d111f, P3-2). An overview dot is neutral while a board has not
+confirmed. Tapping a chip shows its details.
+
+Chip labels: a board covering the whole rack, or a rack of older boards,
+is the rack's name; boards sharing a rack are its number and a letter for
+the first row they cover, in row order, with uncovered rows keeping their
+place - each position counted once - so 1B stays 1B while 1A is suspect,
+offline or forgotten (review of 09d111f, P2-3). Boards that overlap are
+told apart by name; boards on no rack get a row of their own.
+
+An older rack's diagnostics wait for, and show resends of, the same sends as
+`awaiting()`: none that Manual control superseded (review of 09d111f,
+P3-1); their reservations are unchanged. Elapsed times are worked out in the page.
 Opening or refreshing the page sends nothing to any board.
 
 **Acceptance** (Gustav, 22:42Z): Rack 2 power-limited for 10 minutes raises
