@@ -14,6 +14,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import (
     CONNECTION_NETWORK_MAC,
     DeviceEntryType,
@@ -684,6 +685,32 @@ def _delivery_keys(inventory: dict[str, Any]) -> list[tuple[str, str | None]]:
     return found
 
 
+def _attaches_by_device_entry() -> bool:
+    """Whether Home Assistant attaches an entity to another integration's
+    device through ``entity.device_entry`` (its helpers have
+    ``async_entity_id_to_device`` since then). From 2026 devices belong to one
+    config entry: a device_info naming the ESPHome device's MAC no longer
+    finds it and creates a device of the integration's own instead (seen in
+    2026.10 by the compatibility run, docs/validation-0.0.48.md)."""
+    try:
+        from homeassistant.helpers import device as device_helpers  # noqa: PLC0415
+    except ImportError:
+        return False
+    return hasattr(device_helpers, "async_entity_id_to_device")
+
+
+def _board_sensor(hass: HomeAssistant, entry_id: str, key: str) -> BoardDeliverySensor:
+    """A 0.0.48 board's Delivery sensor, on the board's own ESPHome device."""
+    connection = (CONNECTION_NETWORK_MAC, key.removeprefix("mac:"))
+    if _attaches_by_device_entry():
+        device = dr.async_get(hass).async_get_device(connections={connection})
+        sensor = BoardDeliverySensor(entry_id, key, None, None)
+        sensor.device_entry = device
+        return sensor
+    # Home Assistant before 2026 finds the device by its MAC connection.
+    return BoardDeliverySensor(entry_id, key, DeviceInfo(connections={connection}), None)
+
+
 @callback
 def async_track_board_delivery(
     hass: HomeAssistant,
@@ -707,10 +734,10 @@ def async_track_board_delivery(
                 continue
             added.add(key)
             if location is None:
-                info = DeviceInfo(connections={(CONNECTION_NETWORK_MAC, key.removeprefix("mac:"))})
+                sensor = _board_sensor(hass, entry_id, key)
             else:
-                info = device_info
-            new.append(BoardDeliverySensor(entry_id, key, info, location))
+                sensor = BoardDeliverySensor(entry_id, key, device_info, location)
+            new.append(sensor)
         if new:
             async_add_entities(new)
 
@@ -731,7 +758,7 @@ class BoardDeliverySensor(SensorEntity):
     _attr_options = DELIVERY_STATES
 
     def __init__(
-        self, entry_id: str, key: str, device_info: DeviceInfo, location: str | None
+        self, entry_id: str, key: str, device_info: DeviceInfo | None, location: str | None
     ) -> None:
         self._key = key
         self._attr_unique_id = _delivery_uid(entry_id, key)
