@@ -86,3 +86,65 @@ def test_no_link_no_boards():
     from test_board_link import Hass
 
     assert rack_boards(Hass()) == {"racks": {}, "unplaced": []}
+
+
+# --- review of 09d111f, P2-3: labels stay with the board through faults
+
+
+def labels(found, location="Rack 1"):
+    return [b["label"] for b in found["racks"][location]["boards"]]
+
+
+def test_1b_stays_1b_while_1a_is_suspect_after_a_reflash():
+    cellar = reflashed_1a()
+    found = rack_boards(cellar.hass)
+    assert found["racks"]["Rack 1"]["uncovered_rows"] == "A-G", "1A's rows held apart"
+    assert labels(found) == ["1A", "1B"]
+
+
+def test_1b_stays_1b_while_1a_is_offline_or_forgotten():
+    import asyncio
+
+    from homeassistant.helpers import device_registry as dr
+
+    from cellar_tracker.board_directory import async_forget_board
+
+    cellar = Cellar()
+    cellar.owned_all()
+    cellar.set_state("1a", "unavailable")
+    assert labels(rack_boards(cellar.hass)) == ["1A", "1B"]
+    dr.async_get(cellar.hass).remove("dev_1a")
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "remove"})
+    cellar.hass.settle()
+    assert asyncio.run(async_forget_board(cellar.hass, KEY["1a"]))
+    cellar.hass.settle()
+    assert labels(rack_boards(cellar.hass)) == ["1B"], "its rows uncovered keep the letter"
+
+
+def test_overlapping_boards_get_labels_that_tell_them_apart():
+    from cellar_tracker.board_link import board_chips
+
+    def board(key, name, first_row, rows):
+        return {"key": key, "name": name, "older": False, "rack": "Rack 1",
+                "first_row": first_row, "rows": rows, "delivery": "confirmed"}  # fmt: skip
+
+    inventory = {
+        "boards": [
+            board("mac:1", "winerack1aled", 0, "A-G"),
+            board("mac:2", "spare-board", 0, "A-G"),
+            board("mac:3", "winerack1bled", 7, "H-N"),
+        ],
+        "racks": [
+            {
+                "location": "Rack 1",
+                "older": None,
+                "uncovered_rows": "",
+                "uncovered_starts": [],
+                "uncovered_a": 0.0,
+            },
+        ],  # fmt: skip
+    }
+    found = labels(board_chips(inventory))
+    assert len(set(found)) == 3, found
+    assert found[2] == "1B"
+    assert all(label.startswith("1A") for label in found[:2])

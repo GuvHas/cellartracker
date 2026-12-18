@@ -898,15 +898,22 @@ def _chip(entry: dict[str, Any], label: str, name: str) -> dict[str, Any]:
 
 def rack_boards(hass: HomeAssistant) -> dict[str, Any]:
     """Each rack's boards as dashboard chips, from the link's published
-    inventory (reading it sends nothing). A board covering the whole rack,
-    or a rack of older boards, is labelled with the rack's name; boards
-    sharing a rack by number and letter in row order (1A, 1B), rows no
-    board covers taking their place in that order. Boards on no rack are
-    listed apart."""
+    inventory (reading it sends nothing); see ``board_chips``."""
     link = board_link(hass)
     if link is None:
         return {"racks": {}, "unplaced": []}
-    inventory = link.snapshot()
+    return board_chips(link.snapshot())
+
+
+def board_chips(inventory: dict[str, Any]) -> dict[str, Any]:
+    """A board covering the whole rack, or a rack of older boards, is
+    labelled with the rack's name; boards sharing a rack by number and a
+    letter for the first row they cover, in row order (1A, 1B). Rows no
+    board covers keep their place in that order, so a board's letter
+    survives another going suspect, offline or forgotten; a position is
+    counted once, however many boards or uncovered runs start there
+    (review of 09d111f, P2-3). Boards that overlap, sharing a letter, are
+    told apart by their names. Boards on no rack are listed apart."""
     on_rack: dict[str, list[dict[str, Any]]] = {}
     unplaced: list[dict[str, Any]] = []
     for board in inventory["boards"]:
@@ -919,7 +926,9 @@ def rack_boards(hass: HomeAssistant) -> dict[str, Any]:
     racks: dict[str, Any] = {}
     for rack in inventory["racks"]:
         location = rack["location"]
-        boards = sorted(on_rack.get(location, []), key=lambda b: b["first_row"] or 0)
+        boards = sorted(
+            on_rack.get(location, []), key=lambda b: (b["first_row"] or 0, b["name"] or "")
+        )
         chips: list[dict[str, Any]] = []
         if rack["older"] is not None:
             older = {**rack["older"], "firmware": "older", "rows": "", "status": None}
@@ -927,11 +936,15 @@ def rack_boards(hass: HomeAssistant) -> dict[str, Any]:
         elif len(boards) == 1 and not rack["uncovered_starts"]:
             chips.append(_chip(boards[0], location, boards[0]["name"]))
         else:
-            order = sorted([*(b["first_row"] or 0 for b in boards), *rack["uncovered_starts"]])
+            starts = sorted({*(b["first_row"] or 0 for b in boards), *rack["uncovered_starts"]})
             digits = "".join(c for c in location if c.isdigit()) or location
-            for board in boards:
-                letter = chr(ord("A") + order.index(board["first_row"] or 0))
-                chips.append(_chip(board, f"{digits}{letter}", board["name"]))
+            letters = [
+                f"{digits}{chr(ord('A') + starts.index(b['first_row'] or 0))}" for b in boards
+            ]
+            for board, label in zip(boards, letters, strict=True):
+                if letters.count(label) > 1:
+                    label = f"{label} · {board['name']}"
+                chips.append(_chip(board, label, board["name"]))
         racks[location] = {
             "boards": chips,
             "uncovered_rows": rack["uncovered_rows"],
