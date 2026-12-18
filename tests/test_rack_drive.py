@@ -9,7 +9,7 @@ rack, and fires no rack event of its own: the controller sends. Without one
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from cellar_tracker import async_setup
 from cellar_tracker.board_power import Want
@@ -201,3 +201,32 @@ def test_an_older_racks_grid_sensor_names_its_newest_send():
     link.legacy_sink("Rack 2", 41, [Legacy("replace_rack_levels", grid="." * 49, levels=sent)])
     assert rack_attributes(hass, rack2, "U" * 49, 0, NOW)["send"] == 41
     assert rack_attributes(hass, rack1, "U" * rack1.cells, 0, NOW)["send"] is None
+
+
+def test_an_unchanged_locator_keeps_its_deadline_across_rebalances(monkeypatch):
+    """The wall-clock hold end is turned into the link's clock once per
+    locator: the two clocks are sampled a moment apart on every rebalance,
+    and a deadline that moved by that moment would read as a new request -
+    another numbered Paint on every step until the hold ends."""
+    from cellar_tracker import rack_power
+
+    hass, coordinator, link = make(BOARDS)
+    call(hass, "show_overview", {})
+    call(hass, "locate_bottle", {"location": "Rack 2", "bin": "B3", "seconds": 60})
+    first = link.wants["Rack 2"].locator
+    assert first is not None and first.until is not None
+    base = rack_power.dt_util.utcnow()
+    state = hass.data[rack_power._POWER]
+    for step, jitter in enumerate((0.0004, 0.0013, 0.0007), start=1):
+        link.clock = lambda s=step: 5000.0 + s
+        monkeypatch.setattr(
+            rack_power.dt_util,
+            "utcnow",
+            lambda s=step, j=jitter: base + timedelta(seconds=s + j),
+        )
+        rack_power._rebalance(hass, state, coordinator, settled=False)
+        assert link.wants["Rack 2"].locator == first, "same locator, same deadline"
+    call(hass, "locate_bottle", {"location": "Rack 2", "bin": "B3", "seconds": 30})
+    again = link.wants["Rack 2"].locator
+    assert again is not None and again.ident != first.ident
+    assert 28 <= again.until - link.clock() <= 30, "a new locator gets its own deadline"

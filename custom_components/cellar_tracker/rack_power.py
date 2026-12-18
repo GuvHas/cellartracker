@@ -107,6 +107,9 @@ class _Power:
     # Its newest send's number: the paint blueprint makes a send's calls
     # only while it is still this one.
     send: dict[str, int] = field(default_factory=dict)
+    # Each rack's locator hold end on the link's clock, turned from the wall
+    # clock once per locator: (revision, wall-clock end, link-clock end).
+    deadlines: dict[str, tuple[object, Any, float]] = field(default_factory=dict)
     # Something asked for is waiting for room in the budget.
     hold: bool = False
     cancel_step: Callable[[], None] | None = None
@@ -312,7 +315,15 @@ def _prune(state: _Power, coordinator: Any) -> None:
     Kept across an ordinary reload: the boards did not reload with it.
     """
     racks = {location_key(rack.location): rack for rack in getattr(coordinator, "racks", ())}
-    tables = (state.racks, state.displays, state.admitted, state.loads, state.shown, state.send)
+    tables = (
+        state.racks,
+        state.displays,
+        state.admitted,
+        state.loads,
+        state.shown,
+        state.send,
+        state.deadlines,
+    )
     for table in tables:
         for key in [key for key in table if key not in racks]:
             del table[key]
@@ -389,7 +400,15 @@ def _drive(
         if found is not None:
             until = None
             if found.until is not None:
-                until = clock + (found.until - now).total_seconds()
+                # Converted once per locator: the two clocks are read a
+                # moment apart on every rebalance, and a deadline that moved
+                # by that moment would be a new request to the controller.
+                kept = state.deadlines.get(key)
+                if kept is not None and kept[:2] == (found.revision, found.until):
+                    until = kept[2]
+                else:
+                    until = clock + (found.until - now).total_seconds()
+                    state.deadlines[key] = (found.revision, found.until, until)
             wanted_locator = WantLocator(found.bin, found.colour, until, found.revision)
         if state.admitted.get(key) != asked:
             state.admitted[key] = asked
