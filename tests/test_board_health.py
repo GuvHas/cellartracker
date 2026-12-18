@@ -267,3 +267,70 @@ def test_a_rebooted_board_that_goes_offline_is_not_failing():
         b.step()
     b.ctrl.online(b.spec.key, False, b.now)
     assert b.health()["failing_since"] is None
+
+
+# --- review of 09d111f, P2-2: settlement is not delivery
+
+
+def test_a_command_dropped_before_dispatch_is_never_a_slow_confirmation():
+    """Gustav's repro: A queued at 2 s, B supersedes it at 3 s, A dropped at
+    9 s never sent, B sent at 9 s and confirmed at once. B's report settles
+    A's reservation, but A was never delivered: no latency for it."""
+    b = Bench()
+    key = b.spec.key
+    b.now = 2.0
+    b.ask(ROW)
+    a = [c for k, c in b.ctrl.step(b.now) if k == key]
+    b.now = 3.0
+    b.ask("W" * 7 + "." * 42)
+    later = [c for k, c in b.ctrl.step(b.now) if k == key]
+    assert a and later
+    b.now = 9.0
+    for command in a:
+        b.ctrl.call_failed(key, command, b.now, "superseded")
+    for command in later:
+        b.ctrl.called(key, command, b.now)
+        b.board.accept(command)
+    b.ctrl.report(key, parse_report(b.board.reports[-1]), b.now)
+    h = b.health()
+    assert h["delivery"] == "confirmed"
+    assert h["dropped"] == len(a)
+    assert h["slow_confirmations"] == 0
+    assert h["slowest_confirmation_ms"] == 0
+    assert h["last_confirmation_ms"] == 0
+    assert h["last_failure_reason"] is None, "superseded work is no failure"
+
+
+def test_queued_commands_are_told_apart_from_those_awaiting_a_report():
+    b = Bench()
+    key = b.spec.key
+    b.ask(ROW)
+    b.now += 1.0
+    sent = [c for k, c in b.ctrl.step(b.now) if k == key]
+    h = b.health()
+    assert h["queued"] == len(sent) and h["unanswered"] == 0
+    assert h["pending_reason"] == "awaiting_dispatch"
+    for command in sent:
+        b.ctrl.called(key, command, b.now)
+    h = b.health()
+    assert h["queued"] == 0 and h["unanswered"] == len(sent)
+    assert h["pending_reason"] == "awaiting_report"
+
+
+def test_a_retry_keeps_the_original_dispatch_time():
+    b = Bench()
+    b.lose = True
+    b.ask(ROW)
+    b.step()
+    first = b.now
+    for _ in range(7):  # past the same-number retry
+        b.step()
+    assert b.health()["retried"] >= 1
+    b.lose = False
+    for _ in range(60):
+        b.step()
+        if b.health()["delivery"] == "confirmed":
+            break
+    h = b.health()
+    assert h["delivery"] == "confirmed"
+    assert h["slowest_confirmation_ms"] >= round((b.now - first) * 1000), "from the first call"

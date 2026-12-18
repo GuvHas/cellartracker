@@ -189,8 +189,9 @@ class BoardDispatch:
         self._current = current
         self._clock = clock
         #: Told of each call made (docs 8.7: timing counts from it) and of
-        #: each call that could not be made, failed, timed out or was dropped
-        #: from a full queue, with the reason.
+        #: each call that could not be made, failed or timed out, and of each
+        #: command dropped from the queue (``dropped`` from a full queue,
+        #: ``superseded`` or ``expired`` before its call), with the reason.
         self._called = called
         self._failed = failed
         self._queues: dict[str, list[tuple[Command, float]]] = {}
@@ -212,9 +213,14 @@ class BoardDispatch:
         if len(queue) > MAX_QUEUED:
             # Behind a slow board: what is already superseded goes first,
             # then the oldest. Nothing dropped was sent, so it stays reserved.
-            kept = [item for item in queue[:-1] if self._current(key, item[0])]
+            kept = []
+            for item in queue[:-1]:
+                if self._current(key, item[0]):
+                    kept.append(item)
+                else:
+                    self.dropped += 1
+                    self._failure(key, item[0], "superseded")
             kept.append(queue[-1])
-            self.dropped += len(queue) - len(kept)
             while len(kept) > MAX_QUEUED:
                 command, _ = kept.pop(0)
                 self.dropped += 1
@@ -237,10 +243,14 @@ class BoardDispatch:
                     left = command.seconds - (self._clock() - queued)
                     if left <= 0:
                         self.dropped += 1  # never start a hold that ran out
+                        self._failure(key, command, "expired")
                         continue
                     command = replace(command, seconds=max(1, math.ceil(left)))
                 if not self._current(key, command):
+                    # Superseded, or the board, boot or session it was for
+                    # is gone: counted for the board, never a delivery.
                     self.dropped += 1
+                    self._failure(key, command, "superseded")
                     continue
                 await self._call(key, command)
         finally:

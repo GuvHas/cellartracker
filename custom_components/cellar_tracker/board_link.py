@@ -262,6 +262,14 @@ class BoardLink:
                 failed=lambda key, command, at, why: self.ctrl.call_failed(key, command, at, why),
             )
             send = self.dispatch.send
+        else:
+            # An injected sender makes its call at once.
+            inject = send
+
+            def send(key: str, command: Command) -> None:
+                self.ctrl.called(key, command, self._clock())
+                inject(key, command)
+
         self._send = send
         self._clock = clock
         # Each run numbers its sends from its own place, so the paint
@@ -861,6 +869,8 @@ CHIP_FIELDS = (
     "pending_reason",
     "reserved_a",
     "behind",
+    "queued",
+    "unanswered",
     "failing_since",
     "last_report_at",
     "last_confirmed_at",

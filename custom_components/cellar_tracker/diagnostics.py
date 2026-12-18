@@ -152,6 +152,8 @@ BOARD_FIELDS = (
     "boot",
     "session",
     "outstanding",
+    "queued",
+    "unanswered",
     "confirmed_picture",
     "confirmed_levels",
     "failing_since",

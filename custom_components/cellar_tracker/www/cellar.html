@@ -1142,6 +1142,7 @@
     };
     const REASON_CHIP = {
         awaiting_report: 'Waiting for report',
+        awaiting_dispatch: 'Queued',
         dispatch_failed: 'Not reaching the board',
         awaiting_session: 'Connecting',
         power_budget: 'Waiting for power',
@@ -1153,6 +1154,7 @@
     };
     const REASON_DETAIL = {
         awaiting_report: 'waiting for its report',
+        awaiting_dispatch: 'queued, not sent yet',
         dispatch_failed: 'calls to it fail',
         awaiting_session: 'connecting',
         power_budget: 'waiting for power',
@@ -1168,6 +1170,8 @@
         timed_out: 'Call timed out',
         missed_report: 'No report',
         dropped: 'Dropped, queue full',
+        superseded: 'Superseded before sending',
+        expired: 'Ran out before sending',
     };
 
     // "1A ✓", "Rack 2 · Waiting for power": the words carry the meaning.

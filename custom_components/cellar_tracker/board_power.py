@@ -254,6 +254,8 @@ class _Out:
 
 #: A confirmation slower than this (s, from the first call) is counted.
 SLOW_CONFIRMATION = 5.0
+#: Why the dispatcher dropped a command before its call (board_dispatch).
+QUEUE_DROPS = frozenset({"dropped", "superseded", "expired"})
 
 
 @dataclass
@@ -964,8 +966,12 @@ class BoardPower:
             for o in st.outstanding:
                 if o.called_at is None and _same(o.command, command):
                     o.called_at = at
-        elif reason == "dropped":
+        elif reason in QUEUE_DROPS:
             h.dropped += 1
+            if reason != "dropped":
+                # Superseded or run out before its call: counted, never a
+                # failure, and never delivered (review of 09d111f, P2-2).
+                return
         else:
             h.failed += 1
         h.last_failure_at, h.last_failure_reason = at, reason
@@ -973,8 +979,14 @@ class BoardPower:
             h.dispatch_failed_at = at
 
     def _confirmed(self, st: _Board, o: _Out, now: float) -> None:
+        """A report covers ``o``: its reservation is settled (by the caller).
+        Delivery statistics count only a command whose call was made: a
+        newer number also settles one dropped before its call, which never
+        reached the board (review of 09d111f, P2-2)."""
+        if o.called_at is None:
+            return
         h = st.health
-        start = o.called_at if o.called_at is not None else o.sent_at
+        start = o.called_at
         ms = max(0, round((now - start) * 1000))
         h.last_confirmation_ms = ms
         h.slowest_confirmation_ms = max(h.slowest_confirmation_ms or 0, ms)
@@ -1046,6 +1058,8 @@ class BoardPower:
         if st.health.dispatch_failed_at is not None and st.outstanding:
             return "dispatch_failed"
         if st.outstanding:
+            if all(o.called_at is None for o in st.outstanding):
+                return "awaiting_dispatch"  # queued, no call made yet
             return "awaiting_report"
         if self._wants.get(st.spec.rack.location) is None:
             return "awaiting_request"
@@ -1074,6 +1088,8 @@ class BoardPower:
             "confirmed_picture": None if obs is None else f"{obs.picture:08x}",
             "confirmed_levels": (None if obs is None else [obs.level, obs.locate, *obs.ambient]),
             "outstanding": len(st.outstanding),
+            "queued": sum(1 for o in st.outstanding if o.called_at is None),
+            "unanswered": sum(1 for o in st.outstanding if o.called_at is not None),
             "failing_since": h.failing_since,
             "last_report_at": h.last_report_at,
             "last_confirmed_at": h.last_confirmed_at,

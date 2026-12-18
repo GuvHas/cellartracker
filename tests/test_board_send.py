@@ -596,3 +596,52 @@ def test_a_missing_action_is_a_dispatch_failure_with_its_reason():
     h = cellar.link.ctrl.health(R2, cellar.clock.now)
     assert h["pending_reason"] == "dispatch_failed"
     assert h["last_failure_reason"] == "no_action"
+
+
+# --- review of 09d111f, P2-2: every queue drop reaches the board's diagnostics
+
+
+def dropped(cellar):
+    return cellar.link.ctrl.health(R2, cellar.clock.now)["dropped"]
+
+
+def test_a_command_superseded_in_the_queue_is_counted_for_its_board():
+    cellar, esphome = live()
+    before = cellar.link.dispatch.dropped
+    queue(cellar, ROW2)
+    queue(cellar, "W" * 7 + "." * 42)
+    queue(cellar, DARK2)
+    cellar.hass.settle()
+    assert cellar.link.dispatch.dropped > before
+    assert dropped(cellar) == cellar.link.dispatch.dropped - before
+    h = cellar.link.ctrl.health(R2, cellar.clock.now)
+    assert h["slow_confirmations"] == 0
+
+
+def test_a_locator_that_ran_out_in_the_queue_is_counted_for_its_board():
+    cellar, esphome = live()
+    queue(cellar, ROW2, locator=WantLocator("A2", LOCATED, cellar.clock.now + 2.0, 1))
+    cellar.clock.now += 3.0
+    cellar.hass.settle()
+    assert dropped(cellar) >= 1
+
+
+def test_a_call_dropped_for_a_board_gone_offline_is_counted_for_it():
+    cellar, esphome = live()
+    queue(cellar, ROW2)
+    entity = "sensor.winerackr2led_display_state"
+    cellar.hass.states._states[entity] = "unavailable"
+    cellar.hass.bus.deliver("state_changed", {"entity_id": entity})
+    cellar.hass.settle()
+    assert dropped(cellar) >= 1
+
+
+def test_a_full_queue_counts_every_drop_for_its_board():
+    from cellar_tracker.board_dispatch import MAX_QUEUED
+
+    cellar, esphome = live()
+    before = cellar.link.dispatch.dropped
+    for i in range(3 * MAX_QUEUED):
+        queue(cellar, ROW2 if i % 2 else DARK2)
+    cellar.hass.settle()
+    assert dropped(cellar) == cellar.link.dispatch.dropped - before

@@ -199,7 +199,8 @@
               "topology_incomplete": "Placement not confirmed",
               "awaiting_request": "Nothing asked yet",
               "outside_action": "Painted from outside",
-              "awaiting_confirmation": "Waiting for the paint automation"
+              "awaiting_confirmation": "Waiting for the paint automation",
+              "awaiting_dispatch": "Queued for the board"
             }
           },
           "rack": {
@@ -273,6 +274,12 @@
           },
           "suspect": {
             "name": "Hardware in doubt"
+          },
+          "queued": {
+            "name": "Queued commands"
+          },
+          "unanswered": {
+            "name": "Commands awaiting a report"
           }
         }
       },
@@ -297,7 +304,8 @@
               "topology_incomplete": "Placement not confirmed",
               "awaiting_request": "Nothing asked yet",
               "outside_action": "Painted from outside",
-              "awaiting_confirmation": "Waiting for the paint automation"
+              "awaiting_confirmation": "Waiting for the paint automation",
+              "awaiting_dispatch": "Queued for the board"
             }
           },
           "reserved_a": {
