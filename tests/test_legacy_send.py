@@ -351,3 +351,24 @@ def test_an_unconfirmed_manual_control_is_raised_then_cleared():
     confirm(cellar, manual[-1])
     cellar.ticks(1)
     assert "rack_sends_unconfirmed" not in issues(cellar.hass)
+
+
+def test_confirmed_manual_control_shows_no_resend_that_will_never_come():
+    """Review of 09d111f, P3-1: the same supersession rule as awaiting()
+    holds for the retry diagnostics; reservations are unchanged."""
+    cellar = legacy_cellar()
+    settled(cellar, ALL2)
+    bright = cellar.link.ctrl.range(R2).high
+    cellar.hass.bus.events.clear()
+    ask(cellar, "." * 49)
+    cellar.ticks(1)
+    ask(cellar, "." * 49, manual=True)
+    (manual,) = [d for d in sends(cellar) if d["actions"][0]["action"] == "set_manual_control"]
+    confirm(cellar, manual)
+    cellar.ticks(3600)
+    h = cellar.link.ctrl.health(R2, cellar.clock.now)
+    assert h["manual_delivery"] == "confirmed"
+    assert h["awaiting_since"] is None
+    assert h["next_resend_at"] is None
+    assert h["pending_reason"] is None
+    assert cellar.link.ctrl.range(R2).high == pytest.approx(bright), "all kept reserved"

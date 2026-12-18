@@ -755,11 +755,16 @@ class BoardPower:
         # A send superseded by Manual control will never be confirmed (its
         # run stopped): what it may light stays reserved, but it is not
         # waited for (Gustav's re-review of dbda525, P3).
-        waiting = [op for op in self._unconfirmed(st) if op.number >= st.superseded_below]
+        waiting = self._waited(st)
         since = [waiting[0].sent] if waiting else []
         if st.manual_since is not None:
             since.append(st.manual_since)
         return min(since) if since else None
+
+    def _waited(self, st: _Board) -> list[_Op]:
+        """The unconfirmed sends still waited for: not those Manual control
+        superseded (their run stopped; they stay reserved)."""
+        return [op for op in self._unconfirmed(st) if op.number >= st.superseded_below]
 
     @staticmethod
     def _unconfirmed(st: _Board) -> list[_Op]:
@@ -1110,7 +1115,9 @@ class BoardPower:
         """A rack of older boards (one sensor per rack, docs 8.7)."""
         key = st.spec.key
         h = st.health
-        pending = self._unconfirmed(st)
+        # The same supersession rule as awaiting(): no resend is shown for
+        # a send Manual control superseded (review of 09d111f, P3-1).
+        pending = self._waited(st)
         if st.manual_done:
             manual = "confirmed"
         elif st.manual_ops:
