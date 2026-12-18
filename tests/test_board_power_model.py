@@ -211,6 +211,11 @@ class Faults:
     # command dropped from the queue before its call (stage 5 diagnostics).
     v2_failed: float = 0.0
     v2_dropped: float = 0.0
+    # A dispatcher of its own (re-review of c9600dc): a queue per board,
+    # one call at a time, each call completing, failing or timing out
+    # later, after more commands were queued; some go to no action.
+    async_dispatch: bool = False
+    v2_no_action: float = 0.0
 
 
 #: Health counters that only grow within one controller's run.
@@ -279,6 +284,11 @@ class World:
     # Diagnostics seen at the previous check, per (run, board).
     _health: dict[tuple[int, str], dict] = field(default_factory=dict)
     diagnostic_checks: int = 0
+    # The asynchronous dispatcher: each board's queue (command, enqueued at)
+    # and its call in flight (command, done at, outcome).
+    dq: dict[str, list[tuple[object, float]]] = field(default_factory=dict)
+    inflight: dict[str, tuple[object, float, str]] = field(default_factory=dict)
+    queue_checks: int = 0
 
     def __post_init__(self) -> None:
         self.boards: dict[str, BoardModel] = {}
@@ -552,9 +562,14 @@ class World:
                 if over:
                     self._check_admission(key, command)
                 self.events[type(command).__name__] += 1
+                if not self.spec[key].legacy and self.faults.async_dispatch:
+                    self.dq.setdefault(key, []).append((command, self.now))
+                    continue
                 if not self.spec[key].legacy and self._dispatch_fails(key, command):
                     continue
                 self._send(True, key, command)
+            if self.faults.async_dispatch:
+                self._pump()
             self.check("step")
             self.check_diagnostics()
             if self.now >= end:
@@ -575,6 +590,72 @@ class World:
             return True
         self.ctrl.called(key, command, self.now)
         return False
+
+    def _pump(self) -> None:
+        """board_dispatch, asynchronously: a call ends (made, failed or timed
+        out) after others were queued; then the next copy goes, is dropped
+        before its call, or finds no action."""
+        f = self.faults
+        for key in sorted(self.dq):
+            while True:
+                flight = self.inflight.get(key)
+                if flight is not None:
+                    command, done_at, outcome = flight
+                    if self.now < done_at:
+                        break
+                    del self.inflight[key]
+                    self.events["call_" + outcome] += 1
+                    if outcome == "ok":
+                        self._send(True, key, command)
+                    elif outcome == "failed":
+                        self.ctrl.call_failed(key, command, self.now, "call_failed")
+                    else:  # timed out: it may still have landed
+                        self.ctrl.call_failed(key, command, self.now, "timed_out")
+                        if self.rng.random() < 0.5:
+                            self._send(True, key, command)
+                    continue
+                if not self.dq[key]:
+                    break
+                command, _ = self.dq[key].pop(0)
+                roll = self.rng.random()
+                if roll < f.v2_dropped:
+                    self.events["v2_dropped"] += 1
+                    reason = self.rng.choice(["superseded", "expired", "dropped"])
+                    self.ctrl.call_failed(key, command, self.now, reason)
+                    continue
+                if roll < f.v2_dropped + f.v2_no_action:
+                    self.events["v2_no_action"] += 1
+                    self.ctrl.call_failed(key, command, self.now, "no_action")
+                    continue
+                self.ctrl.called(key, command, self.now)
+                took = self.rng.choice([0.0, 0.2, 1.0, 3.0, 11.0])
+                outcome = "timed_out" if took > 10 else (
+                    "failed" if self.rng.random() < f.v2_failed else "ok"
+                )  # fmt: skip
+                self.inflight[key] = (command, self.now + took, outcome)
+
+    def check_queue(self, key: str) -> None:
+        """The diagnostics' queue is the dispatcher's: every copy the
+        controller counts waits there with the same enqueue time, and every
+        copy waiting there for a command still outstanding is counted."""
+        self.queue_checks += 1
+        outstanding = self.ctrl._boards[key].outstanding
+        counted = [(c, t) for o in outstanding for c, t in o.copies]
+        waiting = list(self.dq.get(key, []))
+        for command, at in counted:
+            match = next(
+                (i for i, (c, t) in enumerate(waiting) if same(c, command) and t == at), None
+            )
+            assert match is not None, (key, command, at, waiting)
+            del waiting[match]
+        for command, _ in waiting:
+            assert not any(
+                same(o.command, command) or any(same(c, command) for c, _ in o.copies)
+                for o in outstanding
+            ), (key, command, "waits in the queue, not counted")
+        h = self.ctrl.health(key, self.now)
+        assert h["queued"] == len(counted)
+        assert h["queued_since"] == min((t for _, t in counted), default=None)
 
     # -- diagnostics (stage 5, docs 8.7)
 
@@ -601,7 +682,10 @@ class World:
             # Queue membership is not the reservation: a command dropped
             # before its call stays outstanding, queued nowhere. This world's
             # dispatcher gives every copy an outcome at once.
-            assert h["queued"] == 0 and h["queued_since"] is None, (key, h)
+            if self.faults.async_dispatch:
+                self.check_queue(key)
+            else:
+                assert h["queued"] == 0 and h["queued_since"] is None, (key, h)
             assert h["unanswered"] <= h["outstanding"], (key, h)
             if delivery == "offline":
                 assert h["failing_since"] is None, (key, h)
@@ -657,6 +741,9 @@ class World:
         """Home Assistant restarts: a new controller; the old run's commands
         already on their way still land; reports reach the new run only."""
         self.run += 1
+        # A new link, a new dispatcher: the old one's queue goes with it.
+        self.dq.clear()
+        self.inflight.clear()
         self.ctrl = self._controller()
         for key, up in self.online.items():
             self.ctrl.online(key, up, self.now)
@@ -853,8 +940,9 @@ class World:
     # -- quiet
 
     def settle(self, seconds: float = 2400.0, keep_manual: bool = False) -> None:
-        """Every board back, a perfect network, Manual off, time passes."""
-        self.faults = Faults()
+        """Every board back, a perfect network, Manual off, time passes (the
+        same dispatcher: an asynchronous one keeps its slow calls)."""
+        self.faults = Faults(async_dispatch=self.faults.async_dispatch)
         for location in self.asks:
             if not keep_manual:
                 self.asks[location]["manual"] = False
@@ -938,6 +1026,30 @@ def test_until_a_board_answers_its_probe_and_open_it_is_at_its_maximum():
 
 #: The slow-confirmation threshold, in ms (board_power.SLOW_CONFIRMATION).
 SLOW_MS = 5000
+
+
+def same(a, b) -> bool:
+    """board_power._same: the same command, a retry included."""
+    return type(a) is type(b) and all(
+        getattr(a, name, None) == getattr(b, name, None)
+        for name in ("boot", "session", "pseq", "lseq")
+    )
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_diagnostic_queue_matches_an_asynchronous_dispatcher(seed):
+    """Re-review of c9600dc: calls complete, fail or time out after more
+    commands were queued; some are dropped or find no action before their
+    call. The diagnostics' queue membership and oldest enqueue time match
+    the dispatcher's queue throughout, alongside the power invariants."""
+    faults = Faults(
+        loss=0.1, max_delay=2.0, offline=0.04, reboot=0.04, restart=0.02,
+        v2_failed=0.1, v2_dropped=0.1, v2_no_action=0.05, async_dispatch=True,
+    )  # fmt: skip
+    world = run(seed, 120, faults)
+    world.reached()
+    assert world.queue_checks > 100
+    assert world.events["call_timed_out"] and world.events["call_failed"]
 
 
 @pytest.mark.parametrize("seed", range(8))
