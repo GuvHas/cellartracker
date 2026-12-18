@@ -993,30 +993,37 @@ The dashboard then shows *Effective 66 % · Power budget active* under the slide
 sensor `power_limited`. A located bin reserves the picture it goes back to, because the board
 brings that picture back by itself when the hold ends.
 
-Changes go to the boards one call at a time, in any order, so until the racks settle (two seconds
-after the last change) a rack may show any picture it was sent since it last settled with any
-level sent since. The integration keeps all of them and costs every step against the worst mix of
-both racks, row by row: levels go first only down and the rest two seconds later; a new picture or
-locator that would not fit yet goes with a lower locator brightness, or waits for the other rack to
-dim (a newer request replaces one still waiting). A request in between starts the two seconds
-again rather than releasing what the boards may still show, and the estimated current shows that
-reservation while it lasts. Every automatic paint goes through this: explicit paints, a new style
-(Ambient picked or left, which keeps a running or waiting locator with its bin, colour and the
-rest of its hold), and a sync's new grid. The grid sensor's `picture` and `locator` attributes are
-what the budget has let the boards have, and the automation's sync repaint and a reconnecting
-board's recovery paint those, never a picture still waiting. Turning the LEDs off is never held
-back: a dark picture only lowers the draw, so it always goes at once. The grid sensor's `revision`
-is the last request the boards were sent, so the automation never drops a paint the budget let
-through because a newer request is still waiting. When a located bin's hold runs out, the levels
-are worked out again then, so the other racks get their brightness back without waiting for
-another change; and locating the same bin twice is two locates, never a paint that assumes the
-first one arrived.
+How long a change stays reserved depends on the boards (details in [Confirmed board
+state](#confirmed-board-state)):
+
+- **Boards on 0.0.48 firmware** settle through their own reports. Everything a board was sent and
+  has not yet confirmed stays reserved, picture and levels separately, until the board's report
+  shows what it holds; a report that cannot be tied to the board's current boot and session never
+  releases anything.
+- **A rack of older boards** (paint automation, `driver: events`) keeps the 0.0.47 schedule: a send
+  is costed from when the paint automation confirms it made the calls, and settles two seconds
+  later. Two seconds is a schedule, not an acknowledgement, so these racks are marked
+  *unconfirmed*.
+- **An offline board** keeps everything it may still be showing reserved, for as long as it is
+  away; it is never assumed to have taken a change sent while it was gone.
+
+Within that, every step is costed against the worst mix of what each board may show, row by row:
+levels go first only down; a new picture or locator that would not fit yet goes with a lower
+locator brightness, or waits for another board to confirm it has dimmed (a newer request replaces
+one still waiting), and the estimated current shows that reservation while it lasts. Every
+automatic paint goes through this: explicit paints, a new style (Ambient picked or left, which
+keeps a running or waiting locator with its bin, colour and the rest of its hold), and a sync's
+new grid. The grid sensor's `picture` and `locator` attributes are what the budget has let the
+boards have. Turning the LEDs off is never held back: a dark picture only lowers the draw, so it
+always goes at once. When a located bin's hold runs out, the levels are worked out again then, so
+the other racks get their brightness back without waiting for another change; and locating the
+same bin twice is two locates, never a paint that assumes the first one arrived.
 
 The budget cannot go below what the racks draw at 1 % in their brightest state (1.9 A for a 14 x 13 rack
 and a 7 x 7 rack; the options form says the figure for yours). The options refuse a lower budget, and an
 older, lower setting is treated as that minimum (the estimate sensor shows both `budget` and
-`budget_configured`), so a request never waits for a budget it can never get. Two seconds
-is a schedule, not an acknowledgement: a board that was offline may not have dimmed. The **LED racks estimated current** sensor shows the estimate, with
+`budget_configured`), so a request never waits for a budget it can never get. The **LED racks
+estimated current** sensor shows the estimate, with
 `estimate_complete: false` and the `manual_racks` while a rack is under Manual control, whose
 hand-set rows are unknown. Such a rack keeps reserved every picture and level its boards may show
 when the switch goes on, including brightness changes still on their way (the automation sends a
@@ -1078,10 +1085,22 @@ healthy idle board writes nothing. The dashboard shows the same as a chip per bo
 nothing to any board.
 
 **Estimated and reserved current.** The **LED racks estimated current** sensor and the dashboard's
-power line show what the integration **reserves**: the standing current, every board's brightest
-picture it may still be showing, and everything held for boards and rows it cannot see (an offline
-or unconfirmed board at its maximum, rows no board covers at full white). While every board is
-confirmed that equals the estimate of what the racks draw (*Estimated current · 11.8 / 14.0 A*).
+power line show what the integration **reserves**: the standing current of every strand plus, for
+each board and row, the brightest thing it may be showing:
+
+| Situation | Reserved |
+|---|---|
+| A board that confirmed what it was sent | What it confirmed, and nothing more |
+| Commands sent and not yet confirmed | The brightest of every state the board may be in: before, after and anything in between |
+| A known board gone offline | Everything it may still be showing, kept for as long as it is away |
+| A board whose boot or session is not confirmed (after a reboot, a restart of Home Assistant, a lost session) | Its maximum: its rows at full white within its strand limit |
+| A board whose placement or hardware is in doubt (unplaced, reflashed with other rows, reporting what does not match) | Held outside its rack at the largest board's maximum, until a fresh report is vouched for |
+| Rows no board covers (a board not yet seen, the older half of a mixed rack) | Full white |
+| A rack of older boards | What the paint automation confirmed it sent, settled 2 s later; everything while its boards are unavailable |
+| A rack under Manual control | Everything its boards may show when the switch went on |
+
+While every board is confirmed the reservation equals the estimate of what the racks draw
+(*Estimated current · 11.8 / 14.0 A*).
 While something is unconfirmed or the reservation is over the budget, the dashboard says
 *Reserved current* instead and lists why (placement unconfirmed, waiting for a board, uncovered
 rows, Manual control, a reduced budget). It is never a measurement: the fuses and the boards'
@@ -1337,23 +1356,39 @@ then rack 2.
 
 #### Upgrading to 0.0.48
 
-0.0.48 changes the boards, the integration and the paint blueprint. **The order matters**:
+0.0.48 changes the boards, the integration and the paint blueprint, and moves who sends to the
+boards: from the paint automation to the integration. **Follow this order**, so that the old
+paint automation and the new integration never both send to the boards at once:
 
-1. **Re-flash all three boards first**, rack 1A, then 1B, then rack 2, from this release's
-   `examples/esphome/` files (or move their `packages:` tag to `@0.0.48`). Keep each board's
-   `rack_location` substitution equal to the rack's name in the integration's **LED racks** option
-   (`Rack 1`, `Rack 2`): the board reports it, and a board naming a rack that is not set up is
-   raised in Repairs and kept at its maximum. While the integration is still on 0.0.47 the
-   re-flashed boards keep working exactly as before: 0.0.48 firmware keeps every older action.
-2. **Update the integration in HACS and restart Home Assistant.** Each board is probed, opened and
-   repainted; each gets a *Delivery* sensor, and within a minute all three show `confirmed` and
-   both grid sensors `driver: boards`.
-3. **Re-import the paint blueprint** (Settings > Automations & Scenes > Blueprints > *CellarTracker:
-   paint a wine rack* > ⋮ > Re-import). This is required: an automation on the older copy keeps
-   sending to every board of its rack by itself, outside the power budget. The integration raises
-   *Re-import the CellarTracker paint blueprint* and *Something other than CellarTracker
-   painted ...* until it is done. The controls and wake blueprints are unchanged.
-4. **Check Repairs is empty** and the dashboard shows a ✓ chip for 1A, 1B and Rack 2.
+1. **Back up** Home Assistant (Settings > System > Backups) and each board's current YAML in the
+   ESPHome Device Builder.
+2. **Re-flash all three boards while the integration is still on 0.0.47**: rack 1A, then 1B, then
+   rack 2, from this release's `examples/esphome/` files (or move their `packages:` tag to
+   `@0.0.48`). Keep each board's `rack_location` substitution equal to the rack's name in the
+   integration's **LED racks** option (`Rack 1`, `Rack 2`): the board reports it, and a board
+   naming a rack that is not set up is raised in Repairs and kept at its maximum. 0.0.48 firmware
+   keeps every older action, so the racks keep working exactly as before meanwhile.
+3. **Turn off both paint automations** (Settings > Automations & Scenes > each *Paint ...*
+   automation > ⋮ > Turn off). Turning an automation off also stops any run still in progress.
+   The racks keep what they show; nothing repaints them until step 6.
+4. **Re-import the paint blueprint** (Settings > Automations & Scenes > Blueprints > *CellarTracker:
+   paint a wine rack* > ⋮ > Re-import). The automations keep their settings. The controls and wake
+   blueprints are unchanged.
+5. **Update the integration in HACS and restart Home Assistant.** Each board is probed, opened and
+   repainted by the integration itself; each gets a *Delivery* sensor.
+6. **Turn both paint automations back on.** On 0.0.48 boards they send nothing (the grid sensors
+   say `driver: boards`); they are still needed for a rack of older boards, and to be ready for a
+   rollback.
+7. **Check** that within a minute all three *Delivery* sensors show `confirmed`, both grid sensors
+   show `driver: boards`, and the dashboard shows ✓ chips for 1A, 1B and Rack 2.
+8. **Check Repairs is empty**, then try the overview, a brightness change, locating a bottle and
+   *Lights off*.
+
+An automation still on the older blueprint copy sends to every board of its rack by itself,
+outside the power budget, and cannot be stopped from Home Assistant: the integration then raises
+*Re-import the CellarTracker paint blueprint* and, once it has sent something, *Something other
+than CellarTracker painted ...*. Both clear themselves after the re-import (the second after 10
+quiet minutes).
 
 If you update the integration before the boards, racks whose boards are all older are sent their
 pictures through the (re-imported) paint automation and show `unconfirmed`, and a rack with one
@@ -1363,16 +1398,23 @@ rack](#confirmed-board-state)) until the other board is re-flashed too.
 **Rolling back to 0.0.47.** The integration can go back on its own; the boards can stay on 0.0.48:
 
 1. In HACS, *Redownload* the integration at 0.0.47 and restart Home Assistant.
-2. Keep the re-imported paint blueprint: without the integration's `driver` it does everything it
-   did in 0.0.47, and the 0.0.48 boards still have every action it calls. Re-importing the 0.0.47
-   copy is not needed (its file is in the 0.0.47 release if you prefer it).
-3. The *Delivery* sensors are left behind as unavailable entities: remove them from the
-   CellarTracker and board devices if you like. `.storage/cellar_tracker.boards` and
-   `cellar_tracker.boards_mirror` are not read by 0.0.47; they are kept for a later return to
-   0.0.48 and can be deleted.
+2. Keep the re-imported paint blueprint and leave both paint automations on: without the
+   integration's `driver` attribute the blueprint does everything it did in 0.0.47, and the 0.0.48
+   boards still have every action it calls. Overview, brightness, locating, Manual control,
+   *Lights off* and a board's recovery after a power cut work as before, with no firmware Repairs
+   (this exact combination, and the return to 0.0.48 afterwards, is tested against a real Home
+   Assistant in CI).
+3. The *Delivery* sensors are left behind as unavailable entities; remove them from the
+   CellarTracker and board devices if you like. **Keep** `.storage/cellar_tracker.boards` and
+   `cellar_tracker.boards_mirror`: 0.0.47 neither reads nor changes them, and they carry what the
+   integration knows about your boards (which board drives which rows, their limits) for the
+   return to 0.0.48. Deleting them makes 0.0.48 start that history again.
+
+To return to 0.0.48 later, update in HACS and restart: each board gets a fresh session on its
+current boot, and the paint automations stand aside again by themselves.
 
 Taking the boards back to 0.0.47 firmware as well is only needed if a board misbehaves on the new
-firmware; re-flash it from the 0.0.47 files as in step 1, after the integration is back on 0.0.47.
+firmware; re-flash it from the 0.0.47 files as in step 2, after the integration is back on 0.0.47.
 
 #### Moving a board to 8 MB
 

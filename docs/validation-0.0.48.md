@@ -185,3 +185,21 @@ order produces (protocol 5.1, rule 5).
 
 With the version at 0.0.48, older boards in the upgrade scenarios now raise
 `firmware_outdated` (re-flash), as intended; scenario 15 expects exactly those.
+
+## Final RC review follow-up (2026-12-18)
+
+- **Rollback (test 21, `tests_ha/test_rollback.py`).** The integration from git
+  tag 0.0.47 runs against 0.0.48 boards (reference model, same boot) and the
+  0.0.48 paint blueprint, then 0.0.48 again. Each phase is a restart on the
+  shared storage, with the paint automations armed during `async_start` so
+  their *started* trigger fires as after a real restart. On 0.0.47: overview,
+  brightness, locate, Manual on and off, lights off and a board's recovery after
+  a power cut all go through the blueprint's 0.0.47 branch, with no firmware or
+  other Repairs, and the board directory store untouched. Back on 0.0.48: the
+  same boots with new sessions (Rack 2 the boot it came back with), all three
+  Delivery sensors `confirmed`, the blueprint sending nothing, no issues. CI
+  fetches the tag (`git fetch ... refs/tags/0.0.47`). Passes on 2024.11.2,
+  2026.2.3 and 2026.10.4.
+- Harness note: while a blueprint run waits in a `delay`,
+  `async_block_till_done` waits for it and frozen time never ends it, so that
+  phase moves time with fire-time-changed and `asyncio.sleep(0)` only.
