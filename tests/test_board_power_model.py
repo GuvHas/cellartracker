@@ -207,6 +207,18 @@ class Faults:
     # sent, nothing confirmed), a send made but never confirmed.
     failed_call: float = 0.0
     unconfirmed: float = 0.0
+    # 0.0.48 boards, through board_dispatch: a call that fails, and a
+    # command dropped from the queue before its call (stage 5 diagnostics).
+    v2_failed: float = 0.0
+    v2_dropped: float = 0.0
+
+
+#: Health counters that only grow within one controller's run.
+COUNTERS = (
+    "sent", "retried", "failed", "timed_out", "dropped", "outside_actions", "slow_confirmations",
+)  # fmt: skip
+#: Waits that are no communication failure (docs 8.7 section 3).
+NOT_FAILING = ("power_budget", "contested", "topology_incomplete", "awaiting_request")
 
 
 @dataclass
@@ -264,6 +276,9 @@ class World:
     stopped: set[tuple[str, int]] = field(default_factory=set)
     unacked: set[tuple[str, int]] = field(default_factory=set)
     _targets: dict[str, Levels] = field(default_factory=dict)
+    # Diagnostics seen at the previous check, per (run, board).
+    _health: dict[tuple[int, str], dict] = field(default_factory=dict)
+    diagnostic_checks: int = 0
 
     def __post_init__(self) -> None:
         self.boards: dict[str, BoardModel] = {}
@@ -537,10 +552,71 @@ class World:
                 if over:
                     self._check_admission(key, command)
                 self.events[type(command).__name__] += 1
+                if not self.spec[key].legacy and self._dispatch_fails(key, command):
+                    continue
                 self._send(True, key, command)
             self.check("step")
+            self.check_diagnostics()
             if self.now >= end:
                 return
+
+    def _dispatch_fails(self, key: str, command: object) -> bool:
+        """board_dispatch's part: a command dropped before its call, or a
+        call that fails, never reaches the board; a call made is told."""
+        f = self.faults
+        if f.v2_dropped and self.rng.random() < f.v2_dropped:
+            self.events["v2_dropped"] += 1
+            reason = self.rng.choice(["dropped", "superseded", "expired"])
+            self.ctrl.call_failed(key, command, self.now, reason)
+            return True
+        if f.v2_failed and self.rng.random() < f.v2_failed:
+            self.events["v2_failed"] += 1
+            self.ctrl.call_failed(key, command, self.now, "call_failed")
+            return True
+        self.ctrl.called(key, command, self.now)
+        return False
+
+    # -- diagnostics (stage 5, docs 8.7)
+
+    def check_diagnostics(self) -> None:
+        """What the diagnostics say agrees with the controller's own state,
+        and holds over time: a failure keeps its original time, counters
+        only grow within a run, timing only comes from calls made."""
+        self.diagnostic_checks += 1
+        for spec in self.specs:
+            key = spec.key
+            h = self.ctrl.health(key, self.now)
+            delivery = self.ctrl.delivery(key)
+            assert h["delivery"] == delivery, (key, h)
+            reserved = spec.standing_ma / 1000 + self.ctrl.range(key).high
+            assert h["reserved_a"] == pytest.approx(reserved), (key, h)
+            if delivery in ("confirmed", "offline"):
+                assert h["pending_reason"] is None, (key, h)
+            previous = self._health.get((self.run, key))
+            self._health[(self.run, key)] = h
+            if spec.legacy:
+                if h["next_resend_at"] is not None:
+                    assert h["awaiting_since"] is not None or h["manual_delivery"] == "waiting"
+                continue
+            assert h["queued"] + h["unanswered"] == h["outstanding"], (key, h)
+            if delivery == "offline":
+                assert h["failing_since"] is None, (key, h)
+            if h["failing_since"] is not None:
+                assert h["failing_since"] <= self.now
+                assert h["pending_reason"] not in NOT_FAILING, (key, h)
+                if previous is not None and previous["failing_since"] is not None:
+                    # The same failure keeps its original time; a new one
+                    # (the board recovered in between) starts later, never
+                    # from a stale origin.
+                    assert h["failing_since"] >= previous["failing_since"], (key, previous, h)
+            if h["last_confirmation_ms"] is not None:
+                assert h["sent"] >= 1, (key, h)
+                assert h["slowest_confirmation_ms"] >= h["last_confirmation_ms"] >= 0
+            if h["slow_confirmations"]:
+                assert h["slowest_confirmation_ms"] > SLOW_MS, (key, h)
+            if previous is not None:
+                for name in COUNTERS:
+                    assert h[name] >= previous[name], (key, name, previous, h)
 
     # -- faults
 
@@ -850,6 +926,24 @@ def test_until_a_board_answers_its_probe_and_open_it_is_at_its_maximum():
 
 
 # --- the randomized model --------------------------------------------------------
+
+#: The slow-confirmation threshold, in ms (board_power.SLOW_CONFIRMATION).
+SLOW_MS = 5000
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_diagnostics_stay_consistent_with_failing_and_dropped_calls(seed):
+    """Review of 09d111f: the randomized model checks diagnostic consistency
+    alongside the power invariants, with calls failing and commands dropped
+    before their call (board_dispatch), loss, reboots and restarts."""
+    faults = Faults(
+        loss=0.15, max_delay=3.0, offline=0.05, reboot=0.05, restart=0.02,
+        v2_failed=0.1, v2_dropped=0.1,
+    )  # fmt: skip
+    world = run(seed, 120, faults)
+    world.reached()
+    assert world.diagnostic_checks > 100
+    assert world.events["v2_dropped"] and world.events["v2_failed"]
 
 
 @pytest.mark.parametrize("seed", range(12))
