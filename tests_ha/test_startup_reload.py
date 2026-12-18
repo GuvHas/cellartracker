@@ -109,12 +109,15 @@ async def test_4_reload_three_times(hass, advance):
     entry = await setup_cellar(hass)
     await advance(20)
     first = link(hass)
+    links = [first]
     listeners = hass.bus.async_listeners()
     for _ in range(3):
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
+        links.append(link(hass))
         await advance(20)
     ln = link(hass)
+    assert len({id(x) for x in links}) == 4 and links[-1] is ln
     assert first.closed and ln is not first and not ln.closed
     assert hass.bus.async_listeners() == listeners, "one set of listeners"
     assert len(delivery_entities(hass, entry)) == 3
@@ -129,7 +132,13 @@ async def test_4_reload_three_times(hass, advance):
     assert ln.ctrl.session_owned(boards["r2"].key)
     assert {s: len(b.calls) for s, b in boards.items()} == made, "steady: nothing new"
     assert issues(hass) == []
-    # One tick timer: one tick per second, not four.
+    # One tick timer: the active link ticks once a second, the three it
+    # replaced never again, and nothing is called while steady.
+    ticks = [x._ticks for x in links]
+    made = {s: len(b.calls) for s, b in boards.items()}
+    await advance(10)
+    assert [x._ticks - t for x, t in zip(links, ticks, strict=True)] == [0, 0, 0, 10]
+    assert {s: len(b.calls) for s, b in boards.items()} == made
     assert hass.bus.async_listeners().get(EVENT_STATE_CHANGED) == listeners.get(EVENT_STATE_CHANGED)
 
 
@@ -195,3 +204,84 @@ async def test_19_storage_from_0047(hass, hass_storage, advance):
     assert all(link(hass).ctrl.session_owned(b.key) for b in boards.values())
     assert issues(hass) == []
     assert DOMAIN in hass.config.components
+
+
+#: What 0.0.47's rack_settings.async_store_lighting wrote (version 1, keyed by
+#: the rack's location_key).
+LIGHTING_0047 = {
+    "version": 1,
+    "minor_version": 1,
+    "key": "cellar_tracker.rack_lighting",
+    "data": {
+        "rack 1": {"brightness": 65, "locator_brightness": 80, "style": "colours"},
+        "rack 2": {"brightness": 25, "locator_brightness": 40, "style": "ambient"},
+    },
+}
+WANTED = {"Rack 1": (65, 80, "colours"), "Rack 2": (25, 40, "ambient")}
+
+
+async def test_19_populated_0047_lighting_settings_survive_the_upgrade(
+    hass, hass_storage, advance, hass_client, hass_read_only_access_token
+):
+    """Brightness, locator brightness and style from 0.0.47 are back before
+    the first picture, survive a reload and reach the dashboard (review of
+    18d26a5, P3-1)."""
+    hass_storage["cellar_tracker.rack_lighting"] = LIGHTING_0047
+    boards = {s: add_board(hass, s) for s in ALL}
+    entry = await setup_cellar(hass)
+    await advance(20)
+
+    def first_paint(board):
+        return next(d for a, d in board.calls if a in ("paint_v2", "locate_v2"))
+
+    # The very first picture each board was given already has the settings:
+    # nothing was painted at defaults first.
+    for short, board in boards.items():
+        level, locate, style = WANTED[board.spec.location]
+        paint = first_paint(board)
+        assert (paint["level"], paint["locate_level"]) == (level, locate), short
+        sent = [d for a, d in board.calls if "level" in d]
+        assert all((d["level"], d["locate_level"]) == (level, locate) for d in sent), (
+            "never sent at defaults, before or after"
+        )
+        lit = set(paint["grid"]) - {"."}
+        assert lit, short
+        assert (lit == {"W"}) == (style == "ambient"), (short, lit)
+
+    async def dashboard():
+        client = await hass_client(hass_read_only_access_token)
+        response = await client.get("/api/cellartracker/lighting")
+        assert response.status == 200
+        return {
+            r["location"]: (r["brightness"], r["locator_brightness"], r["style"])
+            for r in (await response.json())["racks"]
+        }
+
+    def entities():
+        return {
+            loc: (
+                float(hass.states.get(f"number.cellartracker_{slug}_brightness").state),
+                float(hass.states.get(f"number.cellartracker_{slug}_locator_brightness").state),
+            )
+            for loc, slug in (("Rack 1", "rack_1"), ("Rack 2", "rack_2"))
+        }
+
+    expected_entities = {loc: (float(b), float(lb)) for loc, (b, lb, _) in WANTED.items()}
+    assert await dashboard() == WANTED
+    assert entities() == expected_entities
+    for board in boards.values():
+        level, locate, _ = WANTED[board.spec.location]
+        assert (board.model.levels.level, board.model.levels.locate) == (level, locate)
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    await advance(20)
+    assert await dashboard() == WANTED
+    assert entities() == expected_entities
+    for board in boards.values():
+        level, locate, _ = WANTED[board.spec.location]
+        assert (board.model.levels.level, board.model.levels.locate) == (level, locate)
+        sent = [d for a, d in board.calls if "level" in d]
+        assert all((d["level"], d["locate_level"]) == (level, locate) for d in sent)
+    assert hass_storage["cellar_tracker.rack_lighting"]["data"] == LIGHTING_0047["data"]
+    assert issues(hass) == []

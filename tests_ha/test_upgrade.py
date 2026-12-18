@@ -161,6 +161,7 @@ async def test_18_boards_upgraded_one_at_a_time(hass, tmp_path, advance):
         old = boards[short]
         old.unavailable()
         await advance(2)
+        assert issues(hass, "board_missing") == [], "rebooting is not missing"
         from homeassistant.helpers import device_registry as dr
 
         dr.async_get(hass).async_update_device(
@@ -176,6 +177,9 @@ async def test_18_boards_upgraded_one_at_a_time(hass, tmp_path, advance):
         old.register_actions()
         add_entities(old)
         await advance(20)
+        # The same device, the same MAC: one board identity, never a missing one.
+        assert issues(hass, "board_missing") == []
+        assert issues(hass, "board_unplaced") == []
 
     await flash("r2")
     assert ln.driver("Rack 2") == "boards"
@@ -198,8 +202,11 @@ async def test_18_boards_upgraded_one_at_a_time(hass, tmp_path, advance):
     racks = {r["location"]: r for r in ln.inventory()["racks"]}
     assert racks["Rack 1"]["uncovered_rows"] == ""
     assert ln.estimate()[1] == []
+    inventory = ln.inventory()["boards"]
+    assert sorted(b["key"] for b in inventory) == sorted(b.key for b in boards.values())
+    assert {b["firmware"] for b in inventory} == {"reporting"}, "no stale older identity"
     await advance(70)
-    assert [i for i in issues(hass) if not i.startswith("board_missing")] == []
+    assert issues(hass) == []
 
 
 async def test_15_older_boards_without_a_paint_automation(hass, tmp_path, advance):
