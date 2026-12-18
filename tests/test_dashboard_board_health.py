@@ -22,6 +22,7 @@ NOW = "2026-12-17T23:00:00+00:00"
 
 def board(label, delivery="confirmed", reason=None, **extra):
     fields = {
+        "id": "id-" + label.lower().replace(" ", "-"),
         "label": label,
         "name": "winerack" + label.lower() + "led",
         "firmware": "reporting",
@@ -379,4 +380,27 @@ def test_an_older_integration_without_boards_shows_no_chips():
         + check("!texts(list).some((t) => /✓/.test(t))", "no chips")
         + check("document.getElementById('rack-power').hidden === true", "no power line"),
         lighting=OVERVIEW,
+    )
+
+
+def test_chips_with_the_same_label_open_separately():
+    """Re-review of 58e9c4d, P3: the chip's own id, not its label, says
+    which one is open."""
+    twin = [board("1A", name="a", id="one"), board("1A", name="a", id="two")]
+    data = lighting(twin, [board("Rack 2")])
+    loaded(
+        """
+        const find = (el, cls) => [el, ...el.children].flatMap((c) =>
+            c === el ? (el.className.split(' ').includes(cls) ? [el] : [])
+                     : find(c, cls));
+        const list = () => document.getElementById('rack-status');
+        find(list(), 'board-chip')[1].dispatch('click');
+        const chips = find(list(), 'board-chip');
+        """
+        + equals(
+            "chips.map((c) => c.getAttribute('aria-expanded'))",
+            ["false", "true", "false"],
+            "only the tapped one is open",
+        ),
+        lighting=data,
     )

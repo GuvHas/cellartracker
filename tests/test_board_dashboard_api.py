@@ -32,7 +32,7 @@ def test_each_rack_lists_its_boards_with_short_labels():
     r2 = rack2["boards"][0]
     assert r2["delivery"] == "confirmed"
     assert isinstance(r2["last_confirmed_at"], str)
-    assert set(r2) == set(CHIP_FIELDS) | {"label", "name"}
+    assert set(r2) == set(CHIP_FIELDS) | {"id", "label", "name"}
     assert rack1["uncovered_rows"] == "" and rack1["uncovered_a"] == 0.0
     assert found["unplaced"] == []
 
@@ -148,3 +148,33 @@ def test_overlapping_boards_get_labels_that_tell_them_apart():
     assert len(set(found)) == 3, found
     assert found[2] == "1B"
     assert all(label.startswith("1A") for label in found[:2])
+
+
+def test_overlapping_boards_with_the_same_name_stay_distinct():
+    """Re-review of 58e9c4d, P3: a replacement flashed with the same node
+    name before the old board was forgotten."""
+    from cellar_tracker.board_link import board_chips
+
+    def board(key, first_row, rows):
+        return {"key": key, "name": "a", "older": False, "rack": "Rack 1",
+                "first_row": first_row, "rows": rows, "delivery": "confirmed"}  # fmt: skip
+
+    inventory = {
+        "boards": [board("mac:1", 0, "A-G"), board("mac:2", 0, "A-G"), board("mac:3", 7, "H-N")],
+        "racks": [
+            {
+                "location": "Rack 1",
+                "older": None,
+                "uncovered_rows": "",
+                "uncovered_starts": [],
+                "uncovered_a": 0.0,
+            },
+        ],  # fmt: skip
+    }
+    chips = board_chips(inventory)["racks"]["Rack 1"]["boards"]
+    assert len({c["label"] for c in chips}) == 3, [c["label"] for c in chips]
+    assert chips[2]["label"] == "1B", "no suffix without a collision"
+    assert len({c["id"] for c in chips}) == 3
+    again = board_chips(inventory)["racks"]["Rack 1"]["boards"]
+    assert [c["id"] for c in again] == [c["id"] for c in chips], "stable"
+    assert all("mac" not in c["id"] and ":" not in c["id"] for c in chips), "opaque"

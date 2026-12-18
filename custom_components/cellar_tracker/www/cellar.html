@@ -1612,7 +1612,7 @@
     // The estimate, and boards on no rack, from the same answer (0.0.48).
     let rackPower = null;
     let unplacedBoards = [];
-    // The chip whose details are open ("<rack>|<label>"), kept across reads.
+    // The chip whose details are open ("<rack>|<chip id>"), kept across reads.
     let openBoardChip = null;
     // When it answered, by this page's clock, to count a locate down from.
     let lightingAt = 0;
@@ -1899,7 +1899,8 @@
         const chips = element('div', 'board-chips');
         let details = null;
         boards.forEach((board) => {
-            const id = String(place) + '|' + String(board.label || board.name);
+            // The chip's own id: two boards can share a label.
+            const id = String(place) + '|' + String(board.id || board.label || board.name);
             const open = openBoardChip === id;
             const chip = element('button', 'board-chip', boardChipText(board));
             chip.type = 'button';

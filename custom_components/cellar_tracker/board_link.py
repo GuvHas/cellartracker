@@ -39,6 +39,7 @@ boot is established and no session opened yet.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import random
@@ -890,9 +891,11 @@ CHIP_FIELDS = (
 )
 
 
-def _chip(entry: dict[str, Any], label: str, name: str) -> dict[str, Any]:
+def _chip(entry: dict[str, Any], label: str, name: str, key: str) -> dict[str, Any]:
     chip: dict[str, Any] = {name_: entry.get(name_) for name_ in CHIP_FIELDS}
-    chip.update(label=label, name=name)
+    # A stable, opaque id for the page to tell chips apart (the key is a
+    # MAC): the same board keeps it across reads, two boards never share it.
+    chip.update(id=hashlib.sha256(key.encode()).hexdigest()[:12], label=label, name=name)
     return chip
 
 
@@ -920,7 +923,7 @@ def board_chips(inventory: dict[str, Any]) -> dict[str, Any]:
         if board["older"]:
             continue
         if board["rack"] is None:
-            unplaced.append(_chip(board, board["name"], board["name"]))
+            unplaced.append(_chip(board, board["name"], board["name"], board["key"]))
         else:
             on_rack.setdefault(board["rack"], []).append(board)
     racks: dict[str, Any] = {}
@@ -932,19 +935,27 @@ def board_chips(inventory: dict[str, Any]) -> dict[str, Any]:
         chips: list[dict[str, Any]] = []
         if rack["older"] is not None:
             older = {**rack["older"], "firmware": "older", "rows": "", "status": None}
-            chips.append(_chip(older, location, location))
+            chips.append(_chip(older, location, location, f"rack:{location_key(location)}"))
         elif len(boards) == 1 and not rack["uncovered_starts"]:
-            chips.append(_chip(boards[0], location, boards[0]["name"]))
+            chips.append(_chip(boards[0], location, boards[0]["name"], boards[0]["key"]))
         else:
             starts = sorted({*(b["first_row"] or 0 for b in boards), *rack["uncovered_starts"]})
             digits = "".join(c for c in location if c.isdigit()) or location
             letters = [
                 f"{digits}{chr(ord('A') + starts.index(b['first_row'] or 0))}" for b in boards
             ]
-            for board, label in zip(boards, letters, strict=True):
-                if letters.count(label) > 1:
-                    label = f"{label} · {board['name']}"
-                chips.append(_chip(board, label, board["name"]))
+            named = [
+                f"{label} · {board['name']}" if letters.count(label) > 1 else label
+                for board, label in zip(boards, letters, strict=True)
+            ]
+            seen: dict[str, int] = {}
+            for board, label in zip(boards, named, strict=True):
+                if named.count(label) > 1:
+                    # Even the names collide (a replacement flashed with the
+                    # same node name): numbered in order.
+                    seen[label] = seen.get(label, 0) + 1
+                    label = f"{label} ({seen[label]})"
+                chips.append(_chip(board, label, board["name"], board["key"]))
         racks[location] = {
             "boards": chips,
             "uncovered_rows": rack["uncovered_rows"],
