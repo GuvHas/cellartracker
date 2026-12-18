@@ -130,30 +130,131 @@ def test_the_power_line_uses_the_effective_budget_and_never_clips():
         equals(
             "powerLine(" + json.dumps(POWER) + ").text",
             "Estimated current · 11.8 / 14.0 A",
-            "within the budget",
+            "within the budget, complete",
         )
-        + equals("powerLine(" + json.dumps(POWER) + ").note", "", "nothing to explain")
+        + equals("powerLine(" + json.dumps(POWER) + ").lines", [], "nothing to explain")
         + equals(
             "powerLine(" + json.dumps(over) + ").text",
-            "Estimated current · 23.5 / 14.0 A",
-            "the full value over the budget",
+            "Reserved current · 23.5 / 14.0 A",
+            "the full value over the budget, called a reservation",
         )
         + check("powerLine(" + json.dumps(over) + ").over === true", "marked over")
-        + check(
-            "/maximum/.test(powerLine(" + json.dumps(over) + ").note)",
-            "explains why it is over",
+        + equals(
+            "powerLine(" + json.dumps(over) + ").lines[0]",
+            "Brighter changes are paused until sufficient power is available.",
+            "what it means",
         )
-        + check(
-            "/Rack 1/.test(powerLine("
+        + equals(
+            "powerLine("
             + json.dumps(dict(POWER, complete=False, uncertain_racks=["Rack 1"]))
-            + ").note)",
-            "an incomplete estimate names the racks",
+            + ").text",
+            "Reserved current · 11.8 / 14.0 A",
+            "an incomplete estimate is a reservation too",
         )  # fmt: skip
         + equals(
             "powerLine(" + json.dumps(dict(POWER, budget=9.5)) + ").text",
-            "Estimated current · 11.8 / 9.5 A",
+            "Reserved current · 11.8 / 9.5 A",
             "the effective budget, whatever is configured",
         )
+    )
+
+
+# --- review of 09d111f, P3-2: the actual contributing factors
+
+
+def factors(power, racks, unplaced=()):
+    return (
+        f"powerLine({json.dumps(power)}, {json.dumps(racks)}, {json.dumps(list(unplaced))}).lines"
+    )
+
+
+def rack(location, boards, uncovered="", uncovered_a=0.0, state="overview"):
+    return status(location, state, boards=boards, uncovered_rows=uncovered,
+                  uncovered_a=uncovered_a)  # fmt: skip
+
+
+def test_gustavs_screenshot_explains_its_own_factors():
+    over = dict(POWER, amps=23.45, complete=False, uncertain_racks=["Rack 1"])
+    racks = [
+        rack("Rack 1", [
+            board("1A", "unknown", "topology_incomplete", held_outside=True, reserved_a=9.1),
+            board("1B", "pending", "awaiting_report", rows="H-N"),
+        ]),
+        rack("Rack 2", [board("Rack 2", "pending", "power_budget")]),
+    ]  # fmt: skip
+    page(
+        equals(
+            factors(over, racks),
+            [
+                "Brighter changes are paused until sufficient power is available.",
+                "Rack 1 · Placement of 1A unconfirmed",
+                "Rack 1 · Waiting for board 1B",
+            ],
+            "his wording, and no power wait listed as a cause",
+        )
+    )
+
+
+def test_every_kind_of_factor_is_named():
+    over = dict(POWER, amps=20.0, budget=9.5, budget_configured=14.0, complete=False,
+                manual_racks=["Rack 2"], uncertain_racks=["Rack 1"])  # fmt: skip
+    racks = [
+        rack("Rack 1", [board("1A", "offline")], uncovered="H-N", uncovered_a=4.74),
+        rack("Rack 2", [board("Rack 2", "pending", "awaiting_report")], state="manual"),
+    ]
+    unplaced = [board("winerack9led", "unknown", "topology_incomplete")]
+    page(
+        f"const lines = {factors(over, racks, unplaced)};\n"
+        + check("lines.includes('Rack 1 · Board 1A offline')", "offline board")
+        + check(
+            "lines.includes('Rack 1 · Rows H-N not reported by a board · 4.7 A held')",
+            "uncovered rows",
+        )
+        + check("lines.includes('Rack 2 · Manual control')", "manual")
+        + check("lines.includes('Rack 2 · Waiting for its board')", "single board rack")
+        + check("lines.includes('winerack9led · Not placed on a rack')", "unplaced board")
+        + check("lines.includes('Budget lowered to 9.5 A (configured 14.0 A)')", "reduced budget")
+    )
+
+
+def test_an_older_rack_is_named_as_unconfirmed():
+    incomplete = dict(POWER, complete=False, uncertain_racks=["Rack 2"])
+    racks = [rack("Rack 2", [board("Rack 2", "unconfirmed", None, firmware="older")])]
+    page(
+        equals(
+            factors(incomplete, racks),
+            ["Rack 2 · Older firmware, sends unconfirmed"],
+            "within the budget: just the reason it is a reservation",
+        )
+    )
+
+
+def test_the_rack_card_shows_its_uncovered_rows():
+    data = lighting([board("1A")], [board("Rack 2")])
+    data["racks"][0]["uncovered_rows"] = "H-N"
+    data["racks"][0]["uncovered_a"] = 4.74
+    loaded(
+        """
+        const list = document.getElementById('rack-status');
+        const texts = (el) => [el.textContent, ...el.children.flatMap(texts)];
+        """
+        + check(
+            "texts(list).includes('Rows H-N · not reported · 4.7 A held')",
+            "uncovered rows on the card",
+        ),
+        lighting=data,
+    )
+
+
+def test_an_uncertain_rack_has_a_neutral_dot():
+    data = lighting([board("1A"), board("1B", "pending", "awaiting_report")], [board("Rack 2")])
+    loaded(
+        """
+        const rows = document.getElementById('rack-status').children;
+        """
+        + equals("rows[0].getAttribute('data-boards')", "uncertain", "rack 1 uncertain")
+        + equals("rows[1].getAttribute('data-boards')", "confirmed", "rack 2 confirmed"),
+        lighting=data,
     )
 
 
