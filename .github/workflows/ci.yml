@@ -194,6 +194,8 @@ jobs:
       # registries, Repairs, the paint blueprint as an automation, the HTTP
       # API and diagnostics, with ESPHome boards stood in for (tests_ha/).
       - run: pip install -r ${{ matrix.requirements }}
+      # The rollback test runs the released 0.0.47 integration from its tag.
+      - run: git fetch --no-tags --depth=1 origin refs/tags/0.0.47:refs/tags/0.0.47
       - run: python -m pytest -c tests_ha/pytest.ini tests_ha -q -p no:sugar
 
   hassfest:
