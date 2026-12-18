@@ -13,7 +13,7 @@ import pytest
 from test_board_link import SPEC_1A, SPEC_R2, model, own
 
 from cellar_tracker.board_power import BoardPower, Want
-from cellar_tracker.board_protocol import Levels, Open, Probe
+from cellar_tracker.board_protocol import Levels, Open, Paint, Probe
 from cellar_tracker.board_report import parse_report
 
 AMBER = (255, 140, 40)
@@ -402,3 +402,90 @@ def test_a_queue_that_stalls_is_observable_apart_from_failures():
     seen = gustavs_repro(confirm_at=10.0)
     assert seen[8]["queued_since"] == 2.0, "the oldest command still queued"
     assert seen[9]["queued_since"] is None
+
+
+# --- re-review of c9600dc: a resolved dispatch failure stays resolved
+
+
+def test_a_failed_retry_resolved_by_a_late_confirmation_is_not_inherited():
+    """1 s A called and taken, its report delayed; 6 s the retry fails (no
+    ESPHome action); 7 s A's report arrives: confirmed; 90 s B is queued."""
+    b = Bench()
+    key = b.spec.key
+    b.now = 1.0
+    b.ask(ROW)
+    for command in [c for k, c in b.ctrl.step(b.now) if k == key]:
+        b.ctrl.called(key, command, b.now)
+        b.board.accept(command)
+    held = b.board.reports[-1]
+    for t in range(2, 7):
+        b.now = float(t)
+        for command in [c for k, c in b.ctrl.step(b.now) if k == key]:
+            b.ctrl.call_failed(key, command, b.now, "no_action")
+    assert b.health()["failed"] >= 1
+    assert b.health()["pending_reason"] == "dispatch_failed"
+    b.now = 7.0
+    b.ctrl.report(key, parse_report(held), b.now)
+    h = b.health()
+    assert h["delivery"] == "confirmed"
+    assert h["pending_reason"] is None and h["failing_since"] is None
+    b.now = 90.0
+    b.ask("W" * 7 + "." * 42)
+    queued = [c for k, c in b.ctrl.step(b.now) if k == key]
+    assert queued
+    h = b.health()
+    assert h["queued"] == len(queued) and h["unanswered"] == 0
+    assert h["pending_reason"] == "awaiting_dispatch"
+    assert h["failing_since"] is None, "nothing inherited from 6 s"
+    assert h["failed"] >= 1, "history kept"
+    assert h["last_failure_at"] is not None and h["last_failure_reason"] is not None
+
+
+# --- re-review of c9600dc: each queued copy leaves the queue exactly once
+
+
+def test_a_timeout_after_the_call_never_takes_a_waiting_retry_off_the_queue():
+    """1 s paint called and stalls; 3 s brightness queued; 6 s the paint's
+    retry queued; 11 s the paint times out and the brightness call starts.
+    The retry still waits: one queued, since 6 s."""
+    b = Bench()
+    key = b.spec.key
+    b.now = 1.0
+    b.ask(ROW)
+    first = [c for k, c in b.ctrl.step(b.now) if k == key]
+    (paint,) = [c for c in first if isinstance(c, Paint)]
+    b.ctrl.called(key, paint, b.now)
+    queue = [(c, b.now) for c in first if c is not paint]
+    b.now = 3.0
+    b.ask(ROW, Levels(20, 100, AMBER))
+    queue += [(c, b.now) for k, c in b.ctrl.step(b.now) if k == key]
+    for t in (4.0, 5.0, 6.0):
+        b.now = t
+        queue += [(c, b.now) for k, c in b.ctrl.step(b.now) if k == key]
+    retries = [(c, t) for c, t in queue if isinstance(c, Paint)]
+    assert retries and retries[0][1] == 6.0, queue
+    b.now = 11.0
+    b.ctrl.call_failed(key, paint, b.now, "timed_out")
+    for command, _ in [q for q in queue if not isinstance(q[0], Paint)]:
+        b.ctrl.called(key, command, b.now)
+    h = b.health()
+    assert h["queued"] == len(retries)
+    assert h["queued_since"] == 6.0
+
+
+def test_the_oldest_remaining_copy_sets_queued_since():
+    b = Bench()
+    key = b.spec.key
+    b.now = 1.0
+    b.ask(ROW)
+    first = [c for k, c in b.ctrl.step(b.now) if k == key]
+    for t in range(2, 7):
+        b.now = float(t)
+        retries = [c for k, c in b.ctrl.step(b.now) if k == key]
+        if retries:
+            break
+    assert retries
+    assert b.health()["queued_since"] == 1.0
+    for command in first:
+        b.ctrl.call_failed(key, command, b.now, "superseded")  # the originals leave
+    assert b.health()["queued_since"] == b.now, "the retry's own enqueue time"

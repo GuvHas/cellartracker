@@ -70,6 +70,8 @@ class Esphome:
         from homeassistant.helpers import device_registry as dr
 
         self.raising: set[str] = set()
+        #: Boards that take their commands but whose report is held back.
+        self.silent: set[str] = set()
         self.calls: list[tuple[str, str]] = []
         #: What each board was actually given: (board, command).
         self.given: list[tuple[str, object]] = []
@@ -93,12 +95,20 @@ class Esphome:
             command = command_of(action, call.data)
             self.given.append((name, command))
             board.accept(command)
+            if name in self.silent:
+                return
             # The firmware publishes; the outer settle runs what that starts.
             entity = f"sensor.winerack{name}led_display_state"
             self.cellar.hass.states._states[entity] = board.reports[-1]
             self.cellar.hass.bus.deliver("state_changed", {"entity_id": entity})
 
         return handle
+
+    def register(self, name):
+        for action in self.ACTIONS:
+            self.cellar.hass.services.async_register(
+                "esphome", f"winerack{name}led_{action}", self._handler(name, action)
+            )
 
     def unregister(self, name):
         for action in self.ACTIONS:
@@ -666,3 +676,42 @@ def test_calls_that_failed_for_a_missing_action_are_not_queued():
     assert h["pending_reason"] == "dispatch_failed"
     assert h["failing_since"] == first
     assert cellar.link.ctrl.range(R2).high > 0.0, "kept reserved"
+
+
+def test_a_resolved_dispatch_failure_raises_nothing_for_a_later_request():
+    """Re-review of c9600dc, P2, with the Repairs lifecycle: A called and
+    taken, its report held back; its retry fails (no ESPHome action); A's
+    report arrives: confirmed. At 90 s B cannot be called either: Repairs
+    comes 60 s after B's own failure, not at once from the old one."""
+    from test_board_unconfirmed import raised
+
+    cellar, esphome = live()
+    esphome.silent.add("r2")
+    want_r2(cellar)
+    cellar.ticks(1)
+    esphome.unregister("r2")
+    cellar.ticks(6)  # the same-number retry fails: no action
+    assert cellar.link.ctrl.health(R2, cellar.clock.now)["pending_reason"] == "dispatch_failed"
+    esphome.register("r2")
+    esphome.silent.discard("r2")
+    cellar.publish("r2")  # A's report, late
+    assert cellar.link.ctrl.delivery(R2) == "confirmed"
+    assert cellar.link.ctrl.health(R2, cellar.clock.now)["pending_reason"] is None
+    cellar.ticks(83)
+    assert not raised(cellar)
+    esphome.unregister("r2")  # B cannot be called
+    want_r2(cellar, "W" * 7 + "." * 42)
+    cellar.ticks(1)
+    h = cellar.link.ctrl.health(R2, cellar.clock.now)
+    assert h["pending_reason"] == "dispatch_failed"
+    failed = h["failing_since"]
+    assert failed is not None and failed >= cellar.clock.now - 1, "B's own failure"
+    while cellar.clock.now < failed + 59:
+        cellar.ticks(1)
+        assert not raised(cellar), cellar.clock.now - failed
+    cellar.ticks(2)
+    assert raised(cellar)
+    esphome.register("r2")
+    cellar.ticks(70)
+    assert cellar.link.ctrl.delivery(R2) == "confirmed"
+    assert not raised(cellar), "cleared once confirmed"
