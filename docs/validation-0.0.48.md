@@ -55,17 +55,17 @@ stay for the bench test after release preparation is approved.
 | 4 | Reload | Reload the config entry three times | One link, one tick timer, one set of listeners and entities; no orphaned issues; no calls from the old link after unload |
 | 5 | Entities | Registry state | Each board's Delivery sensor on its ESPHome device (same `device_id`), unique id from its key, diagnostic category, translated name; one per older rack on the CellarTracker device |
 | 6 | Entities | ESPHome device renamed (name and name_by_user) | Same delivery entity and entity id; chips keep their label |
-| 7 | Reconnect | A board goes unavailable, then back | Delivery offline, reservation kept; back: probed, reopened, confirmed |
+| 7 | Reconnect | A board goes unavailable, then back | Delivery offline, reservation kept; nothing sent while away; back on the same boot: same session, the change made meanwhile delivered, confirmed *(corrected, see Results)* |
 | 8 | Reconnect | A board reboots (new boot in its report) | New session opened; the picture repainted; confirmed |
 | 9 | Reconnect | A board reboots and does not answer its probes | `board_unconfirmed` raised 60 s after the reboot report; cleared once it answers |
-| 10 | Repairs | A lost command (board takes calls, report never comes) | `board_unconfirmed` 60 s after the call; cleared on confirmation |
+| 10 | Repairs | A lost command (board takes calls, report never comes) | `board_unconfirmed` 60 s after the call, delivery `pending` / `awaiting_report` *(corrected)*; cleared on confirmation |
 | 11 | Repairs | A missing ESPHome action, then restored | Raised 60 s after the first failure; cleared once confirmed |
 | 12 | Repairs | Rack 2 waits for power for 10 minutes | Nothing raised |
 | 13 | Repairs | An outside action (legacy `light_rack` on a 0.0.48 board) | `board_outside_actions` raised, cleared after 10 quiet minutes |
 | 14 | Repairs | Unload with issues raised | Every issue of the integration removed |
 | 15 | Upgrade | All boards on older firmware (0.0.47) | Both racks driven by `events`; `cellartracker_rack_send` fired; the real paint blueprint automation calls the legacy actions and confirms with `cellartracker_rack_sent` |
 | 16 | Upgrade | Mixed rack 1: 1A on 0.0.48, 1B older | Rack 1 driven by 1A only; rows H-N uncovered, reserved at full white; estimate incomplete names Rack 1 |
-| 17 | Upgrade | 0.0.48 boards with the old (0.0.47) paint blueprint still imported | `paint_blueprint_outdated` raised; the old automation sends nothing to the 0.0.48 boards |
+| 17 | Upgrade | 0.0.48 boards with the old (0.0.47) paint blueprint still imported | `paint_blueprint_outdated` raised; what the old automation still sends is raised as `board_outside_actions` (spec 8.6: it cannot be stopped) *(corrected)*; re-imported: the issue clears on automation reload |
 | 18 | Upgrade | Boards upgraded one at a time (older, then 0.0.48) | Each rack moves from `events` to `boards` when its boards report; no duplicate sends |
 | 19 | Upgrade | 0.0.47 storage (no board directory yet) | Set up without errors; directory created |
 | 20 | Idle | Healthy boards idle one hour (time travel) | No state writes on delivery or rack sensors |
@@ -74,4 +74,75 @@ stay for the bench test after release preparation is approved.
 
 ## Results
 
-To follow, with the commit and CI run they were taken on.
+**All pass.** 25 tests in `tests_ha/` (the 22 scenarios, plus two added
+while building them: a reload while a board holds a call, and older racks
+with no paint automation), on commit 4683b4f, in 46 s locally and in the
+new CI job `Real Home Assistant (end to end)` (CI run #384, all 12 jobs green). Run them with:
+
+    pip install -r requirements_ha_test.txt
+    python -m pytest -c tests_ha/pytest.ini tests_ha
+
+No product code changed for this stage: nothing the integration does in
+Home Assistant disagreed with the stub-based suite or the spec.
+
+| # | Result | What was seen |
+|---|--------|---------------|
+| 1 | pass | Each board: `probe_v2`, `open_v2`, then its picture; both racks `boards`; three Delivery sensors `confirmed`; 1.47 A of 14 A; no issues |
+| 2 | pass | Devices first, entities, actions and states later: nothing called before a fresh report; owned without a reload; three sensors |
+| 3 | pass | Second Home Assistant instance on the same storage (registries empty, boards re-registered under new device ids): directory read back by MAC, a new session on the same boot for every board, no issues |
+| 4 | pass | Three reloads: same listeners on the bus, three sensors, old link closed and its dispatcher closed, nothing new sent once steady. With a call held by the board during the reload: the old queue dropped, its late answer changed nothing, the new link probed, opened and delivered the newest brightness |
+| 5 | pass | Delivery sensor on the board's own ESPHome device, unique id `<entry>_delivery_<key>`, diagnostic, translation key `board_delivery`; older racks: one per rack on the CellarTracker device |
+| 6 | pass | Device renamed and renamed by user: same entity and entity id, chips keep 1A/1B, chip names follow |
+| 7 | pass | Offline, reservation not lowered, nothing sent while away; back: the brightness set meanwhile delivered as one `levels_v2`, same session, confirmed |
+| 8 | pass | New boot: probed, opened, picture repainted, confirmed |
+| 9 | pass | Reboot with probes unanswered: `board_unconfirmed` at 60 s (not at 59), cleared once it answers |
+| 10 | pass | Silent board: retried, `board_unconfirmed` at 61 s not 59, delivery `pending` / `awaiting_report`; report back: confirmed, cleared, level 40 |
+| 11 | pass | `levels_v2` missing: `dispatch_failed` / `no_action`, raised at 60 s; action back: confirmed, cleared |
+| 12 | pass | 1B never reports (held at the largest board's maximum), budget 3 A, full cellar: 1A and Rack 2 `power_budget` for 10 minutes, no `failing_since`, no `board_unconfirmed` or `rack_sends_unconfirmed` (only the directory's `board_unplaced` and `rack_rows_missing` for the silent 1B, as designed) |
+| 13 | pass | `esphome.winerack2led_light_rack` called by hand: `board_outside_actions`, picture restored, cleared after 10 quiet minutes |
+| 14 | pass | Unload with `board_unconfirmed` and `board_outside_actions` raised: every CellarTracker issue gone, none back while unloaded |
+| 15 | pass | All 0.0.47 boards with the current paint blueprint as automations: both racks `events`, `replace_rack_levels` to every board, each rack's newest send confirmed by `cellartracker_rack_sent`, brightness change made by the blueprint, no issues. With no automation: `rack_sends_unconfirmed` at 60 s, cleared once the automations exist |
+| 16 | pass | 1A 0.0.48, 1B 0.0.47: Rack 1 `boards`, H-N uncovered at 31.598 A, estimate over budget and naming Rack 1, nothing sent to 1B by either path |
+| 17 | pass | 0.0.47 blueprint in use: `paint_blueprint_outdated`; it still sent `set_levels` to the 0.0.48 boards, raised as `board_outside_actions`; re-imported, cleared on `automation.reload` |
+| 18 | pass | Rack 2, then 1A, then 1B flashed: each rack `events` -> `boards` as its boards report; brightness then goes once, as `levels_v2`, with no blueprint duplicate; at the end no uncovered rows, nothing uncertain |
+| 19 | pass | Only 0.0.47's lighting store present: set up cleanly, both board directory copies written |
+| 20 | pass | One idle hour in one-second steps: no state written on Delivery, grid, lighting or current sensors; nothing sent; no issues |
+| 21 | pass | 20 requests as a read-only user: 200, chips 1A/1B and Rack 2 `confirmed`, power complete at 14 A, no MAC or key, zero ESPHome calls |
+| 22 | pass | Diagnostics through Home Assistant's own endpoint: boards section present with `rack_N`/`board_N` aliases; no MAC in any form, device id, entity id or node name anywhere in the download; no rack name in the boards section |
+
+**Plan rows corrected after the first run.** Three expectations in the plan
+were mine and wrong against the approved spec; the tests now check the spec:
+
+- 7: a board back on the *same boot* keeps its session and is not probed
+  again (freshness challenges are for a new boot, docs 5.1); the
+  meaningful check is that what was asked while it was away arrives.
+- 10: a lost command shows delivery `pending` with `awaiting_report`;
+  `unconfirmed` is for a legacy action since the last report (spec 7).
+- 17: an older blueprint cannot be stopped from Home Assistant (spec 8.6),
+  so it does send; it is raised, not silent.
+
+**What the harness had to adjust, and why.** Two seams, both in the test
+setup, none in the integration:
+
+- *Controller clock.* The board link's clock defaults to
+  `time.monotonic`; the tests give it Home Assistant's frozen clock
+  (`dt_util.utcnow`), so time travel moves the controller and Home
+  Assistant's timers together.
+- *In-memory storage.* The plugin's mock `Store` load leaves what it read in
+  the Store's pending-write slot, so a second load through the same
+  instance returns the first read. The board directory reads its writes
+  back through separate instances, which then never verified ("did not
+  take; will retry"). The fixture makes the mock read like the file store.
+- Older boards' legacy actions record their calls; 0.0.48 boards' legacy
+  actions go to the board model (counted as outside actions).
+
+**Harness noise, not a finding:** the hour-long time travel (scenario 20)
+sometimes ends with Home Assistant warning that an executor future was
+still running after the final-writes stage of its own shutdown. It happens
+during the test's teardown, after the integration's last action, and
+varies with the length of the jump: Home Assistant's shutdown stage
+timeouts read the shifted clock.
+
+**Still not covered:** physical boards, the real ESPHome API transport,
+HACS's update path and the Device Builder. Those need the bench test after
+release preparation is approved.
