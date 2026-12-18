@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.helpers import entity_registry as er
@@ -64,6 +65,10 @@ async def test_2_esphome_connects_after_cellartracker(hass, advance):
     assert hass.config_entries.async_get_entry(entry.entry_id).state is ConfigEntryState.LOADED
 
 
+# The second instance's entity registry starts a daily cleanup timer that some
+# releases of the plugin (2024.11's, 2026.10's) leave on the shared loop after
+# it stops: a harness artifact, reported as a warning instead of a failure.
+@pytest.mark.parametrize("expected_lingering_timers", [True])
 async def test_3_restart_on_the_same_storage(hass, hass_storage, advance):
     """Home Assistant stopped and started again over the same storage.
 

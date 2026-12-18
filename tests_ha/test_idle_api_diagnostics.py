@@ -8,9 +8,7 @@ import re
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import Entity
-from pytest_homeassistant_custom_component.components.diagnostics import (
-    get_diagnostics_for_config_entry,
-)
+from homeassistant.setup import async_setup_component
 
 from conftest import add_board, issues, link, setup_cellar
 from custom_components.cellar_tracker.const import DOMAIN
@@ -99,7 +97,13 @@ async def test_21_lighting_api_as_a_non_admin_user(
 
 async def test_22_diagnostics_download(hass, advance, hass_client):
     boards, entry = await owned(hass, advance)
-    data = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+    # Through Home Assistant's own download endpoint (as the plugin's helper
+    # does; written out so older plugin versions run it too).
+    assert await async_setup_component(hass, "diagnostics", {})
+    client = await hass_client()
+    response = await client.get(f"/api/diagnostics/config_entry/{entry.entry_id}")
+    assert response.status == 200
+    data = (await response.json())["data"]
     section = data["boards"]
     assert len(section["boards"]) == 3
     whole = json.dumps(data)

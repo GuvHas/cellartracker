@@ -128,7 +128,13 @@ async def test_8_board_reboots(hass, advance):
     r2.calls.clear()
     r2.reboot(0x0202BEEF)
     await advance(20)
-    assert r2.v2_calls()[:2] == ["probe_v2", "open_v2"]
+    # The new boot is probed, then opened. Depending on how Home Assistant
+    # orders the reports (2026.10 differs from 2026.2), the old boot may get a
+    # recheck probe too (docs 5.1, rule 5): the rebooted board refuses it.
+    calls = [(a, d.get("boot")) for a, d in r2.calls if a.endswith("_v2")]
+    opened = calls.index(("open_v2", "0202beef"))
+    assert ("probe_v2", "0202beef") in calls[:opened]
+    assert {c for c in calls[:opened]} <= {("probe_v2", "0202beef"), ("probe_v2", "02020001")}
     assert "paint_v2" in r2.v2_calls(), "the picture painted again"
     assert r2.model.grid == picture and r2.model.boot == 0x0202BEEF
     assert ln.ctrl.sessions.owned(r2.key)[0] == 0x0202BEEF

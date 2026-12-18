@@ -165,19 +165,35 @@ jobs:
       - run: python -I tests/real_ha/check_event_loop_targets.py
 
   real-ha:
-    name: Real Home Assistant (end to end)
+    name: Real Home Assistant ${{ matrix.ha }} (end to end)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The declared minimum (hacs.json, the blueprints' min_version).
+          - ha: "2024.11"
+            python-version: "3.12"
+            requirements: requirements_ha_test_min.txt
+          # The core the type gate and the event-loop check use.
+          - ha: "2026.2"
+            python-version: "3.13"
+            requirements: requirements_ha_test.txt
+          # The newest the test plugin is built for.
+          - ha: "2026.10"
+            python-version: "3.14"
+            requirements: requirements_ha_test_latest.txt
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
-      # The integration inside Home Assistant 2026.2.3 itself: setup, reload,
+      # The integration inside Home Assistant itself: setup, reload,
       # registries, Repairs, the paint blueprint as an automation, the HTTP
       # API and diagnostics, with ESPHome boards stood in for (tests_ha/).
-      - run: pip install -r requirements_ha_test.txt
+      - run: pip install -r ${{ matrix.requirements }}
       - run: python -m pytest -c tests_ha/pytest.ini tests_ha -q -p no:sugar
 
   hassfest:

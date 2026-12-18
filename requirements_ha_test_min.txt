@@ -1,0 +1,12 @@
+# tests_ha/ on the oldest Home Assistant this integration declares
+# (hacs.json "homeassistant": 2024.11.0; the paint blueprint's min_version
+# too). pytest-homeassistant-custom-component 0.13.183 pins 2024.11.2, the
+# nearest release the plugin was built for. Python 3.12.
+pytest-homeassistant-custom-component==0.13.183
+cellartracker==1.1.1
+PyYAML>=6.0
+# Released after 2024.11 and incompatible with it or its plugin; pinned to
+# what that Home Assistant ran with.
+josepy<2
+mashumaro==3.14
+pycares<4.9

@@ -21,6 +21,7 @@ Never imports from tests/: that suite installs stub Home Assistant modules.
 from __future__ import annotations
 
 import asyncio
+import datetime as _datetime
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -53,6 +54,15 @@ from custom_components.cellar_tracker.board_protocol import (
     SetLevels,
 )
 from custom_components.cellar_tracker.const import DOMAIN
+
+# Older releases of the plugin (2024.11's, for the minimum-version check)
+# lack this line of its patch_time; mashumaro needs it under freezegun.
+if not hasattr(_datetime, "HAFakeDatetime"):
+    from pytest_homeassistant_custom_component import patch_time as _patch_time
+
+    _datetime.HAFakeDatetime = getattr(  # type: ignore[attr-defined]
+        _patch_time, "HAFakeDatetime", _datetime.datetime
+    )
 
 RACKS = "Rack 1: 14x13\nRack 2: 7x7"
 HEADER = "iWine\tWine\tLocation\tBin\tValuation\tBeginConsume\tEndConsume\tVintage"
