@@ -248,8 +248,34 @@ class _Out:
     sent_at: float
     retried: bool = False
     #: Its first actual call (BoardPower.called): confirmation timing and a
-    #: failure count from it, never from a retry.
+    #: missed report count from it, never from a retry.
     called_at: float | None = None
+    #: Copies handed to the dispatcher with no outcome yet (the first send
+    #: and same-number retries), and since when one has waited there. Queue
+    #: membership only: the reservation is the outstanding command's, kept
+    #: until a report settles it (re-review of 58e9c4d).
+    #: (A retry may go as another command: levels only once the picture
+    #: channel moved on.)
+    copies: list[Command] = field(default_factory=list)
+    queued_since: float | None = None
+
+    @property
+    def queued(self) -> int:
+        return len(self.copies)
+
+    def enqueue(self, command: Command, now: float) -> None:
+        if not self.copies:
+            self.queued_since = now
+        self.copies.append(command)
+
+    def dequeue(self, command: Command) -> bool:
+        for i, copy in enumerate(self.copies):
+            if _same(copy, command):
+                del self.copies[i]
+                if not self.copies:
+                    self.queued_since = None
+                return True
+        return False
 
 
 #: A confirmation slower than this (s, from the first call) is counted.
@@ -954,9 +980,18 @@ class BoardPower:
             return
         st.health.sent += 1
         st.health.dispatch_failed_at = None
+        o = self._dequeued(st, command)
+        if o is not None and o.called_at is None:
+            o.called_at = at
+
+    @staticmethod
+    def _dequeued(st: _Board, command: Command) -> _Out | None:
+        """The outstanding command a dispatcher outcome is about, with that
+        copy taken off its queue."""
         for o in st.outstanding:
-            if o.called_at is None and _same(o.command, command):
-                o.called_at = at
+            if o.dequeue(command):
+                return o
+        return next((o for o in st.outstanding if _same(o.command, command)), None)
 
     def call_failed(self, key: str, command: Command, at: float, reason: str) -> None:
         """The call for ``command`` could not be made, failed, timed out or
@@ -965,12 +1000,12 @@ class BoardPower:
         if st is None:
             return
         h = st.health
+        o = self._dequeued(st, command)  # an outcome: it left the queue
         if reason == "timed_out":
             h.timed_out += 1
-            # Made, outcome unknown: timing counts from it.
-            for o in st.outstanding:
-                if o.called_at is None and _same(o.command, command):
-                    o.called_at = at
+            # Made, outcome unknown: a missed report counts from it.
+            if o is not None and o.called_at is None:
+                o.called_at = at
         elif reason in QUEUE_DROPS:
             h.dropped += 1
             if reason != "dropped":
@@ -1022,10 +1057,12 @@ class BoardPower:
         origins: list[float] = []
         missed = False
         for o in st.outstanding:
-            start = o.called_at if o.called_at is not None else o.sent_at
-            if now >= start + RETRY_AFTER:
-                origins.append(start)
-                missed = missed or o.called_at is not None
+            # Only a call made can go unanswered: a queued or dropped command
+            # never reached the board (re-review of 58e9c4d); a failed call
+            # counts from the failure itself (dispatch_failed_at).
+            if o.called_at is not None and now >= o.called_at + RETRY_AFTER:
+                origins.append(o.called_at)
+                missed = True
         if missed and h.last_failure_reason != "missed_report":
             h.last_failure_at, h.last_failure_reason = now, "missed_report"
         if h.dispatch_failed_at is not None and st.outstanding:
@@ -1064,7 +1101,7 @@ class BoardPower:
             return "dispatch_failed"
         if st.outstanding:
             if all(o.called_at is None for o in st.outstanding):
-                return "awaiting_dispatch"  # queued, no call made yet
+                return "awaiting_dispatch"  # no call made yet
             return "awaiting_report"
         if self._wants.get(st.spec.rack.location) is None:
             return "awaiting_request"
@@ -1093,7 +1130,11 @@ class BoardPower:
             "confirmed_picture": None if obs is None else f"{obs.picture:08x}",
             "confirmed_levels": (None if obs is None else [obs.level, obs.locate, *obs.ambient]),
             "outstanding": len(st.outstanding),
-            "queued": sum(1 for o in st.outstanding if o.called_at is None),
+            "queued": sum(o.queued for o in st.outstanding),
+            "queued_since": min(
+                (o.queued_since for o in st.outstanding if o.queued_since is not None),
+                default=None,
+            ),
             "unanswered": sum(1 for o in st.outstanding if o.called_at is not None),
             "failing_since": h.failing_since,
             "last_report_at": h.last_report_at,
@@ -1316,6 +1357,7 @@ class BoardPower:
             if again is not None:
                 self.retries += 1
                 st.health.retried += 1
+                o.enqueue(again, now)
                 out.append(again)
         if now >= st.recovered_at + RECOVER_AFTER:
             late = [
@@ -1356,7 +1398,9 @@ class BoardPower:
             _, _, number = self.sessions.take(key, "l")
             assert number == command.lseq
             st.last_l = number
-        st.outstanding.append(_Out(command, now))
+        out = _Out(command, now)
+        out.enqueue(command, now)
+        st.outstanding.append(out)
         st.health.blocked = None
         if any(isinstance(o.command, Manual) and o.command.manual for o in st.outstanding):
             self._freeze(st)

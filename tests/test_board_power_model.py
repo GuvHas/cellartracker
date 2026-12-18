@@ -598,12 +598,21 @@ class World:
                 if h["next_resend_at"] is not None:
                     assert h["awaiting_since"] is not None or h["manual_delivery"] == "waiting"
                 continue
-            assert h["queued"] + h["unanswered"] == h["outstanding"], (key, h)
+            # Queue membership is not the reservation: a command dropped
+            # before its call stays outstanding, queued nowhere. This world's
+            # dispatcher gives every copy an outcome at once.
+            assert h["queued"] == 0 and h["queued_since"] is None, (key, h)
+            assert h["unanswered"] <= h["outstanding"], (key, h)
             if delivery == "offline":
                 assert h["failing_since"] is None, (key, h)
             if h["failing_since"] is not None:
                 assert h["failing_since"] <= self.now
                 assert h["pending_reason"] not in NOT_FAILING, (key, h)
+                # Blamed only for what reached it: a call made, a call that
+                # failed, or a session that does not open.
+                assert h["pending_reason"] != "awaiting_dispatch", (key, h)
+                if h["pending_reason"] == "awaiting_report":
+                    assert h["unanswered"] >= 1, (key, h)
                 if previous is not None and previous["failing_since"] is not None:
                     # The same failure keeps its original time; a new one
                     # (the board recovered in between) starts later, never

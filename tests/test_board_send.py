@@ -645,3 +645,24 @@ def test_a_full_queue_counts_every_drop_for_its_board():
         queue(cellar, ROW2 if i % 2 else DARK2)
     cellar.hass.settle()
     assert dropped(cellar) == cellar.link.dispatch.dropped - before
+
+
+def test_calls_that_failed_for_a_missing_action_are_not_queued():
+    """Re-review of 58e9c4d: 62 s of a missing ESPHome action. Every
+    attempt completed as a failure: none is queued, none was sent; the
+    failure counts from the first failed call; the reservation stays."""
+    cellar, esphome = live()
+    sent = cellar.link.ctrl.health(R2, cellar.clock.now)["sent"]  # probe and open
+    esphome.unregister("r2")
+    want_r2(cellar)
+    cellar.ticks(1)
+    first = cellar.link.ctrl.health(R2, cellar.clock.now)["last_failure_at"]
+    cellar.ticks(61)
+    h = cellar.link.ctrl.health(R2, cellar.clock.now)
+    assert h["sent"] == sent, "no call made since"
+    assert h["failed"] >= 2
+    assert h["queued"] == 0 and h["unanswered"] == 0
+    assert h["queued_since"] is None
+    assert h["pending_reason"] == "dispatch_failed"
+    assert h["failing_since"] == first
+    assert cellar.link.ctrl.range(R2).high > 0.0, "kept reserved"

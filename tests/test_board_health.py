@@ -334,3 +334,71 @@ def test_a_retry_keeps_the_original_dispatch_time():
     h = b.health()
     assert h["delivery"] == "confirmed"
     assert h["slowest_confirmation_ms"] >= round((b.now - first) * 1000), "from the first call"
+
+
+# --- re-review of 58e9c4d: queue membership and failure timing apart from
+# --- the reservations
+
+
+def same(x, y):
+    return type(x) is type(y) and (getattr(x, "pseq", None), getattr(x, "lseq", None)) == (
+        getattr(y, "pseq", None),
+        getattr(y, "lseq", None),
+    )
+
+
+def gustavs_repro(confirm_at):
+    """A queued at 2 s, B supersedes it at 3 s, neither dispatched by 8 s,
+    A dropped and B called at 9 s; the board takes everything from then on,
+    but its report reaches Home Assistant only at ``confirm_at``. The
+    dispatcher's outcome is told for every copy it was handed."""
+    b = Bench()
+    key = b.spec.key
+    seen = {}
+    b.now = 2.0
+    b.ask(ROW)
+    a = [c for k, c in b.ctrl.step(b.now) if k == key]
+    b.now = 3.0
+    b.ask("W" * 7 + "." * 42)
+    held = [c for k, c in b.ctrl.step(b.now) if k == key]
+    for t in range(4, 9):
+        b.now = float(t)
+        held += [c for k, c in b.ctrl.step(b.now) if k == key]  # still held
+    seen[8] = b.health()
+    b.now = 9.0
+    for command in [*a, *held]:
+        if any(same(command, x) for x in a):
+            b.ctrl.call_failed(key, command, b.now, "superseded")
+        else:
+            b.ctrl.called(key, command, b.now)
+            b.board.accept(command)
+    seen[9] = b.health()
+    while b.now < confirm_at:
+        b.now += 1.0
+        for k, command in b.ctrl.step(b.now):
+            if k == key:
+                b.ctrl.called(key, command, b.now)
+                b.board.accept(command)
+        seen[int(b.now)] = b.health()
+    b.ctrl.report(key, parse_report(b.board.reports[-1]), b.now)
+    seen["confirmed"] = b.health()
+    return seen
+
+
+def test_queued_commands_are_no_failure_and_the_timer_starts_at_the_first_call():
+    seen = gustavs_repro(confirm_at=75.0)
+    assert seen[8]["failing_since"] is None, "nothing reached the board yet"
+    assert seen[8]["queued"] >= 1 and seen[8]["unanswered"] == 0
+    assert seen[8]["pending_reason"] == "awaiting_dispatch"
+    assert seen[9]["queued"] == 0, "A left the queue, B was called"
+    assert seen[9]["unanswered"] >= 1
+    assert seen[62]["failing_since"] == 9.0, "from B's first call: Repairs at 69 s"
+    assert seen[69]["failing_since"] == 9.0
+    assert seen["confirmed"]["failing_since"] is None
+    assert seen["confirmed"]["slowest_confirmation_ms"] == 66_000
+
+
+def test_a_queue_that_stalls_is_observable_apart_from_failures():
+    seen = gustavs_repro(confirm_at=10.0)
+    assert seen[8]["queued_since"] == 2.0, "the oldest command still queued"
+    assert seen[9]["queued_since"] is None
