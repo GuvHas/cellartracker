@@ -33,6 +33,8 @@ class Bench:
         self.now = 0.0
         own(self.ctrl, spec.key, self.board)
         self.lose = False
+        #: Nothing arrives, probes and opens included.
+        self.deaf = False
 
     def ask(self, grid, levels=LV):
         self.ctrl.want(self.spec.rack.location, Want(grid, None, levels))
@@ -43,6 +45,8 @@ class Bench:
             if key != self.spec.key:
                 continue
             self.ctrl.called(key, command, self.now)
+            if self.deaf:
+                continue
             if not self.lose or isinstance(command, (Probe, Open)):
                 self.board.accept(command)
         self.ctrl.report(self.spec.key, parse_report(self.board.reports[-1]), self.now)
@@ -205,3 +209,61 @@ def test_an_older_rack_reports_its_sends_and_confirmations():
     assert c.health(spec.key, 3.0)["manual_delivery"] == "waiting"
     c.dispatched(spec.key, manual.op, 4.0)
     assert c.health(spec.key, 4.0)["manual_delivery"] == "confirmed"
+
+
+# --- Gustav's review of 09d111f, P2-1: an unresolved boot challenge fails
+
+
+def rebooted(b):
+    """Rack 2 confirmed its picture, then rebooted: its report shows a new
+    boot, and nothing it is sent arrives (probes included)."""
+    b.ask(ROW)
+    for _ in range(3):
+        b.step()
+    assert b.health()["delivery"] == "confirmed"
+    b.board = model(b.spec, b.board.boot + 0x101)
+    b.deaf = True
+
+
+def test_a_rebooted_board_whose_probes_go_unanswered_fails_from_the_reboot():
+    b = Bench()
+    rebooted(b)
+    b.step()
+    reboot_seen = b.now
+    for _ in range(90):
+        b.step()
+    h = b.health()
+    assert h["delivery"] == "unknown"
+    assert h["pending_reason"] == "awaiting_session"
+    assert h["reserved_a"] > 5.0, "the reservation stays conservative"
+    assert h["failing_since"] == pytest.approx(reboot_seen)
+    b.deaf = False
+    for _ in range(120):  # the next probe, after its backoff
+        b.step()
+    assert b.ctrl.session_owned(b.spec.key)
+    assert b.health()["failing_since"] is None, "established again"
+
+
+def test_a_delayed_report_of_an_obsolete_boot_is_no_failure():
+    b = Bench()
+    old = b.board.reports[-1]
+    b.board = model(b.spec, b.board.boot + 0x101)
+    own(b.ctrl, b.spec.key, b.board, b.now)  # the board rebooted and was owned again
+    b.ask(ROW)
+    for _ in range(3):
+        b.step()
+    b.ctrl.report(b.spec.key, parse_report(old), b.now)  # late, from the old boot
+    for _ in range(90):
+        b.step()
+    h = b.health()
+    assert h["delivery"] == "confirmed"
+    assert h["failing_since"] is None
+
+
+def test_a_rebooted_board_that_goes_offline_is_not_failing():
+    b = Bench()
+    rebooted(b)
+    for _ in range(10):
+        b.step()
+    b.ctrl.online(b.spec.key, False, b.now)
+    assert b.health()["failing_since"] is None

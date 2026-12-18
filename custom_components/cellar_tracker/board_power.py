@@ -531,6 +531,14 @@ class BoardPower:
     # --- reports
 
     def report(self, key: str, report: Report, now: float) -> None:
+        self._report(key, report, now)
+        st = self._boards.get(key)
+        if st is not None:
+            # A report of a new boot starts an unresolved challenge at once:
+            # a failure counts from it (review of 09d111f, P2-1).
+            self._update_health(st, self._now)
+
+    def _report(self, key: str, report: Report, now: float) -> None:
         self._now = max(self._now, now)
         st = self._boards.get(key)
         verdict = self.reports.observe(key, report, now)
@@ -985,7 +993,11 @@ class BoardPower:
             h.unowned_since = None
             h.failing_since = None
             return
-        if self._owned(key) is None:
+        # Not owned, or owned but the board's report shows another boot or
+        # session, or a boot challenge is unanswered (Gustav's review of
+        # 09d111f, P2-1): the session is not established, whatever the
+        # previous one still holds.
+        if self._unknown_session(key):
             if h.unowned_since is None:
                 h.unowned_since = now
         else:

@@ -97,3 +97,37 @@ def test_unloading_takes_the_issue_with_it():
     assert raised(cellar)
     cellar.unload()
     assert not raised(cellar)
+
+
+class Deaf(Cellar):
+    """Nothing sent to ``deaf`` boards arrives, probes and opens included."""
+
+    deaf: set[str] = set()
+
+    def send(self, key, command):
+        if key in self.deaf:
+            self.sent.append((key, command))
+            return
+        super().send(key, command)
+
+
+def test_a_rebooted_board_that_never_answers_its_probes_raises_it():
+    """Review of 09d111f, P2-1: the old session stays owned while the new
+    boot waits for its challenge; that is a communication failure."""
+    from test_board_link import SPEC_R2, model
+
+    cellar = Deaf()
+    cellar.owned_all()
+    cellar.deaf = {KEY["r2"]}
+    cellar.models["r2"] = model(SPEC_R2, cellar.models["r2"].boot + 0x101)
+    cellar.publish("r2")
+    rebooted_at = cellar.clock.now
+    cellar.ticks(59)
+    assert not raised(cellar)
+    cellar.ticks(2)
+    assert raised(cellar)
+    assert cellar.link.ctrl.health(KEY["r2"], cellar.clock.now)["failing_since"] == rebooted_at
+    cellar.deaf = set()
+    cellar.ticks(120)
+    assert cellar.link.ctrl.session_owned(KEY["r2"])
+    assert not raised(cellar)
