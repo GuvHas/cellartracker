@@ -821,7 +821,8 @@ On load the two copies are judged together:
 | Copies | History | What happens |
 |---|---|---|
 | none, and no corruption issue for either key | complete: a first installation | normal start |
-| at least one valid | complete, from the newest valid generation | the other copy is rewritten if absent, behind, damaged or corrupt |
+| at least one valid, none damaged with a newer generation | complete, from the newest valid generation | the other copy is rewritten if absent, behind, damaged or corrupt |
+| a valid copy and a damaged copy of a newer generation | lost (`damaged`) | the newer write may hold boards the valid copy never saw: its valid records are kept, not trusted as whole |
 | a load raised | unreadable | no writes, `forget_board` refused, the load retried 10 s doubling to 300 s; then reconciled |
 | none valid, one damaged | lost (`damaged`) | the valid records of the newest damaged copy are kept, not trusted as whole |
 | none, and Home Assistant reported one corrupt | lost (`corrupt`) | nothing to salvage |

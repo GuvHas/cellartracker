@@ -121,12 +121,17 @@ class VerifiedStore:
                 judged.append(("valid" if whole else "damaged", raw, generation, value))
         top = max(g for _, _, g, _ in judged)
         valid = [j for j in judged if j[0] == "valid"]
+        damaged = [j for j in judged if j[0] == "damaged"]
         if valid:
             best = max(valid, key=lambda j: j[2])
+            newer = [j for j in damaged if j[2] > best[2]]
+            if newer:
+                # A newer write that cannot be read whole may hold boards
+                # the valid copy never saw: lost, salvaged as below.
+                return Loaded(max(newer, key=lambda j: j[2])[3], top, True, True, "damaged")
             lost = best[1].get("lost") is True
             restore = any(j[1] != best[1] for j in judged)
             return Loaded(best[3], top, lost, restore, "earlier" if lost else "")
-        damaged = [j for j in judged if j[0] == "damaged"]
         if damaged:
             # What can be read of the newest damaged copy is kept, not trusted.
             salvage = max(damaged, key=lambda j: j[2])[3]

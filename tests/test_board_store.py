@@ -65,6 +65,27 @@ def test_a_damaged_copy_is_lost_but_salvaged():
     assert loaded.generation == 5
 
 
+def test_a_newer_damaged_copy_makes_the_older_valid_one_lost():
+    """A newer generation that cannot be read whole may hold boards the
+    older valid copy never saw: the history is lost, not complete (PR #59
+    Codex review). Its readable records are kept, as for any damaged copy."""
+    hass, store = make()
+    hass.storage_backend.update(k={"generation": 2, "v": "x"}, k_mirror={"generation": 1, "v": 1})
+    loaded = load(store)
+    assert (loaded.value, loaded.generation, loaded.lost, loaded.restore) == ("x", 2, True, True)
+    assert loaded.reason == "damaged"
+
+
+def test_an_older_or_equal_damaged_copy_leaves_the_valid_one_complete():
+    for damaged in (1, 2):
+        hass, store = make()
+        hass.storage_backend.update(
+            k={"generation": damaged, "v": "x"}, k_mirror={"generation": 2, "v": 2}
+        )
+        loaded = load(store)
+        assert (loaded.value, loaded.lost, loaded.restore) == (2, False, True)
+
+
 def test_a_recorded_loss_stays_lost():
     hass, store = make()
     payload = {"generation": 6, "v": 6, "lost": True}
