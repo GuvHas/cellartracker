@@ -90,7 +90,8 @@ async def test_15_all_older_boards_with_the_paint_blueprint(hass, tmp_path, adva
     made = legacy_calls(boards["r2"])[before:]
     assert made and set(made) <= {"replace_rack_levels", "set_levels"}, made
     assert boards["r2"].calls[-1][1]["level"] == 40
-    assert issues(hass) == []
+    # Only the prompt to re-flash each older board (firmware.py), nothing else.
+    assert [i.rsplit("_", 1)[0] for i in issues(hass)] == ["firmware_outdated"] * 3
 
 
 async def test_16_mixed_rack_1(hass, tmp_path, advance):

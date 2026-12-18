@@ -77,6 +77,11 @@ and error semantics; its own `requests`-based transport sets no timeout and is n
   grid sensor an ESPHome LED node can paint, so every bin lights in its drinking-window colour.
   Two Home Assistant blueprints drive the LEDs, and the ESPHome configurations, the hardware build and a printable
   controller enclosure are in [`examples/`](examples/). See [Lighting the rack](#lighting-the-rack).
+- **Knows what each rack board shows.** Boards on 0.0.48 firmware report their picture and
+  brightness; the integration sends to them directly, counts a change as delivered only once the
+  board confirms it, keeps the power budget reserved for anything unconfirmed, and says so in a
+  Delivery sensor per board, dashboard chips and Repairs. See
+  [Confirmed board state](#confirmed-board-state).
 - **Tells you when a rack controller needs re-flashing.** A board running an older release's
   configuration gets a Repairs notice, and its firmware only accepts encrypted, authenticated
   updates. See [Updating the rack controllers](#updating-the-rack-controllers).
@@ -105,6 +110,8 @@ reach that data.
 | *&lt;rack&gt;* locator brightness (number) | `100` | `%` | — | — |
 | *&lt;rack&gt;* lighting preset (select) | `normal` | — | — | — |
 | LED racks estimated current | `6.4` | `A` | — | diagnostic |
+| *&lt;board&gt;* Delivery (on each 0.0.48 board's ESPHome device) | `confirmed` | — | `enum` | diagnostic |
+| *&lt;rack&gt;* delivery (a rack of older boards) | `unconfirmed` | — | `enum` | diagnostic |
 
 The rack entities exist only for racks configured under **LED racks**, so a cellar without
 LEDs gets exactly the first five. Brightness, locator brightness and the preset are described in
@@ -112,7 +119,8 @@ LEDs gets exactly the first five. Brightness, locator brightness and the preset 
 `columns` as attributes; *bottles off the rack* carries a `bottles` attribute listing them (wine,
 vintage and bin, at most 25, with `not_listed` counting the rest), kept out of the recorder.
 *Lighting* says what the rack's LEDs were last asked to show; see
-[What a rack is showing](#what-a-rack-is-showing).
+[What a rack is showing](#what-a-rack-is-showing). The *Delivery* sensors (0.0.48) say whether each
+board confirmed it; see [Confirmed board state](#confirmed-board-state).
 
 Upgrading from 0.0.17 or earlier: the diagnostic entity that reported `Connected` now reports
 when the cellar last synchronised. It keeps its entity ID, so nothing has to be repointed. Its old
@@ -872,9 +880,12 @@ that box is empty.
 
 The controls script sends nothing to the boards itself: since 0.0.47 each command asks the
 integration (`locate_bottle`, `show_overview` or `turn_off_racks` with the rack's `location`), which
-works the rack's brightness out within the [power budget](#brightness-and-presets) and paints through
-the rack's automation. So the automation must exist for the script to light anything. Its old *ESPHome
-node names* input is no longer read; scripts made with it keep working.
+works the rack's brightness out within the [power budget](#brightness-and-presets). From 0.0.48 the
+integration sends to boards on 0.0.48 firmware itself, and the paint automation sends only to a rack
+whose boards all run older firmware (see [Confirmed board state](#confirmed-board-state)). Keep one
+paint automation per rack all the same, from the **current** blueprint: it does nothing for a rack of
+0.0.48 boards and is what reaches a rack of older ones. Its old *ESPHome node names* input is no
+longer read by the controls script; scripts made with it keep working.
 
 For racks that light up when you walk in and go dark when you leave, set **Turn the racks off
 after** in the integration's options (see [Driving the LED racks](#driving-the-led-racks)), then
@@ -1015,6 +1026,77 @@ switch on reaches the boards at once and drops a paint or locate sent before it 
 turning it off ends Manual control on the boards at once too, even when the new picture still waits
 for room, and a Manual event still on its way then sends nothing. It is an estimate: the fuses,
 the boards' current limits and measuring a strand remain the protection.
+
+### Confirmed board state
+
+From 0.0.48 each board on 0.0.48 firmware says what it is showing, and the integration only counts
+a picture or a brightness as delivered once the board's own report says so. Each board publishes a
+**Display state** sensor (a short report: which rack and rows it drives, its boot, the picture and
+levels it holds, whether it is under Manual control). The integration finds the boards by their
+ESPHome devices, sends them their pictures through their own ESPHome actions (`paint_v2`,
+`levels_v2`, `locate_v2`, `manual_v2`, plus `probe_v2` and `open_v2` to make sure a report is fresh
+and that it is talking to the board's current boot), and keeps everything a board may still be
+showing reserved in the power budget until that board confirms it. The full protocol is
+[docs/board-protocol.md](docs/board-protocol.md).
+
+**Who sends to a rack.** Each rack's grid sensor has a `driver` attribute:
+
+| `driver` | The rack's boards | Who sends |
+|---|---|---|
+| `boards` | run 0.0.48 firmware | The integration, directly. The paint automation sends nothing to this rack. |
+| `events` | all run older firmware | The paint automation, and only the integration's own numbered sends, which it confirms back (`cellartracker_rack_sent`). Delivery is never confirmed by the boards themselves; the 2 s schedule of 0.0.47 is kept, marked *unconfirmed*. |
+| none | no rack board has ever been seen | Everything as in 0.0.47. |
+
+**Do not mix firmware on one rack.** With 1A on 0.0.48 and 1B still older, rack 1 is driven by 1A,
+and 1B's seven rows have no owner whose delivery the integration can confirm: they are reserved at
+full white (7 rows x 74 LEDs x 61 mA = 31.6 A), far over the 14 A budget, so every increase on
+every rack waits until 1B is upgraded too. It is safe, not usable: upgrade all three boards before
+updating the integration (see [Upgrading to 0.0.48](#upgrading-to-0048)).
+
+**Delivery sensors.** Each 0.0.48 board gets a diagnostic **Delivery** sensor on its own ESPHome
+device (*winerack1aled Delivery*), and each rack of older boards one on the CellarTracker device
+(*Rack 2 delivery*):
+
+| State | Meaning |
+|---|---|
+| `confirmed` | The board reported the picture and levels it was last sent. |
+| `pending` | Something is on its way or waiting; `pending_reason` says what. |
+| `unknown` | The board reports, but not yet from a boot and session the integration has confirmed, or its placement is not confirmed yet. Reserved at its maximum. |
+| `unconfirmed` | Older firmware (sends are scheduled, never confirmed), or a 0.0.48 board that ran an action the integration did not send. |
+| `offline` | The board is not connected. Everything it may be showing stays reserved. |
+
+`pending_reason` is one of *Queued for the board* (`awaiting_dispatch`), *Waiting for the board's
+report* (`awaiting_report`), *Call to the board failed* (`dispatch_failed`), *Connecting to the
+board* (`awaiting_session`), *Waiting for power* (`power_budget`), *Another controller is sending*
+(`contested`), *Placement not confirmed* (`topology_incomplete`), *Painted from outside*
+(`outside_action`) or, for a rack of older boards, *Waiting for the paint automation*
+(`awaiting_confirmation`). The attributes add what is reserved for the board (`reserved_a`), when
+it last reported and last confirmed, how long its last and slowest confirmations took, and its
+counters (sent, retried, failed, timed out, dropped, outside actions). Times are timestamps, so a
+healthy idle board writes nothing. The dashboard shows the same as a chip per board under each rack
+(*1A ✓*, *Rack 2 · Waiting for power*); tap a chip for the details. Opening the dashboard sends
+nothing to any board.
+
+**Estimated and reserved current.** The **LED racks estimated current** sensor and the dashboard's
+power line show what the integration **reserves**: the standing current, every board's brightest
+picture it may still be showing, and everything held for boards and rows it cannot see (an offline
+or unconfirmed board at its maximum, rows no board covers at full white). While every board is
+confirmed that equals the estimate of what the racks draw (*Estimated current · 11.8 / 14.0 A*).
+While something is unconfirmed or the reservation is over the budget, the dashboard says
+*Reserved current* instead and lists why (placement unconfirmed, waiting for a board, uncovered
+rows, Manual control, a reduced budget). It is never a measurement: the fuses and the boards'
+strand limits remain the protection.
+
+**Repairs.** The integration raises these and clears each itself once its cause is gone:
+
+| Issue | Raised when |
+|---|---|
+| *Boards are not confirming what they were sent* (`board_unconfirmed`) | A 0.0.48 board has not confirmed for 60 s, counted from the first failure: commands unanswered, calls failing, or a rebooted board not answering its probes. Never for a wait for power. |
+| *The paint automation is not confirming sends* (`rack_sends_unconfirmed`) | A send to a rack of older boards was not confirmed for 60 s: no paint automation for the rack, one switched off, an older blueprint, or an unreachable board. |
+| *Re-import the CellarTracker paint blueprint* (`paint_blueprint_outdated`) | An automation uses a paint blueprint from before 0.0.48. It cannot be stopped from Home Assistant and keeps sending by itself. |
+| *Something other than CellarTracker painted ...* (`board_outside_actions`) | A 0.0.48 board ran an action the integration did not send (an older blueprint, or your own automation calling `light_rack` and the like). Clears after 10 quiet minutes. |
+| *Another controller keeps taking rack board ...* (`board_session_contested`) | A second Home Assistant (or a restored copy left running) keeps opening sessions on a board. |
+| *... has not said where it sits* (`board_unplaced`), *No board lights rows ...* (`rack_rows_missing`), *... has gone from Home Assistant* (`board_missing`) and the other board issues | What the board directory knows about the boards does not add up; each issue says what to check. |
 
 ### Manual control
 
@@ -1227,7 +1309,7 @@ then rack 2.
 
   ```yaml
   packages:
-    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.47
+    rack: github://GuvHas/cellartracker/examples/esphome/winerack2led.yaml@0.0.48
   ```
 
   `!secret` still reads your own `secrets.yaml`, so nothing private leaves your Home Assistant.
@@ -1252,6 +1334,45 @@ then rack 2.
   SRAM1 as IRAM` means OTA is safe, and `Bootloader too old` means use USB, as in the next
   section. The builds also set `minimum_chip_revision: "3.1"` and `flash_chip: generic` for the
   E8's chip. A board with an older chip refuses the upload and keeps running what it had.
+
+#### Upgrading to 0.0.48
+
+0.0.48 changes the boards, the integration and the paint blueprint. **The order matters**:
+
+1. **Re-flash all three boards first**, rack 1A, then 1B, then rack 2, from this release's
+   `examples/esphome/` files (or move their `packages:` tag to `@0.0.48`). Keep each board's
+   `rack_location` substitution equal to the rack's name in the integration's **LED racks** option
+   (`Rack 1`, `Rack 2`): the board reports it, and a board naming a rack that is not set up is
+   raised in Repairs and kept at its maximum. While the integration is still on 0.0.47 the
+   re-flashed boards keep working exactly as before: 0.0.48 firmware keeps every older action.
+2. **Update the integration in HACS and restart Home Assistant.** Each board is probed, opened and
+   repainted; each gets a *Delivery* sensor, and within a minute all three show `confirmed` and
+   both grid sensors `driver: boards`.
+3. **Re-import the paint blueprint** (Settings > Automations & Scenes > Blueprints > *CellarTracker:
+   paint a wine rack* > ⋮ > Re-import). This is required: an automation on the older copy keeps
+   sending to every board of its rack by itself, outside the power budget. The integration raises
+   *Re-import the CellarTracker paint blueprint* and *Something other than CellarTracker
+   painted ...* until it is done. The controls and wake blueprints are unchanged.
+4. **Check Repairs is empty** and the dashboard shows a ✓ chip for 1A, 1B and Rack 2.
+
+If you update the integration before the boards, racks whose boards are all older are sent their
+pictures through the (re-imported) paint automation and show `unconfirmed`, and a rack with one
+board upgraded and one not is held back (see [Do not mix firmware on one
+rack](#confirmed-board-state)) until the other board is re-flashed too.
+
+**Rolling back to 0.0.47.** The integration can go back on its own; the boards can stay on 0.0.48:
+
+1. In HACS, *Redownload* the integration at 0.0.47 and restart Home Assistant.
+2. Keep the re-imported paint blueprint: without the integration's `driver` it does everything it
+   did in 0.0.47, and the 0.0.48 boards still have every action it calls. Re-importing the 0.0.47
+   copy is not needed (its file is in the 0.0.47 release if you prefer it).
+3. The *Delivery* sensors are left behind as unavailable entities: remove them from the
+   CellarTracker and board devices if you like. `.storage/cellar_tracker.boards` and
+   `cellar_tracker.boards_mirror` are not read by 0.0.47; they are kept for a later return to
+   0.0.48 and can be deleted.
+
+Taking the boards back to 0.0.47 firmware as well is only needed if a board misbehaves on the new
+firmware; re-flash it from the 0.0.47 files as in step 1, after the integration is back on 0.0.47.
 
 #### Moving a board to 8 MB
 
@@ -1460,6 +1581,23 @@ CI runs the suite on Python 3.12 and 3.13, plus `ruff`, `mypy`, `hassfest` and H
 It also runs `esphome config` on the three rack nodes, and compiles each of them with
 `esphome compile`. The build fails if an image takes more than 80% of its 3.75 MB OTA slot or
 static RAM goes above 75% (`tests/firmware_size.py`); the numbers appear in each run's summary.
+
+### Testing inside Home Assistant
+
+`tests/` runs against stubs of Home Assistant and finishes in minutes. `tests_ha/` runs the
+integration inside Home Assistant itself (pytest-homeassistant-custom-component): real setup and
+reload, registries, Repairs, storage, timers, the HTTP API, diagnostics and the paint blueprint as
+an automation, with the ESPHome boards stood in for by the reference board model. It has its own
+requirements and configuration, and CI runs it on the oldest Home Assistant the integration
+declares (2024.11), on 2026.2 and on the newest the plugin supports (2026.10):
+
+```bash
+pip install -r requirements_ha_test.txt      # or requirements_ha_test_min.txt / _latest.txt
+python -m pytest -c tests_ha/pytest.ini tests_ha
+```
+
+The scenarios and their results are in [docs/validation-0.0.48.md](docs/validation-0.0.48.md); the
+checks that need the real boards are in [docs/bench-test-0.0.48.md](docs/bench-test-0.0.48.md).
 
 ### Testing a real board
 

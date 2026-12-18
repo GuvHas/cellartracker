@@ -146,3 +146,42 @@ timeouts read the shifted clock.
 **Still not covered:** physical boards, the real ESPHome API transport,
 HACS's update path and the Device Builder. Those need the bench test after
 release preparation is approved.
+
+## Follow-up: review of 18d26a5 and compatibility
+
+Gustav approved this stage on 2026-12-18 with four non-blocking test
+improvements and a compatibility question. All four are done; two of them,
+and the compatibility runs, found something.
+
+| Finding | Done |
+|---|---|
+| P3-1 populated 0.0.47 lighting store | Rack 1 65 % / 80 % Colours, Rack 2 25 % / 40 % Ambient: every level ever sent carries them (none at defaults), the first pictures are in each rack's style, the number entities and the dashboard API show them, and all of it survives a reload |
+| P3-2 tick counts | After three reloads, 10 s: the active link 10 ticks, the three it replaced 0, no ESPHome calls |
+| P3-3 idle writes measured directly | `Entity.async_write_ha_state` counted for every CellarTracker entity: zero in the idle hour. **Found:** a CellarTracker poll with an unchanged inventory wrote *LED racks estimated current* again (a coordinator entity). Fixed (f8c40da): it writes only when what it shows changes. The inventory sensors still write on a poll, as every coordinator entity does; the poll is every 6 h by default |
+| P3-4 `board_missing` exclusion | Removed. It was a precaution, not a failure: the upgrade passes without it, and now also checks for `board_missing` and `board_unplaced` after each flash and that the directory ends with the three original identities, all reporting |
+
+**Minimum Home Assistant version.** `hacs.json` and the blueprints declare
+2024.11.0. The whole real-HA suite (26 tests) now runs in CI on three
+releases: **2024.11.2** (Python 3.12, the nearest release the test plugin was
+built for), **2026.2.3** and **2026.10.4** (Python 3.14, the newest the plugin
+supports). All pass on all three. Recommendation: keep 2024.11.0; nothing in
+0.0.48 needs newer, and the minimum is now tested rather than assumed.
+
+**Found on 2026.10.4:** from 2026 a device belongs to one config entry, so a
+`device_info` naming the board's MAC no longer finds the ESPHome device. The
+platform created a CellarTracker device per board instead
+(`sensor.cellartracker_delivery`, `_2`, `_3`). Fixed (49ece0d): where Home
+Assistant supports it (2026.2 has it), the sensor is attached through
+`entity.device_entry`, which Home Assistant now documents for this; 2024.11
+keeps the MAC connection, which still finds the device there.
+
+Harness-only changes for the older and newer plugin: the diagnostics download
+is fetched from the endpoint directly; the older plugin lacks mashumaro's
+`HAFakeDatetime` alias; packages released after 2024.11 that break it are
+pinned (`requirements_ha_test_min.txt`); the restart test's second instance may
+leave the entity registry's daily cleanup timer (reported, not failed); the
+reboot test accepts the recheck probe of the old boot that 2026.10's report
+order produces (protocol 5.1, rule 5).
+
+With the version at 0.0.48, older boards in the upgrade scenarios now raise
+`firmware_outdated` (re-flash), as intended; scenario 15 expects exactly those.
