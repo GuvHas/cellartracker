@@ -7,11 +7,13 @@ import re
 
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity import Entity
 from pytest_homeassistant_custom_component.components.diagnostics import (
     get_diagnostics_for_config_entry,
 )
 
 from conftest import add_board, issues, link, setup_cellar
+from custom_components.cellar_tracker.const import DOMAIN
 
 ALL = ("1a", "1b", "r2")
 
@@ -24,7 +26,7 @@ async def owned(hass, advance):
     return boards, entry
 
 
-async def test_20_healthy_boards_idle_for_an_hour(hass, advance):
+async def test_20_healthy_boards_idle_for_an_hour(hass, advance, monkeypatch):
     boards, entry = await owned(hass, advance)
     ours = {
         e.entity_id
@@ -38,11 +40,38 @@ async def test_20_healthy_boards_idle_for_an_hour(hass, advance):
         EVENT_STATE_CHANGED,
         lambda e: written.append(e.data["entity_id"]) if e.data["entity_id"] in ours else None,
     )
+    # Every write, not only those that change a state: Home Assistant fires
+    # no state_changed for a write of the same state, but still does the work.
+    writes: list[str] = []
+    original = Entity.async_write_ha_state
+
+    def counting(self: Entity) -> None:
+        if self.platform is not None and self.platform.platform_name == DOMAIN:
+            writes.append(self.entity_id)
+        original(self)
+
+    monkeypatch.setattr(Entity, "async_write_ha_state", counting)
     calls = {s: len(b.calls) for s, b in boards.items()}
     await advance(3600)
-    assert written == [], "no state written while nothing changes"
+    assert written == [], "no state changed while nothing changes"
+    assert writes == [], "no entity of the integration written at all"
     assert {s: len(b.calls) for s, b in boards.items()} == calls, "nothing sent"
     assert issues(hass) == []
+    # A CellarTracker poll (every 6 h by default) with the same inventory:
+    # the board side writes nothing for it.
+    await entry.runtime_data.async_refresh()
+    await advance(5)
+    assert not [w for w in writes if w.endswith(("_delivery", "_estimated_current"))]
+    # The counter does see writes: a real change is written.
+    writes.clear()
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": "number.cellartracker_rack_2_brightness", "value": 40},
+        blocking=True,
+    )
+    await advance(5)
+    assert "sensor.cellartracker_led_racks_estimated_current" in writes
 
 
 async def test_21_lighting_api_as_a_non_admin_user(

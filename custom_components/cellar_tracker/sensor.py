@@ -588,12 +588,32 @@ class RackCurrentSensor(CoordinatorEntity[WineCellarData], SensorEntity):
         self.entity_description = DESCRIPTIONS_BY_KEY["rack_current"]
         self._attr_unique_id = f"{entry_id}_rack_current"
         self._attr_device_info = device_info
+        self._shown: tuple[Any, ...] | None = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        # What Home Assistant writes once this returns.
+        self._shown = self._view()
         self.async_on_remove(
-            async_dispatcher_connect(self.hass, SIGNAL_RACK_LIGHTS, self.async_write_ha_state)
+            async_dispatcher_connect(self.hass, SIGNAL_RACK_LIGHTS, self._write_if_changed)
         )
+
+    def _view(self) -> tuple[Any, ...]:
+        return (self.available, self.native_value, repr(self.extra_state_attributes))
+
+    @callback
+    def _write_if_changed(self) -> None:
+        """Written only when what it shows changed: a CellarTracker poll or a
+        rack event that leaves the estimate as it was writes nothing (review
+        of the 0.0.48 validation, P3-3)."""
+        view = self._view()
+        if view != self._shown:
+            self._shown = view
+            self.async_write_ha_state()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._write_if_changed()
 
     @property
     def native_value(self) -> float | None:
