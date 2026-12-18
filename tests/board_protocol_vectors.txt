@@ -1,0 +1,1068 @@
+# Board protocol scenarios (0.0.48): docs/board-protocol.md, section "Shared scenarios".
+# The integration's reference model (tests/test_board_protocol.py) and the
+# boards' C++ (tests/cpp) must both reproduce every line exactly.
+#
+# Tab-separated. "scenario <name>" starts a fresh scenario; "board <Location>
+# <first.rows.rack_rows.cols> <boot hex> <ambient r.g.b> <default locate r.g.b>
+# <strand_max_current_ma.din_column>"
+# boots a board, which publishes its first report (s0).
+#   open   <boot> <nonce>   a new session (5.5); scenarios open one after boot
+#   paint  <boot> <session> <pseq> <lseq> <grid> <replace 0|1> <level> <locate> <r> <g> <b>
+#   locate <boot> <session> <pseq> <lseq> <grid> <bin> <r> <g> <b> <seconds> <level> <locate> <r> <g> <b>
+#   levels <boot> <session> <lseq> <level> <locate> <r> <g> <b>
+#   manual <boot> <session> <pseq> <0|1>
+#   probe  <boot> <nonce>
+#   legacy <action> <arguments as the action takes them>
+#   tick <seconds>          time passes (a locator's hold may run out)
+#   reboot <boot hex>       a new boot session
+#   verdict <v>             the last command was applied|idempotent|ignored|refused
+#   expect <report>         the newest Display state line
+#   reports <n>             reports published this boot so far
+# The expect lines were produced by the reference model and checked by hand.
+
+scenario	boot report
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s0|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e0.0|h750.7
+reports	1
+
+scenario	independent channels
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+paint	8fa21c04	1	5	5	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c5.5|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+paint	8fa21c04	1	6	4	.................................................	1	100	100	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c6.5|pb2b545ad|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+paint	8fa21c04	1	4	6	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	100	100	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+paint	8fa21c04	1	5	5	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+paint	8fa21c04	1	6	5	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+paint	8fa21c04	1	6	6	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c6.6|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+paint	8fa21c04	1	7	7	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c7.7|p54b0ef49|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+reports	9
+
+scenario	late brightness
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+levels	8fa21c04	1	10	25	100	255	140	40
+paint	8fa21c04	1	7	10	.................................................	1	25	100	255	140	40
+levels	8fa21c04	1	9	100	100	255	140	40
+verdict	ignored
+levels	8fa21c04	1	8	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c7.10|pb2b545ad|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+
+scenario	levels keep the locator
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	120	50	70	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|pf8f5fec3|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+tick	30
+levels	8fa21c04	1	2	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c1.2|pf8f5fec3|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+levels	8fa21c04	1	2	100	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.2|pf8f5fec3|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+tick	89
+reports	5
+tick	1
+reports	6
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c1.2|p54b0ef49|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+
+scenario	retry after the board took it
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+locate	8fa21c04	1	4	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	c5	255	255	255	120	50	70	255	140	40
+tick	5
+locate	8fa21c04	1	4	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	c5	255	255	255	115	50	70	255	140	40
+verdict	idempotent
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c4.1|pc70f863c|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+tick	114
+reports	4
+tick	1
+reports	5
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c4.1|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+
+scenario	retry of a lost locate
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+locate	8fa21c04	1	4	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	255	255	255	115	50	70	255	140	40
+verdict	applied
+tick	114
+reports	3
+tick	1
+reports	4
+
+scenario	same number, other content
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+paint	8fa21c04	1	4	4	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+paint	8fa21c04	1	4	4	.................................................	1	100	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c4.4|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+
+scenario	boot sessions
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+paint	0badf00d	1	2	2	.................................................	1	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c1.1|p54b0ef49|l50.70.255.140.40|m0|x0.1|q0|e1.7001|h750.7
+reboot	0badf00d
+open	0badf00d	7002
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7002|h750.7
+paint	8fa21c04	1	3	3	.................................................	1	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0|e1.7002|h750.7
+paint	0badf00d	1	1	1	.................................................	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s3|c1.1|pb2b545ad|l50.70.255.140.40|m0|x0.1|q0|e1.7002|h750.7
+
+scenario	bad commands
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+paint	8fa21c04	1	2	2	XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPAN	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	0	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	2147483648	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	refused
+levels	8fa21c04	1	2	0	100	255	140	40
+verdict	refused
+levels	8fa21c04	1	2	50	50	0	0	0
+verdict	refused
+locate	8fa21c04	1	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	H1	0	0	0	5	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C8	0	0	0	5	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	-1	50	70	255	140	40
+verdict	refused
+manual	8fa21c04	1	0	1
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s12|c1.1|p54b0ef49|l50.70.255.140.40|m0|x0.10|q0|e1.7001|h750.7
+paint	8fa21c04	1	2	2	.................................................	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s13|c2.2|pb2b545ad|l50.70.255.140.40|m0|x0.10|q0|e1.7001|h750.7
+
+scenario	manual control
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A1	0	0	0	0	50	70	255	140	40
+manual	8fa21c04	1	2	1
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c2.1|pf529bec3|l50.70.255.140.40|m1|x0.0|q0|e1.7001|h750.7
+paint	8fa21c04	1	3	2	.................................................	0	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c3.2|p81b59fdb|l25.100.255.140.40|m1|x0.0|q0|e1.7001|h750.7
+manual	8fa21c04	1	2	0
+verdict	ignored
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c3.2|p81b59fdb|l25.100.255.140.40|m1|x0.0|q0|e1.7001|h750.7
+manual	8fa21c04	1	4	0
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c4.2|p81b59fdb|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+manual	8fa21c04	1	5	1
+paint	8fa21c04	1	6	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c6.2|p54b0ef49|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+manual	8fa21c04	1	7	1
+locate	8fa21c04	1	8	2	.................................................	G7	0	0	9	0	25	100	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s10|c8.2|pef1d2617|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+
+scenario	legacy actions
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+legacy	replace_rack	.................................................
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c1.1|pb2b545ad|l50.70.255.140.40|m0|x1.0|q0|e1.7001|h750.7
+legacy	light_bin	A1	0	0	0	5
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.1|p402d9618|l50.70.255.140.40|m0|x2.0|q0|e1.7001|h750.7
+legacy	set_levels	100	100	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c1.1|p402d9618|l100.100.255.140.40|m0|x3.0|q0|e1.7001|h750.7
+legacy	set_manual_control	1
+legacy	light_rack	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c1.1|pb14098e7|l100.100.255.140.40|m1|x5.0|q0|e1.7001|h750.7
+legacy	clear_all
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c1.1|pb2b545ad|l100.100.255.140.40|m0|x6.0|q0|e1.7001|h750.7
+legacy	replace_rack	short
+verdict	refused
+reports	9
+paint	8fa21c04	1	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s9|c2.2|p54b0ef49|l50.70.255.140.40|m0|x6.0|q0|e1.7001|h750.7
+
+scenario	legacy row on a board sent nothing
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+legacy	light_row	B	R
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c0.0|pe11641d9|l100.100.255.140.40|m0|x1.0|q0|e1.7001|h750.7
+legacy	light_rack_levels	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	25	100	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|p54b0ef49|l25.100.255.140.40|m0|x2.0|q0|e1.7001|h750.7
+legacy	replace_rack_levels	.................................................	50	70	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c0.0|pb2b545ad|l50.70.255.140.40|m0|x3.0|q0|e1.7001|h750.7
+
+scenario	probe
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+locate	8fa21c04	1	3	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	60	50	70	255	140	40
+tick	10
+probe	8fa21c04	123456
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c3.2|p16fb9fef|l50.70.255.140.40|m0|x0.0|q123456|e1.7001|h750.7
+probe	8fa21c04	123456
+verdict	idempotent
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c3.2|p16fb9fef|l50.70.255.140.40|m0|x0.0|q123456|e1.7001|h750.7
+probe	0badf00d	777
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c3.2|p16fb9fef|l50.70.255.140.40|m0|x0.1|q123456|e1.7001|h750.7
+probe	8fa21c04	0
+verdict	refused
+probe	8fa21c04	2147483648
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c3.2|p16fb9fef|l50.70.255.140.40|m0|x0.3|q123456|e1.7001|h750.7
+tick	49
+reports	8
+tick	1
+reports	9
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c3.2|p54b0ef49|l50.70.255.140.40|m0|x0.3|q123456|e1.7001|h750.7
+
+scenario	probe after a reboot
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+probe	8fa21c04	5
+reboot	0badf00d
+open	0badf00d	7002
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7002|h750.7
+probe	8fa21c04	6
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0|e1.7002|h750.7
+probe	0badf00d	7
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b0badf00d|s3|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q7|e1.7002|h750.7
+
+scenario	locator across later commands
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	B2	0	0	0	60	50	70	255	140	40
+tick	10
+paint	8fa21c04	1	2	1	.................................................	0	50	70	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c2.1|pb9004150|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+levels	8fa21c04	1	2	100	100	255	140	40
+tick	10
+manual	8fa21c04	1	3	1
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c3.2|pb9004150|l100.100.255.140.40|m1|x0.0|q0|e1.7001|h750.7
+tick	39
+reports	6
+tick	1
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c3.2|pb2b545ad|l100.100.255.140.40|m1|x0.0|q0|e1.7001|h750.7
+
+scenario	boot report (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+reports	2
+
+scenario	independent channels (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	5	5	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s2|c5.5|pdbe72400|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	6	4	......................................................................................................................................................................................	1	100	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c6.5|p390d6961|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	4	6	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	100	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	5	5	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	6	5	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s6|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	6	6	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s7|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	7	7	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s8|c7.7|pdbe72400|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+reports	9
+
+scenario	late brightness (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+levels	8fa21c04	1	10	25	100	255	140	40
+paint	8fa21c04	1	7	10	......................................................................................................................................................................................	1	25	100	255	140	40
+levels	8fa21c04	1	9	100	100	255	140	40
+verdict	ignored
+levels	8fa21c04	1	8	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c7.10|p390d6961|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	levels keep the locator (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	0	0	0	120	50	70	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s2|c1.1|p6d4095a8|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+tick	30
+levels	8fa21c04	1	2	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c1.2|p6d4095a8|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+levels	8fa21c04	1	2	100	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c1.2|p6d4095a8|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+tick	89
+reports	5
+tick	1
+reports	6
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c1.2|pdbe72400|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	retry after the board took it (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	c5	255	255	255	120	50	70	255	140	40
+tick	5
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	c5	255	255	255	115	50	70	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c4.1|p9b661935|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+tick	114
+reports	4
+tick	1
+reports	5
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c4.1|pdbe72400|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	retry of a lost locate (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	255	255	255	115	50	70	255	140	40
+verdict	applied
+tick	114
+reports	3
+tick	1
+reports	4
+
+scenario	same number, other content (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	4	4	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+paint	8fa21c04	1	4	4	......................................................................................................................................................................................	1	100	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c4.4|pdbe72400|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	boot sessions (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+paint	0badf00d	1	2	2	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c1.1|pdbe72400|l50.70.255.140.40|m0|x0.1|q0|e1.7001|h1300.1
+reboot	0badf00d
+open	0badf00d	7002
+expect	v1|Rack 1|0.7.14.13|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7002|h1300.1
+paint	8fa21c04	1	3	3	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 1|0.7.14.13|b0badf00d|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0|e1.7002|h1300.1
+paint	0badf00d	1	1	1	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b0badf00d|s3|c1.1|p390d6961|l50.70.255.140.40|m0|x0.1|q0|e1.7002|h1300.1
+
+scenario	bad commands (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+paint	8fa21c04	1	2	2	XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.P	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	0	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	2147483648	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+verdict	refused
+levels	8fa21c04	1	2	0	100	255	140	40
+verdict	refused
+levels	8fa21c04	1	2	50	50	0	0	0
+verdict	refused
+locate	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	O1	0	0	0	5	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C14	0	0	0	5	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	0	0	0	-1	50	70	255	140	40
+verdict	refused
+manual	8fa21c04	1	0	1
+verdict	refused
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s12|c1.1|pdbe72400|l50.70.255.140.40|m0|x0.10|q0|e1.7001|h1300.1
+paint	8fa21c04	1	2	2	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s13|c2.2|p390d6961|l50.70.255.140.40|m0|x0.10|q0|e1.7001|h1300.1
+
+scenario	manual control (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1	0	0	0	0	50	70	255	140	40
+manual	8fa21c04	1	2	1
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c2.1|p609cd5a8|l50.70.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	3	2	......................................................................................................................................................................................	0	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c3.2|pe089dd86|l25.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	2	0
+verdict	ignored
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c3.2|pe089dd86|l25.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	4	0
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s6|c4.2|pe089dd86|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	5	1
+paint	8fa21c04	1	6	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s8|c6.2|pdbe72400|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	7	1
+locate	8fa21c04	1	8	2	......................................................................................................................................................................................	N13	0	0	9	0	25	100	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s10|c8.2|p5d9693d6|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	legacy actions (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+legacy	replace_rack	......................................................................................................................................................................................
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c1.1|p390d6961|l50.70.255.140.40|m0|x1.0|q0|e1.7001|h1300.1
+legacy	light_bin	A1	0	0	0	5
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c1.1|p95166d6c|l50.70.255.140.40|m0|x2.0|q0|e1.7001|h1300.1
+legacy	set_levels	100	100	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c1.1|p95166d6c|l100.100.255.140.40|m0|x3.0|q0|e1.7001|h1300.1
+legacy	set_manual_control	1
+legacy	light_rack	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s7|c1.1|p90077769|l100.100.255.140.40|m1|x5.0|q0|e1.7001|h1300.1
+legacy	clear_all
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s8|c1.1|p390d6961|l100.100.255.140.40|m0|x6.0|q0|e1.7001|h1300.1
+legacy	replace_rack	short
+verdict	refused
+reports	9
+paint	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s9|c2.2|pdbe72400|l50.70.255.140.40|m0|x6.0|q0|e1.7001|h1300.1
+
+scenario	legacy row on a board sent nothing (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+legacy	light_row	B	R
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s2|c0.0|pb73a910f|l100.100.255.140.40|m0|x1.0|q0|e1.7001|h1300.1
+legacy	light_rack_levels	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	25	100	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c0.0|pdbe72400|l25.100.255.140.40|m0|x2.0|q0|e1.7001|h1300.1
+legacy	replace_rack_levels	......................................................................................................................................................................................	50	70	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c0.0|p390d6961|l50.70.255.140.40|m0|x3.0|q0|e1.7001|h1300.1
+
+scenario	probe (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	3	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	0	0	0	60	50	70	255	140	40
+tick	10
+probe	8fa21c04	123456
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c3.2|p834ef484|l50.70.255.140.40|m0|x0.0|q123456|e1.7001|h1300.1
+probe	8fa21c04	123456
+verdict	idempotent
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c3.2|p834ef484|l50.70.255.140.40|m0|x0.0|q123456|e1.7001|h1300.1
+probe	0badf00d	777
+verdict	refused
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c3.2|p834ef484|l50.70.255.140.40|m0|x0.1|q123456|e1.7001|h1300.1
+probe	8fa21c04	0
+verdict	refused
+probe	8fa21c04	2147483648
+verdict	refused
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s7|c3.2|p834ef484|l50.70.255.140.40|m0|x0.3|q123456|e1.7001|h1300.1
+tick	49
+reports	8
+tick	1
+reports	9
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s8|c3.2|pdbe72400|l50.70.255.140.40|m0|x0.3|q123456|e1.7001|h1300.1
+
+scenario	probe after a reboot (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+probe	8fa21c04	5
+reboot	0badf00d
+open	0badf00d	7002
+expect	v1|Rack 1|0.7.14.13|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7002|h1300.1
+probe	8fa21c04	6
+verdict	refused
+expect	v1|Rack 1|0.7.14.13|b0badf00d|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0|e1.7002|h1300.1
+probe	0badf00d	7
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b0badf00d|s3|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q7|e1.7002|h1300.1
+
+scenario	locator across later commands (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	B2	0	0	0	60	50	70	255	140	40
+tick	10
+paint	8fa21c04	1	2	1	......................................................................................................................................................................................	0	50	70	255	140	40
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c2.1|pd83c030d|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+levels	8fa21c04	1	2	100	100	255	140	40
+tick	10
+manual	8fa21c04	1	3	1
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c3.2|pd83c030d|l100.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+tick	39
+reports	6
+tick	1
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s6|c3.2|p390d6961|l100.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+
+scenario	boot report (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+reports	2
+
+scenario	independent channels (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	5	5	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s2|c5.5|pdbe72400|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	6	4	......................................................................................................................................................................................	1	100	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c6.5|p390d6961|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	4	6	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	100	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	5	5	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	6	5	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s6|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	6	6	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s7|c6.6|p390d6961|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	7	7	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s8|c7.7|pdbe72400|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+reports	9
+
+scenario	late brightness (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+levels	8fa21c04	1	10	25	100	255	140	40
+paint	8fa21c04	1	7	10	......................................................................................................................................................................................	1	25	100	255	140	40
+levels	8fa21c04	1	9	100	100	255	140	40
+verdict	ignored
+levels	8fa21c04	1	8	25	100	255	140	40
+verdict	ignored
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c7.10|p390d6961|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	levels keep the locator (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	0	0	0	120	50	70	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s2|c1.1|p6d4095a8|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+tick	30
+levels	8fa21c04	1	2	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c1.2|p6d4095a8|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+levels	8fa21c04	1	2	100	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c1.2|p6d4095a8|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+tick	89
+reports	5
+tick	1
+reports	6
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c1.2|pdbe72400|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	retry after the board took it (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	c5	255	255	255	120	50	70	255	140	40
+tick	5
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	c5	255	255	255	115	50	70	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c4.1|p9b661935|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+tick	114
+reports	4
+tick	1
+reports	5
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c4.1|pdbe72400|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	retry of a lost locate (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	255	255	255	115	50	70	255	140	40
+verdict	applied
+tick	114
+reports	3
+tick	1
+reports	4
+
+scenario	same number, other content (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	4	4	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+paint	8fa21c04	1	4	4	......................................................................................................................................................................................	1	100	100	255	140	40
+verdict	idempotent
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c4.4|pdbe72400|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	boot sessions (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+paint	0badf00d	1	2	2	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c1.1|pdbe72400|l50.70.255.140.40|m0|x0.1|q0|e1.7001|h1300.1
+reboot	0badf00d
+open	0badf00d	7002
+expect	v1|Rack 1|7.7.14.13|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7002|h1300.1
+paint	8fa21c04	1	3	3	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 1|7.7.14.13|b0badf00d|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0|e1.7002|h1300.1
+paint	0badf00d	1	1	1	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b0badf00d|s3|c1.1|p390d6961|l50.70.255.140.40|m0|x0.1|q0|e1.7002|h1300.1
+
+scenario	bad commands (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+paint	8fa21c04	1	2	2	XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.P	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	0	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	1	2147483648	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+verdict	refused
+levels	8fa21c04	1	2	0	100	255	140	40
+verdict	refused
+levels	8fa21c04	1	2	50	50	0	0	0
+verdict	refused
+locate	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	O1	0	0	0	5	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C14	0	0	0	5	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	0	0	0	-1	50	70	255	140	40
+verdict	refused
+manual	8fa21c04	1	0	1
+verdict	refused
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s12|c1.1|pdbe72400|l50.70.255.140.40|m0|x0.10|q0|e1.7001|h1300.1
+paint	8fa21c04	1	2	2	......................................................................................................................................................................................	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s13|c2.2|p390d6961|l50.70.255.140.40|m0|x0.10|q0|e1.7001|h1300.1
+
+scenario	manual control (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1	0	0	0	0	50	70	255	140	40
+manual	8fa21c04	1	2	1
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c2.1|p609cd5a8|l50.70.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+paint	8fa21c04	1	3	2	......................................................................................................................................................................................	0	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c3.2|pe089dd86|l25.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	2	0
+verdict	ignored
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c3.2|pe089dd86|l25.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	4	0
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s6|c4.2|pe089dd86|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	5	1
+paint	8fa21c04	1	6	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	25	100	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s8|c6.2|pdbe72400|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+manual	8fa21c04	1	7	1
+locate	8fa21c04	1	8	2	......................................................................................................................................................................................	N13	0	0	9	0	25	100	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s10|c8.2|p5d9693d6|l25.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	legacy actions (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+paint	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+legacy	replace_rack	......................................................................................................................................................................................
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c1.1|p390d6961|l50.70.255.140.40|m0|x1.0|q0|e1.7001|h1300.1
+legacy	light_bin	A1	0	0	0	5
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c1.1|p95166d6c|l50.70.255.140.40|m0|x2.0|q0|e1.7001|h1300.1
+legacy	set_levels	100	100	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c1.1|p95166d6c|l100.100.255.140.40|m0|x3.0|q0|e1.7001|h1300.1
+legacy	set_manual_control	1
+legacy	light_rack	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s7|c1.1|p90077769|l100.100.255.140.40|m1|x5.0|q0|e1.7001|h1300.1
+legacy	clear_all
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s8|c1.1|p390d6961|l100.100.255.140.40|m0|x6.0|q0|e1.7001|h1300.1
+legacy	replace_rack	short
+verdict	refused
+reports	9
+paint	8fa21c04	1	2	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s9|c2.2|pdbe72400|l50.70.255.140.40|m0|x6.0|q0|e1.7001|h1300.1
+
+scenario	legacy row on a board sent nothing (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+legacy	light_row	B	R
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s2|c0.0|pb73a910f|l100.100.255.140.40|m0|x1.0|q0|e1.7001|h1300.1
+legacy	light_rack_levels	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	25	100	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c0.0|pdbe72400|l25.100.255.140.40|m0|x2.0|q0|e1.7001|h1300.1
+legacy	replace_rack_levels	......................................................................................................................................................................................	50	70	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c0.0|p390d6961|l50.70.255.140.40|m0|x3.0|q0|e1.7001|h1300.1
+
+scenario	probe (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	3	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	C5	0	0	0	60	50	70	255	140	40
+tick	10
+probe	8fa21c04	123456
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c3.2|p834ef484|l50.70.255.140.40|m0|x0.0|q123456|e1.7001|h1300.1
+probe	8fa21c04	123456
+verdict	idempotent
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c3.2|p834ef484|l50.70.255.140.40|m0|x0.0|q123456|e1.7001|h1300.1
+probe	0badf00d	777
+verdict	refused
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c3.2|p834ef484|l50.70.255.140.40|m0|x0.1|q123456|e1.7001|h1300.1
+probe	8fa21c04	0
+verdict	refused
+probe	8fa21c04	2147483648
+verdict	refused
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s7|c3.2|p834ef484|l50.70.255.140.40|m0|x0.3|q123456|e1.7001|h1300.1
+tick	49
+reports	8
+tick	1
+reports	9
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s8|c3.2|pdbe72400|l50.70.255.140.40|m0|x0.3|q123456|e1.7001|h1300.1
+
+scenario	probe after a reboot (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+probe	8fa21c04	5
+reboot	0badf00d
+open	0badf00d	7002
+expect	v1|Rack 1|7.7.14.13|b0badf00d|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7002|h1300.1
+probe	8fa21c04	6
+verdict	refused
+expect	v1|Rack 1|7.7.14.13|b0badf00d|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0|e1.7002|h1300.1
+probe	0badf00d	7
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b0badf00d|s3|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q7|e1.7002|h1300.1
+
+scenario	locator across later commands (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	B2	0	0	0	60	50	70	255	140	40
+tick	10
+paint	8fa21c04	1	2	1	......................................................................................................................................................................................	0	50	70	255	140	40
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c2.1|pd83c030d|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+levels	8fa21c04	1	2	100	100	255	140	40
+tick	10
+manual	8fa21c04	1	3	1
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c3.2|pd83c030d|l100.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+tick	39
+reports	6
+tick	1
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s6|c3.2|p390d6961|l100.100.255.140.40|m1|x0.0|q0|e1.7001|h1300.1
+
+scenario	bin ids (rack 2)
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	a1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|pf529bec3|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	2	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A01	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c2.1|p6c20ef79|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	3	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A-1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c3.1|p1b27dfef|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	4	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A_1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c4.1|p85434a4c|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	5	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	 A 1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s6|c5.1|pf2447ada|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	6	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	  b-0-2_	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s7|c6.1|p53f8f5eb|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	7	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	c 0 0 5	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c7.1|p11965bf6|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	8	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	G7	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s9|c8.1|pfd9ebb71|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h750.7
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1A	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A0	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A000	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A1000	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A1x	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A+1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A.1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	AA1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	A²	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	Å1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	-A1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW		0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	H7	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	G8	0	0	0	0	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s24|c8.1|pfd9ebb71|l50.70.255.140.40|m0|x0.15|q0|e1.7001|h750.7
+
+scenario	bin ids (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	a1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s2|c1.1|p609cd5a8|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	2	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A01	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s3|c2.1|pf9958412|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	3	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A-1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s4|c3.1|p8e92b484|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A_1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s5|c4.1|p10f62127|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	5	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	 A 1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s6|c5.1|p67f111b1|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	6	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	  b-0-2_	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s7|c6.1|pc64d9e80|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	7	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	c 0 0 5	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s8|c7.1|p8423309d|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	8	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	N13	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s9|c8.1|pa528a416|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1A	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A0	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A000	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1000	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1x	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A+1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A.1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	AA1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A²	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	Å1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	-A1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR		0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	O13	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	N14	0	0	0	0	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s24|c8.1|pa528a416|l50.70.255.140.40|m0|x0.15|q0|e1.7001|h1300.1
+
+scenario	bin ids (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	a1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s2|c1.1|p609cd5a8|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	2	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A01	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s3|c2.1|pf9958412|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	3	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A-1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s4|c3.1|p8e92b484|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	4	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A_1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s5|c4.1|p10f62127|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	5	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	 A 1	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s6|c5.1|p67f111b1|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	6	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	  b-0-2_	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s7|c6.1|pc64d9e80|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	7	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	c 0 0 5	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s8|c7.1|p8423309d|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	8	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	N13	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s9|c8.1|pa528a416|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1A	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A0	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A000	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1000	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1x	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A+1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A.1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	AA1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A²	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	Å1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	-A1	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR		0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	O13	0	0	0	0	50	70	255	140	40
+verdict	refused
+locate	8fa21c04	1	99	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	N14	0	0	0	0	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s24|c8.1|pa528a416|l50.70.255.140.40|m0|x0.15|q0|e1.7001|h1300.1
+
+scenario	locator on the other half (rack 1A)
+board	Rack 1	0.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	H1	0	0	0	30	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|0.7.14.13|b8fa21c04|s2|c1.1|pbde7db76|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	locator on the other half (rack 1B)
+board	Rack 1	7.7.14.13	8fa21c04	255.140.40	150.120.0	1300.1
+open	8fa21c04	7001
+locate	8fa21c04	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	G13	0	0	0	30	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 1|7.7.14.13|b8fa21c04|s2|c1.1|pbd42986f|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+scenario	rack 1 lower half
+board	Rack 1	7.7.14.13	deadbeef	255.140.40	150.120.0	1300.1
+open	deadbeef	7001
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+paint	deadbeef	1	1	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	1	50	70	255	140	40
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s2|c1.1|pdbe72400|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	deadbeef	1	2	1	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	N13	0	0	0	30	50	70	255	140	40
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s3|c2.1|p45fd4d08|l50.70.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+locate	deadbeef	1	3	2	NWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PRNWUA.PR	A1	300	-1	40	0	100	100	255	140	40
+expect	v1|Rack 1|7.7.14.13|bdeadbeef|s4|c3.2|p9dcf12bc|l100.100.255.140.40|m0|x0.0|q0|e1.7001|h1300.1
+
+# --- Sessions (5.5): the board takes a sequenced command only in its current session.
+
+scenario	sessions: nothing is taken before the first open
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+paint	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s1|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.1|q0|e0.0|h750.7
+open	8fa21c04	0
+verdict	refused
+open	0badf00d	5
+verdict	refused
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.3|q0|e0.0|h750.7
+open	8fa21c04	5
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.3|q0|e1.5|h750.7
+paint	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c1.1|p54b0ef49|l50.70.255.140.40|m0|x0.3|q0|e1.5|h750.7
+
+scenario	sessions: an open starts both channels again and refuses the old session
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	11
+paint	8fa21c04	1	5	5	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+open	8fa21c04	12
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0|e2.12|h750.7
+paint	8fa21c04	1	6	6	.................................................	1	100	100	255	140	40
+verdict	refused
+paint	8fa21c04	2	1	1	.................................................	1	100	100	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c1.1|pb2b545ad|l100.100.255.140.40|m0|x0.1|q0|e2.12|h750.7
+
+scenario	sessions: every open is a new session, the same nonce included
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	11
+open	8fa21c04	11
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e2.11|h750.7
+paint	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	2	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	applied
+
+scenario	sessions: a late open from an earlier run never brings its session back
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	11
+paint	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+open	8fa21c04	22
+paint	8fa21c04	2	1	1	.................................................	1	100	100	255	140	40
+open	8fa21c04	11
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s5|c0.0|pb2b545ad|l100.100.255.140.40|m0|x0.0|q0|e3.11|h750.7
+paint	8fa21c04	1	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	2	2	2	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	50	70	255	140	40
+verdict	refused
+paint	8fa21c04	3	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	1	25	100	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s8|c1.1|p54b0ef49|l25.100.255.140.40|m0|x0.2|q0|e3.11|h750.7
+
+scenario	sessions: a locator keeps its hold and breathing across an open
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	11
+locate	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	120	50	70	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|pf8f5fec3|l50.70.255.140.40|m0|x0.0|q0|e1.11|h750.7
+tick	30
+open	8fa21c04	12
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|pf8f5fec3|l50.70.255.140.40|m0|x0.0|q0|e2.12|h750.7
+tick	89
+reports	4
+tick	1
+reports	5
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c0.0|p54b0ef49|l50.70.255.140.40|m0|x0.0|q0|e2.12|h750.7
+
+scenario	sessions: the same number in another session is another locator
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	11
+locate	8fa21c04	1	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	0	50	70	255	140	40
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s2|c1.1|pf8f5fec3|l50.70.255.140.40|m0|x0.0|q0|e1.11|h750.7
+open	8fa21c04	12
+locate	8fa21c04	2	1	1	RUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANWRUUPANW	C5	0	0	0	0	50	70	255	140	40
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.1|pfab3409a|l50.70.255.140.40|m0|x0.0|q0|e2.12|h750.7
+
+scenario	sessions: Manual control stays across an open
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+open	8fa21c04	11
+manual	8fa21c04	1	1	1
+open	8fa21c04	12
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|pb78ab558|l100.100.255.140.40|m1|x0.0|q0|e2.12|h750.7
+manual	8fa21c04	2	1	0
+verdict	applied
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s4|c1.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q0|e2.12|h750.7
+
+scenario	sessions: a probe needs no session and leaves it alone
+board	Rack 2	0.7.7.7	8fa21c04	255.140.40	150.120.0	750.7
+probe	8fa21c04	9
+verdict	applied
+open	8fa21c04	11
+probe	8fa21c04	10
+expect	v1|Rack 2|0.7.7.7|b8fa21c04|s3|c0.0|pb78ab558|l100.100.255.140.40|m0|x0.0|q10|e1.11|h750.7

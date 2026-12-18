@@ -112,3 +112,13 @@ set_rack_lighting:
           step: 1
           unit_of_measurement: "%"
           mode: slider
+
+forget_board:
+  fields:
+    board:
+      required: true
+      example: "mac:aa:bb:cc:dd:ee:ff"
+      selector:
+        text:
+
+accept_board_history:

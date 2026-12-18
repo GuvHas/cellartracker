@@ -28,6 +28,8 @@ import typing
 from datetime import UTC
 from datetime import datetime as _datetime
 
+import pytest
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "custom_components"))
 
@@ -50,12 +52,24 @@ class ConfigEntryNotReady(Exception):
     """Stub of homeassistant.exceptions.ConfigEntryNotReady."""
 
 
-class ServiceValidationError(Exception):
-    """Stub of homeassistant.exceptions.ServiceValidationError.
+class HomeAssistantError(Exception):
+    """Stub of homeassistant.exceptions.HomeAssistantError.
 
     Keeps the translation arguments so a test can check the error would render
     from strings.json rather than be a bare message.
     """
+
+    def __init__(
+        self, *args, translation_domain=None, translation_key=None, translation_placeholders=None
+    ):
+        super().__init__(*args)
+        self.translation_domain = translation_domain
+        self.translation_key = translation_key
+        self.translation_placeholders = translation_placeholders
+
+
+class ServiceValidationError(HomeAssistantError):
+    """Stub of homeassistant.exceptions.ServiceValidationError (a HomeAssistantError)."""
 
     def __init__(
         self, *args, translation_domain=None, translation_key=None, translation_placeholders=None
@@ -210,6 +224,7 @@ _module(
     CONF_USERNAME="username",
     CONF_SCAN_INTERVAL="scan_interval",
     PERCENTAGE="%",
+    EVENT_STATE_CHANGED="state_changed",
     EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
 )
 _module(
@@ -250,9 +265,21 @@ class _Event(typing.Generic[_DataT]):  # noqa: UP046
     """Stub of homeassistant.core.Event, generic over its data like upstream."""
 
 
+class CoreState(enum.Enum):
+    """Stub of homeassistant.core.CoreState."""
+
+    not_running = "NOT_RUNNING"
+    starting = "STARTING"
+    running = "RUNNING"
+    stopping = "STOPPING"
+    final_write = "FINAL_WRITE"
+    stopped = "STOPPED"
+
+
 _module(
     "homeassistant.core",
     HomeAssistant=object,
+    CoreState=CoreState,
     Event=_Event,
     callback=_callback,
     SupportsResponse=SupportsResponse,
@@ -263,6 +290,7 @@ _module(
     "homeassistant.exceptions",
     ConfigEntryAuthFailed=ConfigEntryAuthFailed,
     ConfigEntryNotReady=ConfigEntryNotReady,
+    HomeAssistantError=HomeAssistantError,
     ServiceValidationError=ServiceValidationError,
 )
 _module("homeassistant.helpers")
@@ -341,16 +369,28 @@ class FakeDeviceRegistry:
         model="cellartracker",
         sw_version=None,
         name_by_user=None,
+        connections=frozenset(),
+        disabled_by=None,
+        config_entries=frozenset(),
     ):
         self.devices[device_id] = types.SimpleNamespace(
             id=device_id,
+            config_entries=set(config_entries),
             name=name,
             name_by_user=name_by_user,
             manufacturer=manufacturer,
             model=model,
             sw_version=sw_version,
+            connections=set(connections),
+            disabled_by=disabled_by,
         )
         return self.devices[device_id]
+
+    def remove(self, device_id):
+        self.devices.pop(device_id, None)
+
+    def async_get(self, device_id):
+        return self.devices.get(device_id)
 
 
 def _device_registry(hass):
@@ -361,6 +401,7 @@ def _device_registry(hass):
 
 _module(
     "homeassistant.helpers.device_registry",
+    CONNECTION_NETWORK_MAC="mac",
     DeviceEntryType=DeviceEntryType,
     DeviceInfo=DeviceInfo,
     EVENT_DEVICE_REGISTRY_UPDATED="device_registry_updated",
@@ -502,12 +543,32 @@ _module("homeassistant.data_entry_flow", section=section)
 _module("homeassistant.helpers.typing", ConfigType=dict)
 
 
+def require_loop_job(target, what):
+    """Home Assistant runs a dispatcher target, bus listener, event filter
+    or timer action on the event loop only if it is a coroutine function or
+    marked @callback; any other plain function becomes an executor job (a
+    worker thread). The integration's own targets must never be that
+    (Gustav's re-review of 7d0895e, P1: checked against Core 2026.8.0)."""
+    import inspect as _inspect
+
+    func = getattr(target, "__func__", target)
+    module = getattr(func, "__module__", "") or ""
+    if not module.startswith("cellar_tracker"):
+        return
+    if _inspect.iscoroutinefunction(func) or getattr(func, "_hass_callback", False):
+        return
+    raise AssertionError(
+        f"{what} {func!r} would run in Home Assistant's executor: mark it @callback"
+    )
+
+
 def _async_call_later(hass, delay, action):
     """Stub of helpers.event.async_call_later.
 
     Nothing runs by itself: the call is recorded on ``hass.later`` as
     ``[delay, action, cancelled]``, and a test fires it when it wants to.
     """
+    require_loop_job(action, "timer action")
     timer = [delay, action, False]
     hass.later.append(timer)
 
@@ -522,6 +583,7 @@ _module("homeassistant.helpers.event", async_call_later=_async_call_later)
 
 def _async_dispatcher_connect(hass, signal, target):
     """Stub of helpers.dispatcher.async_dispatcher_connect, kept in hass.data."""
+    require_loop_job(target, "dispatcher target")
     targets = hass.data.setdefault("_dispatcher", {}).setdefault(signal, [])
     targets.append(target)
     return lambda: targets.remove(target)
@@ -540,16 +602,39 @@ _module(
 
 
 class FakeEntityRegistry:
-    """Stub of the entity registry: entity ids by (domain, platform, unique id)."""
+    """Stub of the entity registry: entity ids by (domain, platform, unique id),
+    and entries by entity id with the fields the board directory reads."""
 
     def __init__(self):
         self._ids = {}
+        self.entities = {}
 
     def add(self, domain, platform, unique_id, entity_id):
         self._ids[(domain, platform, unique_id)] = entity_id
 
     def async_get_entity_id(self, domain, platform, unique_id):
         return self._ids.get((domain, platform, unique_id))
+
+    def add_entry(self, entity_id, *, device_id, unique_id, platform="esphome", disabled_by=None):
+        domain = entity_id.split(".", 1)[0]
+        self.add(domain, platform, unique_id, entity_id)
+        self.entities[entity_id] = types.SimpleNamespace(
+            entity_id=entity_id,
+            domain=domain,
+            device_id=device_id,
+            unique_id=unique_id,
+            platform=platform,
+            disabled_by=disabled_by,
+        )
+        return self.entities[entity_id]
+
+
+def _async_entries_for_device(registry, device_id, include_disabled_entities=False):
+    return [
+        e
+        for e in registry.entities.values()
+        if e.device_id == device_id and (include_disabled_entities or e.disabled_by is None)
+    ]
 
 
 def _entity_registry(hass):
@@ -558,7 +643,12 @@ def _entity_registry(hass):
     return hass.entity_registry
 
 
-_module("homeassistant.helpers.entity_registry", async_get=_entity_registry)
+_module(
+    "homeassistant.helpers.entity_registry",
+    async_get=_entity_registry,
+    async_entries_for_device=_async_entries_for_device,
+    EVENT_ENTITY_REGISTRY_UPDATED="entity_registry_updated",
+)
 
 
 def _async_at_started(hass, at_start):
@@ -987,9 +1077,43 @@ class SetupHass:
         self.bus = FakeBus()
         # Timers async_call_later recorded (the power budget's settling).
         self.later = []
+        # What the state machine holds, entity id -> state string.
+        self.states = FakeStates()
+        # Coroutines handed to async_create_task, run by run_tasks().
+        self.tasks = []
 
     async def async_add_executor_job(self, func, *args):
         return func(*args)
+
+    def async_create_task(self, coro, *args, **kwargs):
+        self.tasks.append(coro)
+        _UNRUN.append(coro)
+
+    def run_tasks(self):
+        while self.tasks:
+            asyncio.run(self.tasks.pop(0))
+
+
+#: Coroutines SetupHass was handed; those a test never ran are closed after it.
+_UNRUN: list = []
+
+
+@pytest.fixture(autouse=True)
+def _close_unrun_tasks():
+    yield
+    while _UNRUN:
+        _UNRUN.pop().close()  # a coroutine that already ran: close() is a no-op
+
+
+class FakeStates:
+    """hass.states: get() answers an object with .state, or None."""
+
+    def __init__(self):
+        self.values = {}
+
+    def get(self, entity_id):
+        value = self.values.get(entity_id)
+        return None if value is None else types.SimpleNamespace(state=value)
 
 
 class _SetupEntries:
@@ -1030,7 +1154,9 @@ class FakeServices:
     def has_service(self, domain, service):
         return (domain, service) in self.registered
 
-    async def async_call(self, domain, service, data=None, *, return_response=False):
+    async def async_call(
+        self, domain, service, data=None, *, blocking=False, return_response=False
+    ):
         entry = self.registered[(domain, service)]
         validated = entry.schema(dict(data or {})) if entry.schema else dict(data or {})
         call = ServiceCall(self.hass, domain, service, validated, return_response=return_response)
@@ -1047,7 +1173,16 @@ class FakeBus:
     def async_fire(self, event_type, event_data=None, **kwargs):
         self.events.append((event_type, dict(event_data or {})))
 
-    def async_listen(self, event_type, listener):
+    def async_listen(self, event_type, listener, event_filter=None):
+        require_loop_job(listener, "event listener")
+        if event_filter is not None:
+            require_loop_job(event_filter, "event filter")
+            inner = listener
+
+            def listener(event, _inner=inner, _filter=event_filter):
+                if _filter(event.data):
+                    _inner(event)
+
         entry = (event_type, listener)
         self.listeners.append(entry)
 
@@ -1192,6 +1327,29 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
 
     Round-trips through JSON on save, as the real one does, so a test cannot
     pass by storing something Home Assistant would refuse to write.
+
+    Failure modes as Home Assistant 2026.8 and 2026.12 really behave
+    (helpers/storage.py, _async_handle_write_data and _async_load_data):
+
+    * ``hass.storage_write_fails`` - True, or a set of keys - makes a save
+      fail the way the real one does: the WriteError or SerializationError is
+      logged and swallowed, async_save returns normally and nothing is
+      written. ``hass.storage_write_failures`` counts those.
+    * ``hass.storage_corrupt`` - a set of keys - makes the next load of each
+      find invalid JSON: the file is moved aside to ``<key>.corrupt.<time>``, a persistent
+      ``homeassistant`` Repairs issue ``storage_corruption_<key>_<time>`` is
+      raised, and the load returns None.
+    * A stored ``{}`` loads as None.
+    * While ``hass.state`` is ``CoreState.stopping`` a save writes nothing: the
+      data waits in this Store instance for Home Assistant's final write, and
+      this instance's own async_load returns that pending data, not the file.
+      Another instance for the same key reads the file.
+    * ``hass.storage_on_save`` / ``hass.storage_on_load`` - a callable(key) -
+      run after each save / load, so a test can start the shutdown between
+      two writes or during a read.
+
+    ``storage_load_error`` / ``storage_save_error`` still raise, for errors
+    that do escape (an unsupported version on load, say).
     """
 
     def __init__(self, hass, version, key, *, private=False, atomic_writes=False, **kwargs):
@@ -1200,18 +1358,66 @@ class Store(typing.Generic[_StoreT]):  # noqa: UP046
         self.key = key
         self.private = private
         self.atomic_writes = atomic_writes
+        self._pending = None
+
+    def _fails(self, attribute):
+        value = getattr(self.hass, attribute, None)
+        return value is True or (isinstance(value, set | frozenset) and self.key in value)
 
     async def async_load(self):
+        await asyncio.sleep(0)  # a real load yields: concurrent callers interleave
         error = getattr(self.hass, "storage_load_error", None)
         if error is not None:
             raise error
-        stored = _storage_backend(self.hass).get(self.key)
-        return None if stored is None else _json.loads(_json.dumps(stored))
+        hook = getattr(self.hass, "storage_on_load", None)
+        if hook is not None:
+            hook(self.key)
+        if self._pending is not None:
+            return _json.loads(_json.dumps(self._pending))  # as HA: pending first
+        backend = _storage_backend(self.hass)
+        if self._fails("storage_corrupt") and self.key in backend:
+            # The file found corrupt is moved aside: a later write is clean.
+            corrupt = self.hass.storage_corrupt
+            if isinstance(corrupt, set):
+                corrupt.discard(self.key)
+            stamp = "2026-12-17T07:00:00+00:00"
+            backend[f"{self.key}.corrupt.{stamp}"] = backend.pop(self.key)
+            _async_create_issue(
+                self.hass,
+                "homeassistant",
+                f"storage_corruption_{self.key}_{stamp}",
+                is_persistent=True,
+                translation_key="storage_corruption",
+            )
+            return None
+        stored = backend.get(self.key)
+        if stored is None or stored == {}:
+            return None
+        return _json.loads(_json.dumps(stored))
 
     async def async_save(self, data):
+        await asyncio.sleep(0)  # a real save yields: concurrent callers interleave
         error = getattr(self.hass, "storage_save_error", None)
         if error is not None:
             raise error
+        hook = getattr(self.hass, "storage_on_save", None)
+        try:
+            self._save(data)
+        finally:
+            if hook is not None:
+                hook(self.key)
+
+    def _save(self, data):
+        if getattr(self.hass, "state", None) is CoreState.stopping:
+            self._pending = data  # waits for EVENT_HOMEASSISTANT_FINAL_WRITE
+            return
+        self._pending = None
+        if self._fails("storage_write_fails"):
+            # Home Assistant logs "Error writing config for <key>" and returns.
+            self.hass.__dict__["storage_write_failures"] = (
+                getattr(self.hass, "storage_write_failures", 0) + 1
+            )
+            return
         _storage_backend(self.hass)[self.key] = _json.loads(_json.dumps(data))
         self.hass.__dict__["storage_saves"] = getattr(self.hass, "storage_saves", 0) + 1
 

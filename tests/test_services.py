@@ -121,6 +121,8 @@ def test_setup_registers_them_exactly_once():
     hass = ViewHass({})
     asyncio.run(async_setup(hass, {}))
     assert sorted(service for _, service in hass.services.registered) == [
+        "accept_board_history",
+        "forget_board",
         "get_wine_by_bin",
         "highlight_bottles",
         "locate_bottle",

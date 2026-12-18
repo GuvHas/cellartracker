@@ -52,9 +52,14 @@ def _settings(stored: Any) -> LightingSettings | None:
     brightness = _level(stored.get("brightness", default.brightness))
     locator_brightness = _level(stored.get("locator_brightness", default.locator_brightness))
     style = stored.get("style", default.style)
-    if brightness is None or locator_brightness is None or style not in (
-        STYLE_COLOURS,
-        STYLE_AMBIENT,
+    if (
+        brightness is None
+        or locator_brightness is None
+        or style
+        not in (
+            STYLE_COLOURS,
+            STYLE_AMBIENT,
+        )
     ):
         return None
     return LightingSettings(brightness, locator_brightness, style)

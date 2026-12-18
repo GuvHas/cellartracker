@@ -47,6 +47,12 @@ EVENT_RACK_LOCATE = "cellartracker_rack_locate"
 # A rack's Manual control switch was turned on: its boards are to leave their
 # strands alone. (Turning it off is a paint event: the picture comes back.)
 EVENT_RACK_MANUAL = "cellartracker_rack_manual"
+# 0.0.48: the power controller's send to a rack of older boards (0.0.47
+# firmware): the calls to make, numbered. The paint blueprint makes them and
+# answers with EVENT_RACK_SENT (location, op) once every call was made; only
+# that answer starts the two seconds (docs/board-protocol.md 8.6).
+EVENT_RACK_SEND = "cellartracker_rack_send"
+EVENT_RACK_SENT = "cellartracker_rack_sent"
 
 # How long a highlight from the dashboard stays before the overview comes back,
 # and how long a located bin stays lit. The second matches the node's own
@@ -146,6 +152,7 @@ def normalize_currency(value: str | None) -> str:
     )
     return DEFAULT_CURRENCY
 
+
 # The rack controllers' `esphome: project:`. Home Assistant's ESPHome
 # integration splits the name on its dot into the device's manufacturer and
 # model, which is how the firmware check finds the boards.
@@ -156,4 +163,12 @@ PROJECT_NAME = "guvhas.cellartracker"
 # `esphome: project: version:`, only in a release whose notes say to re-flash;
 # a release that leaves the boards alone keeps it, so nobody is told to
 # re-flash for nothing. tests/test_firmware_check.py holds the three together.
-FIRMWARE_VERSION = "0.0.47"
+FIRMWARE_VERSION = "0.0.48"
+
+#: The board link reconfigured from the board directory (docs 8.6): who owns
+#: each rack, the board specs or the external reservation may have changed.
+#: rack_power rebalances and the grid sensors republish their driver.
+SIGNAL_BOARD_LINK = f"{DOMAIN}_board_link"
+# The link's diagnostic inventory changed (docs 8.7): delivery sensors,
+# Repairs and the lighting API read it again.
+SIGNAL_BOARD_HEALTH = f"{DOMAIN}_board_health"

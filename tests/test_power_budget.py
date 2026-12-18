@@ -247,3 +247,23 @@ def test_an_all_dark_picture_always_goes():
     pictures = {"rack 1": dark(RACK_1), "rack 2": dark(RACK_2)}
     _, allowed = step_levels(displays, loads, target, pictures, 1.5)
     assert allowed == {"rack 1", "rack 2"}
+
+
+def test_an_unknown_feed_end_costs_a_row_at_one_of_its_two_orientations():
+    """Rack 2 is fed from bin 7, so its 5-LED bins are columns 3 and 6, not 2
+    and 5. Not knowing the end, a row costs its dearer orientation (the most)
+    or its cheaper one (the least), never each bin's worst separately: a full
+    row is the same either way."""
+    full = "U" * RACK_2.cells
+    assert picture_rows(RACK_2, full, 100, AMBIENT) == pytest.approx(
+        picture_rows(RACK_2, full, 100, AMBIENT, (7,) * 7)
+    )
+    assert picture_rows(RACK_2, full, 100, AMBIENT, least=True) == pytest.approx(
+        picture_rows(RACK_2, full, 100, AMBIENT)
+    )
+    column_2 = "".join("U" if c == 1 else "." for _ in range(7) for c in range(7))
+    fed_1 = picture_rows(RACK_2, column_2, 100, AMBIENT, (1,) * 7)
+    fed_7 = picture_rows(RACK_2, column_2, 100, AMBIENT, (7,) * 7)
+    assert fed_1 < fed_7  # 5 LEDs from bin 1, 6 from bin 7
+    assert picture_rows(RACK_2, column_2, 100, AMBIENT) == pytest.approx(fed_7)
+    assert picture_rows(RACK_2, column_2, 100, AMBIENT, least=True) == pytest.approx(fed_1)

@@ -115,6 +115,9 @@ class World:
     # parallel mode their calls interleave as they would in Home Assistant.
     # A number for every call, or a function of the call for one that is slow.
     call_latency: float | Callable[[Call], float] = 0.0
+    # Events the automations fire (event type, data), and a hook for each.
+    fired: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    on_event: Callable[[str, dict[str, Any]], None] | None = None
     _changed: asyncio.Condition | None = None
 
     # --- states ------------------------------------------------------------
@@ -189,6 +192,11 @@ class World:
             raise ServiceError(f"{action}: the device is not connected")
         if self.on_call is not None:
             self.on_call(record)
+
+    def fire(self, event_type: str, data: dict[str, Any]) -> None:
+        self.fired.append((event_type, data))
+        if self.on_event is not None:
+            self.on_event(event_type, data)
 
     def sent(self, *, delivered_only: bool = True) -> list[tuple[str, dict[str, Any]]]:
         return [(c.action, c.data) for c in self.calls if c.delivered or not delivered_only]
@@ -374,6 +382,8 @@ class Run:
             await self.wait(step)
         elif "stop" in step:
             raise _Stop
+        elif "event" in step:
+            self.world.fire(self.render(step["event"]), self.render(step.get("event_data", {})))
         elif "action" in step or "service" in step:
             record = self.call(step)
             latency = self.world.call_latency

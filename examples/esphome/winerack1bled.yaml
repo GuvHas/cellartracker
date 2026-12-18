@@ -107,6 +107,10 @@ substitutions:
   rack_rows: "14" # rows A..N, one strand each across the two halves
   rack_cols: "13" # bin columns 1..13
   rack_cells: "182" # rack_rows * rack_cols, the whole envelope
+  # The rack's CellarTracker Location, as in the integration's LED racks
+  # option. The board says it in its Display state, so the integration knows
+  # which rack and rows it drives.
+  rack_location: "Rack 1"
   bin_width_mm: "95" # one bin, wall to wall, measured along the back
   strip_density: "60" # LEDs per metre, cut line to cut line
   din_column: "1" # the column DIN enters each row at: 1 or rack_cols
@@ -275,6 +279,271 @@ substitutions:
       const int lit_b = to_byte(want_b);
       if ((lit_r | lit_g | lit_b) == 0) return Color(${colour_locate});
       return Color(lit_r, lit_g, lit_b);
+    };
+
+  # What this board says it holds, for the integration (0.0.48, the design's
+  # "Report protocol"). The picture fingerprint is CRC-32/ISO-HDLC, zlib's
+  # crc32, over picture_text; tests/board_report_vectors.txt holds the vectors
+  # this C++ and the integration's board_report.py are both tested against.
+  # tests/cpp compiles this text.
+  report_crc32: |-
+    auto report_crc32 = [](const std::string &text) -> uint32_t {
+      uint32_t crc = 0xFFFFFFFFu;
+      for (char ch : text) {
+        crc ^= (uint32_t) (uint8_t) ch;
+        for (int bit = 0; bit < 8; bit++)
+          crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+      }
+      return crc ^ 0xFFFFFFFFu;
+    };
+
+  # "<grid>|<bin or ->|<r>.<g>.<b>|<locator id>": the grid as stored
+  # (accept_grid keeps it upper case), "-" until a picture was first taken
+  # this boot (`sent` false; a light_row on a fresh board ends it too), and the
+  # located bin as a row letter and column number with the colour it is drawn
+  # in and the session.number of the locate command that lit it ("0" for
+  # light_bin: numbers restart every session, so the session is part of the
+  # identity). tests/cpp compiles this text.
+  picture_text: |-
+    auto picture_text = [](const uint8_t *cells, bool sent, int located, int lit_r,
+                           int lit_g, int lit_b, uint32_t locate_session,
+                           uint32_t locate_seq) -> std::string {
+      std::string text;
+      text.reserve(${rack_cells} + 32);
+      if (!sent) {
+        text += '-';
+      } else {
+        for (int i = 0; i < ${rack_cells}; i++) text += (char) cells[i];
+      }
+      if (located < 0 || located >= ${rack_cells}) return text + "|-|0.0.0|0";
+      text += '|';
+      text += (char) ('A' + located / ${rack_cols});
+      text += std::to_string(located % ${rack_cols} + 1);
+      text += '|' + std::to_string(lit_r) + '.' + std::to_string(lit_g) + '.' +
+              std::to_string(lit_b) + '|';
+      if (locate_seq == 0) return text + '0';
+      return text + std::to_string((unsigned long) locate_session) + '.' +
+             std::to_string((unsigned long) locate_seq);
+    };
+
+  # The Display state line: protocol, Location, rows, boot id, report counter,
+  # last accepted picture.levels commands, picture fingerprint, levels, Manual,
+  # unsequenced actions taken.sequenced commands refused, last probe challenge
+  # answered, current session.the nonce that opened it, strand current limit.
+  # the column DIN enters at. docs/board-protocol.md
+  # is the specification. tests/cpp compiles this text.
+  report_text: |-
+    auto report_text = [](uint32_t boot, uint32_t counter, uint32_t pseq, uint32_t lseq,
+                          uint32_t picture, int level, int locate, int amb_r, int amb_g,
+                          int amb_b, bool manual, uint32_t legacy, uint32_t refused,
+                          uint32_t probe, uint32_t session,
+                          uint32_t session_nonce) -> std::string {
+      char line[208];  // the longest report is 197 bytes; docs/board-protocol.md
+      snprintf(line, sizeof line,
+               "v1|%s|%d.%d.%d.%d|b%08lx|s%lu|c%lu.%lu|p%08lx|l%d.%d.%d.%d.%d|m%d|x%lu.%lu|q%lu"
+               "|e%lu.%lu|h%d.%d",
+               "${rack_location}", ${node_first_row}, ${node_rows}, ${rack_rows}, ${rack_cols},
+               (unsigned long) boot, (unsigned long) counter, (unsigned long) pseq,
+               (unsigned long) lseq, (unsigned long) picture, level, locate, amb_r, amb_g,
+               amb_b, manual ? 1 : 0, (unsigned long) legacy, (unsigned long) refused,
+               (unsigned long) probe, (unsigned long) session, (unsigned long) session_nonce,
+               ${strand_max_current_ma}, ${din_column});
+      return std::string(line);
+    };
+
+  # --- Sequenced commands (0.0.48) -----------------------------------------
+  # What paint_v2, locate_v2, levels_v2 and manual_v2 do; docs/board-protocol.md
+  # is the specification and custom_components/cellar_tracker/board_protocol.py
+  # its reference model. Each command names the boot and the session it is
+  # for (open_v2 makes sessions: every open is a new one, both channels back
+  # to 0, nothing drawn changes; section 5.2) and carries a number per
+  # channel: pseq for the picture (grid, locator, Manual control),
+  # lseq for the levels. Everything is checked before anything changes; a
+  # refused command changes nothing and uses no number. Then each channel's
+  # part is taken only if its number is above the last that channel took, so
+  # nothing older, and no retry of something already taken, changes anything:
+  # a retry restarts no hold and no breath. Returns the verdict; `after` gets
+  # what the action still has to do (render, start or stop the hold timer).
+  # Needs state_ok, accept_grid, accept_levels, parse_bin_id, locate_colour
+  # and start_locate declared ahead of it. tests/cpp compiles this text and
+  # runs tests/board_protocol_vectors.txt through it.
+  take_v2: |-
+    constexpr int kV2Applied = 0;
+    constexpr int kV2Idempotent = 1;
+    constexpr int kV2Ignored = 2;
+    constexpr int kV2Refused = 3;
+    constexpr int kV2Paint = 0;
+    constexpr int kV2Locate = 1;
+    constexpr int kV2Levels = 2;
+    constexpr int kV2Manual = 3;
+    constexpr int kV2Probe = 4;
+    constexpr int kV2Open = 5;
+    constexpr int kV2Render = 1;
+    constexpr int kV2StartHold = 2;
+    constexpr int kV2StopHold = 4;
+    constexpr int kV2Reboot = 8;
+    struct V2Board {
+      uint32_t boot;
+      uint8_t *cells;
+      bool *sent;
+      int *located;
+      int *lit_r;
+      int *lit_g;
+      int *lit_b;
+      uint32_t *locate_seq;
+      uint32_t *started;
+      bool *manual;
+      int *level;
+      int *locate_level;
+      int *amb_r;
+      int *amb_g;
+      int *amb_b;
+      uint32_t *pseq;
+      uint32_t *lseq;
+      uint32_t *refused;
+      uint32_t *probe;
+      uint32_t *session;
+      uint32_t *session_nonce;
+      uint32_t *locate_session;
+    };
+    struct V2Command {
+      int kind;
+      std::string boot;
+      int pseq;
+      int lseq;
+      std::string grid;
+      bool replace;
+      std::string bin;
+      int red;
+      int green;
+      int blue;
+      int seconds;
+      int level;
+      int locate_level;
+      int amb_r;
+      int amb_g;
+      int amb_b;
+      bool manual;
+      int nonce;
+      std::string session;
+    };
+    auto take_v2 = [&state_ok, &accept_grid, &accept_levels, &parse_bin_id, &locate_colour,
+                    &start_locate](const V2Command &cmd, uint32_t now_ms, const V2Board &board,
+                                   int *after) -> int {
+      *after = 0;
+      uint32_t meant_for = 0;
+      bool v2_ok = cmd.boot.length() == 8;
+      for (size_t i = 0; v2_ok && i < cmd.boot.length(); i++) {
+        const char ch = cmd.boot[i];
+        uint32_t digit = 0;
+        if (ch >= '0' && ch <= '9') digit = (uint32_t) (ch - '0');
+        else if (ch >= 'a' && ch <= 'f') digit = (uint32_t) (ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') digit = (uint32_t) (ch - 'A' + 10);
+        else v2_ok = false;
+        meant_for = (meant_for << 4) | digit;
+      }
+      v2_ok = v2_ok && meant_for == board.boot;
+      if (cmd.kind == kV2Open) {
+        // A new session: the board numbers it, so a late open can never make
+        // an older one current again. Both channels start again at 0;
+        // nothing it holds or draws changes. The counter never wraps.
+        if (!v2_ok || cmd.nonce < 1) {
+          if (*board.refused < 0xFFFFFFFFu) *board.refused += 1;
+          return kV2Refused;
+        }
+        if (*board.session == 0xFFFFFFFFu) {
+          *after |= kV2Reboot;
+          return kV2Refused;
+        }
+        *board.session += 1;
+        *board.session_nonce = (uint32_t) cmd.nonce;
+        *board.pseq = 0;
+        *board.lseq = 0;
+        return kV2Applied;
+      }
+      if (cmd.kind == kV2Probe) {
+        // A fresh challenge for this boot: echoed in the report, nothing else
+        // changes - no picture, levels, locator, Manual or number.
+        if (!v2_ok || cmd.nonce < 1) {
+          if (*board.refused < 0xFFFFFFFFu) *board.refused += 1;
+          return kV2Refused;
+        }
+        const bool same = (uint32_t) cmd.nonce == *board.probe;
+        *board.probe = (uint32_t) cmd.nonce;
+        return same ? kV2Idempotent : kV2Applied;
+      }
+      // Only the current session's commands, never before the first open.
+      uint64_t meant_session = 0;
+      bool session_ok = !cmd.session.empty() && cmd.session.length() <= 10 &&
+                        (cmd.session[0] != '0' || cmd.session.length() == 1);
+      for (size_t i = 0; session_ok && i < cmd.session.length(); i++) {
+        const char ch = cmd.session[i];
+        if (ch < '0' || ch > '9') session_ok = false;
+        else meant_session = meant_session * 10 + (uint64_t) (ch - '0');
+      }
+      if (!session_ok || *board.session == 0 || meant_session != (uint64_t) *board.session)
+        v2_ok = false;
+      const bool has_p = cmd.kind != kV2Levels;
+      const bool has_l = cmd.kind != kV2Manual;
+      if (has_p && cmd.pseq < 1) v2_ok = false;
+      if (has_l && cmd.lseq < 1) v2_ok = false;
+      const bool has_grid = cmd.kind == kV2Paint || cmd.kind == kV2Locate;
+      if (has_grid) {
+        if (cmd.grid.length() != (size_t) ${rack_cells}) v2_ok = false;
+        for (char ch : cmd.grid)
+          if (!state_ok(ch)) v2_ok = false;
+      }
+      if (has_l && !accept_levels(cmd.level, cmd.locate_level, cmd.amb_r, cmd.amb_g, cmd.amb_b))
+        v2_ok = false;
+      int v2_col = 0, v2_row = 0;
+      if (cmd.kind == kV2Locate) {
+        // parse_bin_id reads a C string: "A1\0junk" would pass as A1.
+        if (cmd.bin.find('\0') != std::string::npos) v2_ok = false;
+        if (!parse_bin_id(cmd.bin.c_str(), &v2_col, &v2_row) || v2_row >= ${rack_rows} ||
+            v2_col >= ${rack_cols} || cmd.seconds < 0)
+          v2_ok = false;
+      }
+      if (!v2_ok) {
+        if (*board.refused < 0xFFFFFFFFu) *board.refused += 1;
+        return kV2Refused;
+      }
+      const bool newer_p = has_p && (uint32_t) cmd.pseq > *board.pseq;
+      const bool newer_l = has_l && (uint32_t) cmd.lseq > *board.lseq;
+      if (newer_l) {
+        *board.level = cmd.level;
+        *board.locate_level = cmd.locate_level;
+        *board.amb_r = cmd.amb_r;
+        *board.amb_g = cmd.amb_g;
+        *board.amb_b = cmd.amb_b;
+        *board.lseq = (uint32_t) cmd.lseq;
+        *after |= kV2Render;
+      }
+      if (newer_p) {
+        if (has_grid) {
+          accept_grid(cmd.grid, board.cells);
+          *board.sent = true;
+        }
+        if (cmd.kind == kV2Paint && cmd.replace) {
+          *board.located = -1;
+          *board.manual = false;
+          *after |= kV2StopHold;
+        } else if (cmd.kind == kV2Locate) {
+          start_locate(v2_row * ${rack_cols} + v2_col, locate_colour(cmd.red, cmd.green, cmd.blue),
+                       now_ms, board.located, board.lit_r, board.lit_g, board.lit_b,
+                       board.started, board.manual);
+          *board.locate_seq = (uint32_t) cmd.pseq;
+          *board.locate_session = *board.session;
+          *after |= cmd.seconds > 0 ? kV2StartHold : kV2StopHold;
+        } else if (cmd.kind == kV2Manual) {
+          *board.manual = cmd.manual;
+        }
+        *board.pseq = (uint32_t) cmd.pseq;
+        *after |= kV2Render;
+      }
+      if (newer_p || newer_l) return kV2Applied;
+      const bool p_equal = !has_p || (uint32_t) cmd.pseq == *board.pseq;
+      const bool l_equal = !has_l || (uint32_t) cmd.lseq == *board.lseq;
+      return p_equal && l_equal ? kV2Idempotent : kV2Ignored;
     };
 
   # The Firmware update sensor's label for each OTA state. Matched by name,
@@ -595,7 +864,7 @@ esphome:
   # release whose notes say to re-flash.
   project:
     name: guvhas.cellartracker
-    version: "0.0.47"
+    version: "0.0.48"
   # A successful update ends in a reboot, so the Firmware update sensor starts
   # each boot at Idle rather than unknown or a stale "In progress".
   on_boot:
@@ -604,6 +873,14 @@ esphome:
         - text_sensor.template.publish:
             id: ota_status
             state: Idle
+        # A new boot session: a random non-zero id, every cell dark ('.'),
+        # and the first Display state report (s0, the boot picture).
+        - lambda: |-
+            uint32_t fresh = 0;
+            while (fresh == 0) fresh = random_uint32();
+            id(boot_id) = fresh;
+            for (int i = 0; i < ${rack_cells}; i++) id(cell_state)[i] = (uint8_t) '.';
+        - script.execute: publish_display_state
   # No `includes:`. The coordinate map is the `${...}` C++ in the substitutions
   # above, so this node is one file with nothing beside it to copy or forget.
 
@@ -679,7 +956,9 @@ api:
                   ESP_LOGW("winerack", "light_rack: grid holds an unknown state");
                 return verdict == kGridOk;
             then:
+              - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1; id(picture_sent) = true;'
               - script.execute: render
+              - script.execute: publish_display_state
 
     # --- A picture asked for on purpose ----------------------------------
     # What the dashboard sends for a highlight, an overview or the racks going
@@ -705,8 +984,10 @@ api:
                   ESP_LOGW("winerack", "replace_rack: grid holds an unknown state");
                 return verdict == kGridOk;
             then:
+              - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1; id(picture_sent) = true;'
               - script.stop: hold_locator
               - script.execute: render
+              - script.execute: publish_display_state
 
     # --- Cellar overview, one row -----------------------------------------
     # `states` is rack_cols characters for bins 1..13 of that row. Any row of
@@ -755,7 +1036,9 @@ api:
                 id(ambient_blue) = ambient_b;
                 return true;
             then:
+              - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1; id(picture_sent) = true;'
               - script.execute: render
+              - script.execute: publish_display_state
 
 
     - action: replace_rack_levels
@@ -795,41 +1078,49 @@ api:
                 id(ambient_blue) = ambient_b;
                 return true;
             then:
+              - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1; id(picture_sent) = true;'
               - script.stop: hold_locator
               - script.execute: render
+              - script.execute: publish_display_state
 
     - action: light_row
       variables:
         row: string
         states: string
       then:
-        - lambda: |-
-            ${parse_row}
-            ${state_ok}
-            // Checked whole before any cell changes, like light_rack: a bad
-            // row or state leaves the rack as it was. Fewer states than bins
-            // leave the rest of the row empty.
-            const int r = parse_row(row.c_str());
-            if (r < 0 || r >= ${rack_rows}) {
-              ESP_LOGW("winerack", "light_row: '%s' is not a row between A and N", row.c_str());
-              return;
-            }
-            if (states.length() > (size_t) ${rack_cols}) {
-              ESP_LOGW("winerack", "light_row: %u states for a row of %d bins",
-                       (unsigned) states.length(), ${rack_cols});
-              return;
-            }
-            for (char ch : states) {
-              if (!state_ok(ch)) {
-                ESP_LOGW("winerack", "light_row: states hold an unknown state");
-                return;
-              }
-            }
-            for (int c = 0; c < ${rack_cols}; c++) {
-              id(cell_state)[r * ${rack_cols} + c] =
-                  c < (int) states.length() ? (uint8_t) toupper((unsigned char) states[c]) : (uint8_t) '.';
-            }
-        - script.execute: render
+        - if:
+            condition:
+              lambda: |-
+                ${parse_row}
+                ${state_ok}
+                // Checked whole before any cell changes, like light_rack: a bad
+                // row or state leaves the rack as it was. Fewer states than bins
+                // leave the rest of the row empty.
+                const int r = parse_row(row.c_str());
+                if (r < 0 || r >= ${rack_rows}) {
+                  ESP_LOGW("winerack", "light_row: '%s' is not a row between A and N", row.c_str());
+                  return false;
+                }
+                if (states.length() > (size_t) ${rack_cols}) {
+                  ESP_LOGW("winerack", "light_row: %u states for a row of %d bins",
+                           (unsigned) states.length(), ${rack_cols});
+                  return false;
+                }
+                for (char ch : states) {
+                  if (!state_ok(ch)) {
+                    ESP_LOGW("winerack", "light_row: states hold an unknown state");
+                    return false;
+                  }
+                }
+                for (int c = 0; c < ${rack_cols}; c++) {
+                  id(cell_state)[r * ${rack_cols} + c] =
+                      c < (int) states.length() ? (uint8_t) toupper((unsigned char) states[c]) : (uint8_t) '.';
+                }
+                return true;
+            then:
+              - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1; id(picture_sent) = true;'
+              - script.execute: render
+              - script.execute: publish_display_state
 
     # --- Locator ----------------------------------------------------------
     # Light one bin and nothing else. `bin_id` is a row letter and a column
@@ -884,6 +1175,8 @@ api:
                 start_locate(row * ${rack_cols} + col, locate_colour(r, g, b), millis(),
                              &id(locate_cell), &id(locate_r), &id(locate_g), &id(locate_b),
                              &id(locate_started), &id(manual_control));
+                id(locate_seq) = 0;
+                id(locate_session) = 0;
                 return true;
             then:
               - script.execute: render
@@ -896,6 +1189,8 @@ api:
                         duration: !lambda 'return seconds;'
                   else:
                     - script.stop: hold_locator
+              - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1;'
+              - script.execute: publish_display_state
 
     # --- Everything off ---------------------------------------------------
     - action: clear_all
@@ -905,7 +1200,10 @@ api:
             for (int i = 0; i < ${rack_cells}; i++) id(cell_state)[i] = (uint8_t) '.';
             id(locate_cell) = -1;
             id(manual_control) = false;
+            id(picture_sent) = true;
+        - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1;'
         - script.execute: render
+        - script.execute: publish_display_state
 
     # --- Manual control ---------------------------------------------------
     # The rack's Manual control switch in Home Assistant, sent to every board
@@ -921,7 +1219,9 @@ api:
         manual: bool
       then:
         - lambda: 'id(manual_control) = manual;'
+        - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1;'
         - script.execute: render
+        - script.execute: publish_display_state
 
     # The brightness of the picture and of a located bin, in %, and the colour
     # of an Ambient bin (W) at full brightness. The board scales what it holds
@@ -954,7 +1254,263 @@ api:
                   id(ambient_red) = ambient_r;
                   id(ambient_green) = ambient_g;
                   id(ambient_blue) = ambient_b;
+              - lambda: 'if (id(legacy_count) < 0xFFFFFFFFu) id(legacy_count) += 1;'
               - script.execute: render
+              - script.execute: publish_display_state
+
+    # --- Sequenced actions (0.0.48) -----------------------------------------
+    # What the integration sends from 0.0.48: each names the boot and the
+    # session it is for (open_v2, below) and numbers its picture part (pseq)
+    # and its levels part (lseq), and the
+    # board answers every one by publishing Display state. take_v2 decides;
+    # docs/board-protocol.md is the specification. The actions above stay for
+    # older blueprints and your own automations; each one taken is counted in
+    # the report, so the integration never mistakes it for confirmed.
+    - action: paint_v2
+      variables:
+        boot: string
+        session: string
+        pseq: int
+        lseq: int
+        grid: string
+        replace: bool
+        level: int
+        locate_level: int
+        ambient_r: int
+        ambient_g: int
+        ambient_b: int
+      then:
+        - lambda: |-
+            ${state_ok}
+            ${accept_grid}
+            ${accept_levels}
+            ${parse_bin_id}
+            ${locate_colour}
+            ${start_locate}
+            ${take_v2}
+            const V2Command command{kV2Paint, boot, pseq, lseq, grid, replace, "", 0, 0, 0, 0,
+                                    level, locate_level, ambient_r, ambient_g, ambient_b, false, 0,
+                                    session};
+            const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
+                              &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
+                              &id(locate_started), &id(manual_control), &id(overview_level),
+                              &id(locator_pct), &id(ambient_red), &id(ambient_green),
+                              &id(ambient_blue), &id(picture_seq), &id(levels_seq),
+                              &id(refused_count), &id(probe_nonce), &id(session_id),
+                              &id(session_nonce), &id(locate_session)};
+            int todo = 0;
+            const int verdict = take_v2(command, millis(), held, &todo);
+            id(v2_todo) = todo;
+            static const char *const kVerdicts[] = {"applied", "idempotent", "ignored", "refused"};
+            ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
+            (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
+            (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe; (void) kV2Open; (void) kV2Reboot;
+        - script.execute: after_v2
+        - script.execute: publish_display_state
+
+    - action: locate_v2
+      variables:
+        boot: string
+        session: string
+        pseq: int
+        lseq: int
+        grid: string
+        bin_id: string
+        r: int
+        g: int
+        b: int
+        seconds: int
+        level: int
+        locate_level: int
+        ambient_r: int
+        ambient_g: int
+        ambient_b: int
+      then:
+        - lambda: |-
+            ${state_ok}
+            ${accept_grid}
+            ${accept_levels}
+            ${parse_bin_id}
+            ${locate_colour}
+            ${start_locate}
+            ${take_v2}
+            const V2Command command{kV2Locate, boot, pseq, lseq, grid, false, bin_id, r, g, b,
+                                    seconds, level, locate_level, ambient_r, ambient_g,
+                                    ambient_b, false, 0, session};
+            const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
+                              &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
+                              &id(locate_started), &id(manual_control), &id(overview_level),
+                              &id(locator_pct), &id(ambient_red), &id(ambient_green),
+                              &id(ambient_blue), &id(picture_seq), &id(levels_seq),
+                              &id(refused_count), &id(probe_nonce), &id(session_id),
+                              &id(session_nonce), &id(locate_session)};
+            int todo = 0;
+            const int verdict = take_v2(command, millis(), held, &todo);
+            id(v2_todo) = todo;
+            static const char *const kVerdicts[] = {"applied", "idempotent", "ignored", "refused"};
+            ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
+            (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
+            (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe; (void) kV2Open; (void) kV2Reboot;
+            id(v2_hold) = seconds;
+        - script.execute: after_v2
+        - script.execute: publish_display_state
+
+    - action: levels_v2
+      variables:
+        boot: string
+        session: string
+        lseq: int
+        level: int
+        locate_level: int
+        ambient_r: int
+        ambient_g: int
+        ambient_b: int
+      then:
+        - lambda: |-
+            ${state_ok}
+            ${accept_grid}
+            ${accept_levels}
+            ${parse_bin_id}
+            ${locate_colour}
+            ${start_locate}
+            ${take_v2}
+            const V2Command command{kV2Levels, boot, 0, lseq, "", false, "", 0, 0, 0, 0, level,
+                                    locate_level, ambient_r, ambient_g, ambient_b, false, 0,
+                                    session};
+            const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
+                              &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
+                              &id(locate_started), &id(manual_control), &id(overview_level),
+                              &id(locator_pct), &id(ambient_red), &id(ambient_green),
+                              &id(ambient_blue), &id(picture_seq), &id(levels_seq),
+                              &id(refused_count), &id(probe_nonce), &id(session_id),
+                              &id(session_nonce), &id(locate_session)};
+            int todo = 0;
+            const int verdict = take_v2(command, millis(), held, &todo);
+            id(v2_todo) = todo;
+            static const char *const kVerdicts[] = {"applied", "idempotent", "ignored", "refused"};
+            ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
+            (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
+            (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe; (void) kV2Open; (void) kV2Reboot;
+        - script.execute: after_v2
+        - script.execute: publish_display_state
+
+    - action: manual_v2
+      variables:
+        boot: string
+        session: string
+        pseq: int
+        manual: bool
+      then:
+        - lambda: |-
+            ${state_ok}
+            ${accept_grid}
+            ${accept_levels}
+            ${parse_bin_id}
+            ${locate_colour}
+            ${start_locate}
+            ${take_v2}
+            const V2Command command{kV2Manual, boot, pseq, 0, "", false, "", 0, 0, 0, 0, 100,
+                                    100, 1, 1, 1, manual, 0, session};
+            const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
+                              &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
+                              &id(locate_started), &id(manual_control), &id(overview_level),
+                              &id(locator_pct), &id(ambient_red), &id(ambient_green),
+                              &id(ambient_blue), &id(picture_seq), &id(levels_seq),
+                              &id(refused_count), &id(probe_nonce), &id(session_id),
+                              &id(session_nonce), &id(locate_session)};
+            int todo = 0;
+            const int verdict = take_v2(command, millis(), held, &todo);
+            id(v2_todo) = todo;
+            static const char *const kVerdicts[] = {"applied", "idempotent", "ignored", "refused"};
+            ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
+            (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
+            (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe; (void) kV2Open; (void) kV2Reboot;
+        - script.execute: after_v2
+        - script.execute: publish_display_state
+
+    # A fresh challenge for one boot, answered in Display state (q). The
+    # integration believes a boot only once its challenge comes back, so a
+    # delayed report from an earlier boot is never taken for this one.
+    # Changes nothing else. docs/board-protocol.md section 5.
+    - action: probe_v2
+      variables:
+        boot: string
+        nonce: int
+      then:
+        - lambda: |-
+            ${state_ok}
+            ${accept_grid}
+            ${accept_levels}
+            ${parse_bin_id}
+            ${locate_colour}
+            ${start_locate}
+            ${take_v2}
+            const V2Command command{kV2Probe, boot, 0, 0, "", false, "", 0, 0, 0, 0, 100, 100,
+                                    1, 1, 1, false, nonce, ""};
+            const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
+                              &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
+                              &id(locate_started), &id(manual_control), &id(overview_level),
+                              &id(locator_pct), &id(ambient_red), &id(ambient_green),
+                              &id(ambient_blue), &id(picture_seq), &id(levels_seq),
+                              &id(refused_count), &id(probe_nonce), &id(session_id),
+                              &id(session_nonce), &id(locate_session)};
+            int todo = 0;
+            const int verdict = take_v2(command, millis(), held, &todo);
+            id(v2_todo) = todo;
+            static const char *const kVerdicts[] = {"applied", "idempotent", "ignored", "refused"};
+            ESP_LOGD("winerack", "sequenced command %d: %s", command.kind, kVerdicts[verdict]);
+            (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
+            (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe; (void) kV2Open; (void) kV2Reboot;
+        - script.execute: publish_display_state
+
+    # A new session (docs/board-protocol.md 5.2): the board raises its own
+    # session counter on every open, the same nonce again included, and from
+    # then on takes sequenced commands only for that session, so a command a
+    # stopped or earlier Home Assistant run sent can never land after it.
+    # Both channels start again at 0. Nothing drawn changes: the picture,
+    # levels, a running locator (its hold and breathing) and Manual control
+    # stay. A board whose session counter is full restarts instead.
+    - action: open_v2
+      variables:
+        boot: string
+        nonce: int
+      then:
+        - lambda: |-
+            ${state_ok}
+            ${accept_grid}
+            ${accept_levels}
+            ${parse_bin_id}
+            ${locate_colour}
+            ${start_locate}
+            ${take_v2}
+            const V2Command command{kV2Open, boot, 0, 0, "", false, "", 0, 0, 0, 0, 100, 100,
+                                    1, 1, 1, false, nonce, ""};
+            const V2Board held{id(boot_id), id(cell_state), &id(picture_sent), &id(locate_cell),
+                              &id(locate_r), &id(locate_g), &id(locate_b), &id(locate_seq),
+                              &id(locate_started), &id(manual_control), &id(overview_level),
+                              &id(locator_pct), &id(ambient_red), &id(ambient_green),
+                              &id(ambient_blue), &id(picture_seq), &id(levels_seq),
+                              &id(refused_count), &id(probe_nonce), &id(session_id),
+                              &id(session_nonce), &id(locate_session)};
+            int todo = 0;
+            const int verdict = take_v2(command, millis(), held, &todo);
+            static const char *const kVerdicts[] = {"applied", "idempotent", "ignored", "refused"};
+            ESP_LOGD("winerack", "open_v2: %s, session %lu", kVerdicts[verdict],
+                     (unsigned long) id(session_id));
+            (void) kV2Applied; (void) kV2Idempotent; (void) kV2Ignored; (void) kV2Refused;
+            (void) kV2Paint; (void) kV2Locate; (void) kV2Levels; (void) kV2Manual;
+            (void) kV2Probe; (void) kV2Render; (void) kV2StartHold; (void) kV2StopHold;
+            if (todo & kV2Reboot) {
+              ESP_LOGW("winerack", "session counter is full: restarting");
+              App.safe_reboot();
+              return;
+            }
+        - script.execute: publish_display_state
 
 ota:
   - platform: esphome
@@ -1108,6 +1664,13 @@ binary_sensor:
     lambda: 'return id(led_rail)->is_enabled();'
 
 text_sensor:
+  # What this board holds, for the integration to confirm what it sent:
+  # docs/board-protocol.md. One line, published when it changes.
+  - platform: template
+    id: display_state
+    name: Display state
+    icon: mdi:check-network-outline
+    entity_category: diagnostic
   # How the last firmware update went: Idle, Started, In progress, Completed,
   # Aborted or Error. Home Assistant's update entity only shows installs it
   # starts itself; this also covers an upload from a laptop, and why one failed.
@@ -1220,6 +1783,79 @@ globals:
     restore_value: false
     initial_value: '-1'
 
+  # --- Board protocol (0.0.48) ------------------------------------------------
+  # What the Display state report carries besides the picture; see
+  # docs/board-protocol.md. None restored: each boot is a new session, which
+  # is the point of the boot id.
+  - id: boot_id
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: report_counter
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: report_published
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  # The last picture (pseq) and levels (lseq) numbers taken this session.
+  - id: picture_seq
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: levels_seq
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: legacy_count
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: refused_count
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # False until a picture is first taken this boot: the report shows "-".
+  - id: picture_sent
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  # The pseq of the locate_v2 that lit the locator; 0 for light_bin.
+  - id: locate_seq
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # The challenge of the last probe_v2 this boot answered (0: none).
+  - id: probe_nonce
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # The current session (0: none opened this boot) and the nonce of the
+  # open_v2 that made it; docs/board-protocol.md 5.2.
+  - id: session_id
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: session_nonce
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # The session of the locate_v2 that lit the locator (with locate_seq).
+  - id: locate_session
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # Handed from a sequenced action to the after_v2 script.
+  - id: v2_todo
+    type: int
+    restore_value: false
+    initial_value: '0'
+  - id: v2_hold
+    type: int
+    restore_value: false
+    initial_value: '0'
+
 # --- LED POWER ---------------------------------------------------------------
 # The E8-WiFi Plus brings its relay control out on GPIO23. The board expects a
 # secondary feed to keep the ESP32 alive while the relay cuts the main 12 V
@@ -1321,6 +1957,57 @@ script:
           return (uint32_t) held * 1000U;
       - lambda: 'id(locate_cell) = -1;'
       - script.execute: render
+      - script.execute: publish_display_state
+
+  # What a sequenced action does after take_v2: the hold timer, then a render.
+  - id: after_v2
+    then:
+      - if:
+          condition:
+            lambda: 'return (id(v2_todo) & 4) != 0;'
+          then:
+            - script.stop: hold_locator
+      - if:
+          condition:
+            lambda: 'return (id(v2_todo) & 2) != 0;'
+          then:
+            - script.execute:
+                id: hold_locator
+                duration: !lambda 'return id(v2_hold);'
+      - if:
+          condition:
+            lambda: 'return (id(v2_todo) & 1) != 0;'
+          then:
+            - script.execute: render
+
+  # The Display state report: what the board holds and the numbers it has
+  # taken; docs/board-protocol.md. Never for the breathing locator. A board
+  # whose counter would wrap restarts into a new boot instead.
+  - id: publish_display_state
+    mode: queued
+    max_runs: 10
+    then:
+      - lambda: |-
+          ${report_crc32}
+          ${picture_text}
+          ${report_text}
+          if (id(report_published)) {
+            if (id(report_counter) == 0xFFFFFFFFu) {
+              ESP_LOGW("winerack", "Display state counter is full: restarting");
+              App.safe_reboot();
+              return;
+            }
+            id(report_counter) += 1;
+          }
+          id(report_published) = true;
+          const std::string text = picture_text(id(cell_state), id(picture_sent), id(locate_cell),
+                                                id(locate_r), id(locate_g), id(locate_b),
+                                                id(locate_session), id(locate_seq));
+          id(display_state).publish_state(report_text(
+              id(boot_id), id(report_counter), id(picture_seq), id(levels_seq),
+              report_crc32(text), id(overview_level), id(locator_pct), id(ambient_red),
+              id(ambient_green), id(ambient_blue), id(manual_control), id(legacy_count),
+              id(refused_count), id(probe_nonce), id(session_id), id(session_nonce)));
 
 # --- STRANDS -----------------------------------------------------------------
 # One literal per strand: which bin row it is. `row_extent` looks that up in

@@ -112,7 +112,7 @@
     #rack-status { display: flex; flex-direction: column; }
     .rack-status {
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         gap: 10px;
         min-height: 44px;
         padding: 6px 0;
@@ -175,6 +175,8 @@
     }
     #brightness input[type="range"] { width: 100%; min-height: 44px; accent-color: var(--accent-color); }
     .status-dot {
+        /* Level with the rack's name, however tall the details below. */
+        margin-top: 5px;
         flex: 0 0 10px;
         width: 10px;
         height: 10px;
@@ -185,6 +187,10 @@
     .rack-status[data-state="highlight"] .status-dot { background-color: var(--accent-color); }
     .rack-status[data-state="locate"] .status-dot { background-color: var(--locate); }
     .rack-status[data-state="manual"] .status-dot { background-color: var(--status-amber); }
+    /* Overview while a board has not confirmed: neutral, not green. */
+    .rack-status[data-state="overview"][data-boards="uncertain"] .status-dot {
+        background-color: var(--status-grey);
+    }
     .rack-status[data-state="off"] .status-dot {
         background-color: transparent;
         border: 2px solid var(--status-grey);
@@ -209,7 +215,63 @@
     }
     .status-detail:empty { display: none; }
     .rack-status[data-state="locate"] .status-label { color: var(--text-primary); }
+    /* Board health (0.0.48): one chip per board, readable without colour -
+     * the text says it; the border only repeats it. */
+    .board-chips {
+        flex: 1 0 100%;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 4px;
+    }
+    .board-chip {
+        min-height: 32px;
+        padding: 0 10px;
+        border: 1px solid var(--divider);
+        border-radius: 16px;
+        background-color: var(--input-bg);
+        color: var(--text-primary);
+        font-size: 0.8125rem;
+        cursor: pointer;
+    }
+    .board-chip[data-delivery="confirmed"] { border-color: var(--status-green); }
+    .board-chip[data-delivery="pending"],
+    .board-chip[data-delivery="unconfirmed"] { border-color: var(--status-amber); }
+    .board-chip[data-failing="true"],
+    .board-chip[data-delivery="offline"] { border-color: var(--status-red); }
+    .board-chip[aria-expanded="true"] { font-weight: 600; }
+    .board-details {
+        flex: 1 0 100%;
+        margin: 4px 0 2px;
+        padding: 6px 10px;
+        border-left: 2px solid var(--divider);
+        color: var(--text-secondary);
+        font-size: 0.8125rem;
+        font-variant-numeric: tabular-nums;
+    }
+    .board-details div { padding: 1px 0; overflow-wrap: anywhere; }
+    #rack-power {
+        margin: 0;
+        padding: 8px 0 2px;
+        border-top: 1px solid var(--divider);
+        font-size: 0.875rem;
+        font-variant-numeric: tabular-nums;
+    }
+    #rack-power[data-over="true"] { color: var(--status-amber); font-weight: 600; }
+    #rack-power-note {
+        margin: 0 0 6px;
+        font-variant-numeric: tabular-nums;
+        color: var(--text-secondary);
+        font-size: 0.8125rem;
+    }
+    #rack-power-note:empty { display: none; }
+    .board-uncovered {
+        align-self: center;
+        color: var(--text-secondary);
+        font-size: 0.8125rem;
+    }
     .back-auto {
+        align-self: center;
         flex: 0 0 auto;
         min-height: 40px;
         padding: 0 12px;
@@ -730,6 +792,10 @@
 
 <section id="rack-status-card" aria-label="What the racks are showing" hidden>
     <div id="rack-status" role="status" aria-live="polite"></div>
+    <!-- What the boards are estimated to draw against the effective budget
+         (0.0.48). Reading it sends nothing to any board. -->
+    <p id="rack-power" hidden></p>
+    <div id="rack-power-note"></div>
     <!-- Folded away until wanted: brightness is set now and then, and the
          list is what the page is for. Nothing here is sent until tapped. -->
     <details id="brightness" hidden>
@@ -1079,6 +1145,190 @@
     // lines the status panel shows. `secondsLeft` is what is left of a
     // locate's hold now, or null for one held until something else changes
     // the rack.
+    // ------------------------------------------------------------------
+    // Board health (0.0.48): what each board confirmed, from the lighting
+    // answer. Pure functions, so node can check them; nothing here sends.
+    // ------------------------------------------------------------------
+    const DELIVERY_TEXT = {
+        confirmed: 'Confirmed', pending: 'Pending', unknown: 'Unknown',
+        unconfirmed: 'Unconfirmed', offline: 'Offline',
+    };
+    const REASON_CHIP = {
+        awaiting_report: 'Waiting for report',
+        awaiting_dispatch: 'Queued',
+        dispatch_failed: 'Not reaching the board',
+        awaiting_session: 'Connecting',
+        power_budget: 'Waiting for power',
+        contested: 'Another controller',
+        topology_incomplete: 'Placement not confirmed',
+        awaiting_request: 'Nothing asked yet',
+        outside_action: 'Painted from outside',
+        awaiting_confirmation: 'Waiting for the automation',
+    };
+    const REASON_DETAIL = {
+        awaiting_report: 'waiting for its report',
+        awaiting_dispatch: 'queued, not sent yet',
+        dispatch_failed: 'calls to it fail',
+        awaiting_session: 'connecting',
+        power_budget: 'waiting for power',
+        contested: 'another controller is sending',
+        topology_incomplete: 'placement not confirmed',
+        awaiting_request: 'nothing asked yet',
+        outside_action: 'painted from outside',
+        awaiting_confirmation: 'waiting for the paint automation',
+    };
+    const FAILURE_TEXT = {
+        no_action: 'No ESPHome action',
+        call_failed: 'Call failed',
+        timed_out: 'Call timed out',
+        missed_report: 'No report',
+        dropped: 'Dropped, queue full',
+        superseded: 'Superseded before sending',
+        expired: 'Ran out before sending',
+    };
+
+    // "1A ✓", "Rack 2 · Waiting for power": the words carry the meaning.
+    function boardChipText(board) {
+        const label = String(board.label || board.name || '');
+        const delivery = board.delivery;
+        if (delivery === 'confirmed') return label + ' ✓';
+        if (delivery === 'offline') return label + ' · Offline';
+        const reason = REASON_CHIP[board.pending_reason];
+        if (reason) return label + ' · ' + reason;
+        if (board.firmware === 'older') return label + ' · Unconfirmed (older firmware)';
+        return label + ' · ' + (DELIVERY_TEXT[delivery] || 'Unknown');
+    }
+
+    // How long ago an ISO time was, by this page's clock.
+    function agoText(iso, nowMs) {
+        const at = Date.parse(iso);
+        if (!Number.isFinite(at)) return '';
+        const seconds = Math.max(0, Math.round((nowMs - at) / 1000));
+        if (seconds < 60) return seconds + ' s ago';
+        if (seconds < 3600) return Math.floor(seconds / 60) + ' min ago';
+        if (seconds < 86400) return Math.floor(seconds / 3600) + ' h ago';
+        return Math.floor(seconds / 86400) + ' d ago';
+    }
+
+    function inText(iso, nowMs) {
+        const at = Date.parse(iso);
+        if (!Number.isFinite(at)) return '';
+        const seconds = Math.round((at - nowMs) / 1000);
+        return seconds <= 0 ? 'now' : 'in ' + seconds + ' s';
+    }
+
+    function secondsText(ms) {
+        return (Number(ms) / 1000).toFixed(1) + ' s';
+    }
+
+    // What a tapped chip shows, one line each.
+    function boardDetails(board, nowMs) {
+        const lines = [];
+        const reason = REASON_DETAIL[board.pending_reason];
+        lines.push('Delivery · ' + (DELIVERY_TEXT[board.delivery] || 'Unknown')
+            + (reason && board.delivery !== 'confirmed' ? ', ' + reason : ''));
+        if (board.name && board.name !== board.label) lines.push('Board · ' + board.name);
+        if (board.rows) lines.push('Rows · ' + board.rows);
+        if (board.firmware === 'older') lines.push('Firmware · Older, deliveries unconfirmed');
+        if (board.reserved_a != null) {
+            lines.push('Reserved · ' + Number(board.reserved_a).toFixed(2) + ' A');
+        }
+        if (board.held_outside) lines.push('Held at its maximum until its placement is confirmed');
+        if (board.last_confirmed_at) {
+            lines.push('Last confirmed · ' + agoText(board.last_confirmed_at, nowMs)
+                + (board.last_confirmation_ms != null
+                    ? ', in ' + secondsText(board.last_confirmation_ms) : ''));
+        } else if (board.firmware !== 'older') {
+            lines.push('Last confirmed · not yet');
+        }
+        if (board.slowest_confirmation_ms != null) {
+            lines.push('Slowest confirmation · ' + secondsText(board.slowest_confirmation_ms));
+        }
+        if (board.slow_confirmations) lines.push('Slow confirmations · ' + board.slow_confirmations);
+        if (board.retried != null) lines.push('Retries · ' + board.retried);
+        if (board.last_failure_reason) {
+            lines.push('Last failure · '
+                + (FAILURE_TEXT[board.last_failure_reason] || board.last_failure_reason)
+                + (board.last_failure_at ? ', ' + agoText(board.last_failure_at, nowMs) : ''));
+        }
+        if (board.failing_since) lines.push('Failing since · ' + agoText(board.failing_since, nowMs));
+        if (board.awaiting_since) lines.push('Waiting since · ' + agoText(board.awaiting_since, nowMs));
+        if (board.next_resend_at) lines.push('Next resend · ' + inText(board.next_resend_at, nowMs));
+        if (board.manual_delivery) lines.push('Manual control · ' + board.manual_delivery);
+        return lines;
+    }
+
+    // Half up, as the integration rounds: 23.45 is 23.5, not 23.4.
+    function tenth(value) {
+        return (Math.round(Number(value) * 10 + 1e-6) / 10).toFixed(1);
+    }
+
+    // What one rack adds to a reservation: its boards that have not
+    // confirmed, rows no board reports, Manual control. A board waiting for
+    // power is a consequence, not a cause, and is left out.
+    function rackFactors(rack, manualRacks) {
+        const place = String(rack.location || '');
+        const lines = [];
+        if ((manualRacks || []).indexOf(place) !== -1) lines.push(place + ' · Manual control');
+        (Array.isArray(rack.boards) ? rack.boards : []).forEach((board) => {
+            const label = String(board.label || board.name || '');
+            const own = label === place;
+            const reason = board.pending_reason;
+            let line = null;
+            if (board.delivery === 'confirmed' || reason === 'power_budget'
+                || reason === 'awaiting_request') {
+                line = null;
+            } else if (board.firmware === 'older') {
+                line = 'Older firmware, sends unconfirmed';
+            } else if (board.delivery === 'offline') {
+                line = own ? 'Board offline' : 'Board ' + label + ' offline';
+            } else if (reason === 'topology_incomplete') {
+                line = own ? 'Placement unconfirmed' : 'Placement of ' + label + ' unconfirmed';
+            } else if (reason === 'contested') {
+                line = 'Another controller is sending' + (own ? '' : ' to ' + label);
+            } else if (reason === 'outside_action') {
+                line = (own ? 'Painted' : label + ' painted') + ' from outside CellarTracker';
+            } else {
+                line = own ? 'Waiting for its board' : 'Waiting for board ' + label;
+            }
+            if (line) lines.push(place + ' · ' + line);
+        });
+        if (rack.uncovered_rows) {
+            lines.push(place + ' · Rows ' + rack.uncovered_rows + ' not reported by a board · '
+                + tenth(rack.uncovered_a || 0) + ' A held');
+        }
+        return lines;
+    }
+
+    // "Estimated current · 11.8 / 14.0 A" against the effective budget; a
+    // "Reserved current" when over it or when the estimate is incomplete -
+    // it is no measurement then - with the full value and the actual
+    // reasons, rack by rack (review of 09d111f, P3-2).
+    function powerLine(power, racks, unplaced) {
+        const amps = Number(power.amps) || 0;
+        const budget = Number(power.budget) || 0;
+        const over = amps > budget + 1e-9;
+        const complete = power.complete !== false;
+        const name = over || !complete ? 'Reserved current' : 'Estimated current';
+        const text = name + ' · ' + tenth(amps) + ' / ' + tenth(budget) + ' A';
+        const lines = [];
+        if (over) lines.push('Brighter changes are paused until sufficient power is available.');
+        if (over || !complete) {
+            (racks || []).forEach((rack) => {
+                lines.push(...rackFactors(rack, power.manual_racks));
+            });
+            (unplaced || []).forEach((board) => {
+                lines.push(String(board.label || board.name || '') + ' · Not placed on a rack');
+            });
+            const configured = Number(power.budget_configured);
+            if (over && Number.isFinite(configured) && budget < configured - 1e-9) {
+                lines.push('Budget lowered to ' + tenth(budget) + ' A (configured '
+                    + tenth(configured) + ' A)');
+            }
+        }
+        return { text, lines, over };
+    }
+
     function lightingSummary(rack, secondsLeft) {
         const state = rack && rack.state;
         if (state === 'off') return { label: 'Off', detail: '' };
@@ -1359,6 +1609,11 @@
     // What each rack is showing, from /api/cellartracker/lighting: null
     // until it answers, and for an integration too old to have it.
     let rackLighting = null;
+    // The estimate, and boards on no rack, from the same answer (0.0.48).
+    let rackPower = null;
+    let unplacedBoards = [];
+    // The chip whose details are open ("<rack>|<chip id>"), kept across reads.
+    let openBoardChip = null;
     // When it answered, by this page's clock, to count a locate down from.
     let lightingAt = 0;
     let lightingPoll = null;
@@ -1636,6 +1891,69 @@
         return Math.max(0, rack.seconds_left - (Date.now() - lightingAt) / 1000);
     }
 
+    // A chip per board; tapping one shows (or hides) its details. Only the
+    // page changes: nothing is sent.
+    function appendBoardChips(parent, place, boards, uncovered, uncoveredA) {
+        if (!Array.isArray(boards)) boards = [];
+        if (boards.length === 0 && !uncovered) return;
+        const chips = element('div', 'board-chips');
+        let details = null;
+        boards.forEach((board) => {
+            // The chip's own id: two boards can share a label.
+            const id = String(place) + '|' + String(board.id || board.label || board.name);
+            const open = openBoardChip === id;
+            const chip = element('button', 'board-chip', boardChipText(board));
+            chip.type = 'button';
+            chip.setAttribute('data-delivery', String(board.delivery || 'unknown'));
+            chip.setAttribute('data-failing', board.failing_since ? 'true' : 'false');
+            chip.setAttribute('aria-expanded', open ? 'true' : 'false');
+            chip.addEventListener('click', () => {
+                openBoardChip = openBoardChip === id ? null : id;
+                renderLighting();
+            });
+            chips.appendChild(chip);
+            if (open) {
+                details = element('div', 'board-details');
+                boardDetails(board, Date.now()).forEach((line) => {
+                    details.appendChild(element('div', null, line));
+                });
+            }
+        });
+        if (uncovered) {
+            // Rows no reporting board covers: held at full white.
+            chips.appendChild(element('span', 'board-uncovered',
+                'Rows ' + uncovered + ' · not reported · ' + tenth(uncoveredA || 0) + ' A held'));
+        }
+        parent.appendChild(chips);
+        if (details) parent.appendChild(details);
+    }
+
+    function buildUnplacedRow(boards) {
+        const row = element('div', 'rack-status');
+        row.setAttribute('data-state', 'unknown');
+        const dot = element('span', 'status-dot');
+        dot.setAttribute('aria-hidden', 'true');
+        row.appendChild(dot);
+        const text = element('div', 'status-text');
+        text.appendChild(element('strong', null, 'Boards on no rack'));
+        appendBoardChips(text, '', boards);
+        row.appendChild(text);
+        return row;
+    }
+
+    function renderPower(racks) {
+        const line = document.getElementById('rack-power');
+        const note = document.getElementById('rack-power-note');
+        const shown = rackPower && rackPower.amps != null
+            ? powerLine(rackPower, racks, unplacedBoards) : null;
+        if (line) {
+            line.hidden = shown === null;
+            line.textContent = shown ? shown.text : '';
+            line.setAttribute('data-over', shown && shown.over ? 'true' : 'false');
+        }
+        if (note) note.replaceChildren(...(shown ? shown.lines : []).map((text) => element('div', null, text)));
+    }
+
     function buildStatusRow(rack) {
         const row = element('div', 'rack-status');
         row.setAttribute('data-state', String(rack.state || 'unknown'));
@@ -1647,6 +1965,13 @@
         text.appendChild(element('strong', null, String(rack.location || '')));
         text.appendChild(element('span', 'status-label', summary.label));
         text.appendChild(element('span', 'status-detail', summary.detail));
+        appendBoardChips(text, rack.location, rack.boards, rack.uncovered_rows, rack.uncovered_a);
+        if (Array.isArray(rack.boards) && rack.boards.length) {
+            // A dot that says all is well only when every board confirmed.
+            const sure = !rack.uncovered_rows
+                && rack.boards.every((board) => board.delivery === 'confirmed');
+            row.setAttribute('data-boards', sure ? 'confirmed' : 'uncertain');
+        }
         row.appendChild(text);
         if (rack.state === 'manual' && rack.manual_switch) {
             // The rack's own switch, found by the integration whatever it
@@ -1862,8 +2187,11 @@
         const card = document.getElementById('rack-status-card');
         const list = document.getElementById('rack-status');
         const racks = ledRacks.length === 0 ? [] : rackLighting || [];
-        if (list) list.replaceChildren(...racks.map(buildStatusRow));
+        const rows = racks.map(buildStatusRow);
+        if (racks.length && unplacedBoards.length) rows.push(buildUnplacedRow(unplacedBoards));
+        if (list) list.replaceChildren(...rows);
         if (card) card.hidden = racks.length === 0;
+        renderPower(racks);
         renderBrightness();
         // A running locator counts down on screen, and the panel is read
         // again the moment it should have ended.
@@ -1894,12 +2222,18 @@
             .then((data) => {
                 if (generation !== lightingGeneration) return;
                 rackLighting = Array.isArray(data && data.racks) ? data.racks : [];
+                // Before 0.0.48 there is neither: no power line, no chips.
+                rackPower = data && data.power ? data.power : null;
+                unplacedBoards = Array.isArray(data && data.unplaced_boards)
+                    ? data.unplaced_boards : [];
                 lightingAt = Date.now();
             }, () => {
                 if (generation !== lightingGeneration) return;
                 // An integration from before 0.0.44 has no such endpoint:
                 // the buttons still work, there is just nothing to show.
                 rackLighting = null;
+                rackPower = null;
+                unplacedBoards = [];
             })
             .then(() => {
                 if (generation !== lightingGeneration) return;

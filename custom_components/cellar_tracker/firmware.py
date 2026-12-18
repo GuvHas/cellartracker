@@ -46,6 +46,11 @@ def _key(version: str) -> tuple[int, int, int, str] | None:
     return int(match[1]), int(match[2]), int(match[3]), match[4]
 
 
+def version_key(version: str) -> tuple[int, int, int, str] | None:
+    """A release as comparable numbers, or None when it cannot be read."""
+    return _key(version)
+
+
 def is_older(installed: str, expected: str) -> bool:
     """Whether `installed` is behind `expected`. Unreadable counts as behind."""
     have, want = _key(installed), _key(expected)

@@ -49,6 +49,10 @@ CPP_BLOCKS = (
     "pulse_colour",
     "paint_pulse",
     "start_locate",
+    "report_crc32",
+    "picture_text",
+    "report_text",
+    "take_v2",
 )
 
 

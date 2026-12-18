@@ -107,7 +107,19 @@ def test_each_rack_says_what_it_is_showing():
         "bottles": [],
         "manual_switch": None,
         "lighting_sensor": None,
+        "boards": [],
+        "uncovered_rows": "",
+        "uncovered_a": 0.0,
     }
+
+
+def test_the_answer_carries_the_estimate_and_the_effective_budget():
+    _, _, view = make()
+    _, payload = get(view)
+    power = payload["power"]
+    assert power["budget"] == 14.0
+    assert {"amps", "budget_configured", "complete", "uncertain_racks", "unseen_a"} <= set(power)
+    assert payload["unplaced_boards"] == []
 
 
 def test_a_locate_says_where_what_and_how_long_is_left(clock):

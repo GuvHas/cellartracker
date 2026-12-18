@@ -18,8 +18,9 @@ measuring a strand, the fuses or the boards' limits.
 
 The rows are the rack's own: a bin is ``BIN_WIDTH_MM`` of strip at
 ``STRIP_DENSITY`` LEDs a metre, split between bins exactly as the boards'
-``bin_first_led`` does, and the boards scale colours as their
-``scale_colour`` does.
+``bin_first_led`` does - counted from the end DIN enters at (``din_column``;
+rack 2 is fed from bin 7), the dearer of both ends when that is not known -
+and the boards scale colours as their ``scale_colour`` does.
 """
 
 from __future__ import annotations
@@ -68,6 +69,29 @@ def row_leds(rack: Rack) -> int:
     return bin_first_led(rack.cols)
 
 
+#: Where DIN enters a row: its ``din_column`` (1, or the last column), or
+#: None when it is not known.
+Feed = int | None
+
+
+def bin_led_counts(cols: int, col: int, feed: Feed) -> tuple[int, int]:
+    """(least, most) LEDs logical column ``col`` owns on a row of ``cols``
+    bins, as the boards' ``bin_first_led`` counts them: from the column DIN
+    enters at, the column mirrored first when that is not 1. A bin is 5.7
+    LEDs, so which bins get 5 depends on the feed end; not knowing it, the
+    cheaper and the dearer of both."""
+    plain = bin_leds(col)
+    mirrored = bin_leds(cols - 1 - col)
+    if feed is None:
+        return min(plain, mirrored), max(plain, mirrored)
+    count = plain if feed == 1 else mirrored
+    return count, count
+
+
+def _feed(feeds: Sequence[Feed] | None, row: int) -> Feed:
+    return None if feeds is None else feeds[row]
+
+
 def scale_channel(value: int, level: int) -> int:
     """One channel at ``level`` %, as the boards' scale_colour: lit stays lit."""
     at = min(100, max(1, level))
@@ -81,26 +105,55 @@ def _colour_ma(colour: Sequence[int], level: int, leds: int) -> float:
     return leds * MA_PER_FULL_CHANNEL * lit / 255
 
 
-def picture_rows(rack: Rack, grid: str, level: int, ambient: Sequence[int]) -> Rows:
-    """mA per row for ``grid`` at ``level`` %, standing current included."""
+def picture_rows(
+    rack: Rack,
+    grid: str,
+    level: int,
+    ambient: Sequence[int],
+    feeds: Sequence[Feed] | None = None,
+    *,
+    least: bool = False,
+) -> Rows:
+    """mA per row for ``grid`` at ``level`` %, standing current included.
+
+    ``feeds``: each row's feed end (None: none known, every row). A row whose
+    feed is not known costs the dearer of its two orientations, or with
+    ``least`` the cheaper one."""
     rows = []
     for r in range(rack.rows):
-        total = row_leds(rack) * IDLE_MA_PER_LED
-        for c in range(rack.cols):
-            state = grid[r * rack.cols + c].upper() if r * rack.cols + c < len(grid) else "."
-            colour = tuple(ambient) if state == "W" else PALETTE.get(state)
-            if colour is not None:
-                total += _colour_ma(colour, level, bin_leds(c))
-        rows.append(total)
+        feed = _feed(feeds, r)
+        ends: tuple[int, ...] = (feed,) if feed is not None else (1, rack.cols)
+        totals = [_row_ma(rack, grid, r, level, ambient, end) for end in ends]
+        rows.append(min(totals) if least else max(totals))
     return tuple(rows)
 
 
-def locator_rows(rack: Rack, cell: tuple[int, int], level: int) -> Rows:
+def _row_ma(rack: Rack, grid: str, r: int, level: int, ambient: Sequence[int], feed: int) -> float:
+    total = row_leds(rack) * IDLE_MA_PER_LED
+    for c in range(rack.cols):
+        index = r * rack.cols + c
+        state = grid[index].upper() if index < len(grid) else "."
+        colour = tuple(ambient) if state == "W" else PALETTE.get(state)
+        if colour is not None:
+            total += _colour_ma(colour, level, bin_led_counts(rack.cols, c, feed)[0])
+    return total
+
+
+def locator_rows(
+    rack: Rack,
+    cell: tuple[int, int],
+    level: int,
+    feeds: Sequence[Feed] | None = None,
+    *,
+    least: bool = False,
+    colour: Sequence[int] = LOCATOR_COLOUR,
+) -> Rows:
     """mA per row while ``cell`` is located: one bin lit, the rest dark."""
     rows = [row_leds(rack) * IDLE_MA_PER_LED] * rack.rows
     row, col = cell
     if 0 <= row < rack.rows and 0 <= col < rack.cols:
-        rows[row] += _colour_ma(LOCATOR_COLOUR, level, bin_leds(col))
+        leds = bin_led_counts(rack.cols, col, _feed(feeds, row))[0 if least else 1]
+        rows[row] += _colour_ma(colour, level, leds)
     return tuple(rows)
 
 
@@ -133,13 +186,16 @@ class RackLoad:
     locator: tuple[int, int] | None
     locator_level: int
     fixed: int | None = None
+    #: Each row's feed end, as its board's din_column (None: not known, so
+    #: each row at its dearer orientation).
+    feeds: tuple[Feed, ...] | None = None
 
 
 def load_rows(load: RackLoad, level: int, ambient: Sequence[int]) -> Rows:
     grid = load.grid or "." * load.rack.cells
-    rows = picture_rows(load.rack, grid, level, ambient)
+    rows = picture_rows(load.rack, grid, level, ambient, load.feeds)
     if load.locator is not None:
-        rows = reserve(rows, locator_rows(load.rack, load.locator, load.locator_level))
+        rows = reserve(rows, locator_rows(load.rack, load.locator, load.locator_level, load.feeds))
     return rows
 
 

@@ -1,0 +1,6 @@
+# tests_ha/ on the newest Home Assistant the plugin is built for:
+# pytest-homeassistant-custom-component 0.13.375 pins 2026.10.4. Python 3.14.
+# Raise this pin to follow Home Assistant.
+pytest-homeassistant-custom-component==0.13.375
+cellartracker==1.1.1
+PyYAML>=6.0

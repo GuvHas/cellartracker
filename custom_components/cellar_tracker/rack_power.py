@@ -29,15 +29,24 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, EVENT_RACK_LOCATE, EVENT_RACK_MANUAL, EVENT_RACK_PAINT
+from .board_power import Want, WantLocator
+from .board_protocol import Legacy
+from .board_protocol import Levels as BoardLevels
+from .const import (
+    DOMAIN,
+    EVENT_RACK_LOCATE,
+    EVENT_RACK_MANUAL,
+    EVENT_RACK_PAINT,
+    SIGNAL_BOARD_LINK,
+)
 from .lighting import LightingOptions
 from .power import (
     Display,
@@ -92,6 +101,15 @@ class _Power:
     loads: dict[str, RackLoad] = field(default_factory=dict)
     # What each rack's boards were last allowed to be sent.
     admitted: dict[str, Picture] = field(default_factory=dict)
+    # A rack of older boards the controller sends to through events: what
+    # it last sent, picture and levels (docs 8.6).
+    shown: dict[str, tuple[Picture, _Sent]] = field(default_factory=dict)
+    # Its newest send's number: the paint blueprint makes a send's calls
+    # only while it is still this one.
+    send: dict[str, int] = field(default_factory=dict)
+    # Each rack's locator hold end on the link's clock, turned from the wall
+    # clock once per locator: (revision, wall-clock end, link-clock end).
+    deadlines: dict[str, tuple[object, Any, float]] = field(default_factory=dict)
     # Something asked for is waiting for room in the budget.
     hold: bool = False
     cancel_step: Callable[[], None] | None = None
@@ -100,6 +118,8 @@ class _Power:
     busy: bool = False
     # The estimate the sensors were last told about.
     published: float | None = None
+    #: Who sent to each rack when the grid sensors were last told (docs 8.6).
+    drivers: dict[str, str] = field(default_factory=dict)
     # Racks back to Automatic whose boards were told so while the picture
     # that would have ended Manual control waits for room.
     released: set[str] = field(default_factory=set)
@@ -128,6 +148,8 @@ def levels_revision(hass: HomeAssistant, location: str) -> int:
 
 def levels_attribute(hass: HomeAssistant, location: str) -> dict[str, Any]:
     sent = _sent(hass, location)
+    if rack_driver(hass, location) == "events":
+        sent = _shown(hass, location)[1]
     return {
         "overview": sent.level,
         "locate": sent.locate,
@@ -155,7 +177,7 @@ def _locator_key(found: Locator | None) -> tuple[object, ...] | None:
     return None if found is None else (found.bin, found.colour, found.until, found.revision)
 
 
-def _budget_a(coordinator: Any) -> float:
+def rack_budget_a(coordinator: Any) -> float:
     """The budget the racks are kept in: the one configured, but never below
     what they can draw at 1 % (power.least_budget_a), which the options
     refuse; a rack line made bigger since can still get there."""
@@ -209,7 +231,65 @@ def admitted(hass: HomeAssistant, location: str) -> Picture | None:
     """What the rack's boards were last allowed to be sent: the picture a
     sync repaints and a board that reconnects gets back. None before the
     budget follows the racks."""
+    if rack_driver(hass, location) == "events":
+        return _shown(hass, location)[0]
     return _power(hass).admitted.get(location_key(location))
+
+
+def _shown(hass: HomeAssistant, location: str) -> tuple[Picture, _Sent]:
+    """What the controller last sent a rack of older boards. Before its first
+    send: dark at 1 %, so an older paint blueprint repainting the grid
+    sensor's attributes can only take the rack down (docs 8.6)."""
+    state = _power(hass)
+    key = location_key(location)
+    found = state.shown.get(key)
+    if found is not None:
+        return found
+    rack = _rack(state, key)
+    cells = rack.cells if rack is not None else 0
+    return Picture("." * cells, None, 0), _Sent(level=1, locate=1)
+
+
+def legacy_send_number(hass: HomeAssistant, location: str) -> int | None:
+    """The newest send to a rack of older boards (None: none, or not such a
+    rack): the grid sensor's ``send``, checked by the paint blueprint before
+    each call of a send (docs 8.6)."""
+    if rack_driver(hass, location) != "events":
+        return None
+    return _power(hass).send.get(location_key(location))
+
+
+def _rack(state: _Power, key: str) -> Any:
+    for rack in getattr(state.coordinator, "racks", ()):
+        if location_key(rack.location) == key:
+            return rack
+    return None
+
+
+def _legacy_shown(hass: HomeAssistant, location: str, op: int, actions: list[Legacy]) -> None:
+    """The controller's send to a rack of older boards: the grid sensor shows
+    it from now on (an older blueprint may repaint it; never anything else)."""
+    state = _power(hass)
+    key = location_key(location)
+    picture, levels = _shown(hass, location)
+    levels = replace(levels)
+    for action in actions:
+        if action.action == "replace_rack_levels":
+            picture = Picture(action.grid, None, picture.revision + 1)
+        elif action.action == "light_bin":
+            until = None
+            if action.seconds > 0:
+                until = dt_util.utcnow() + timedelta(seconds=action.seconds)
+            found = Locator(action.bin, until, action.colour, op)
+            picture = replace(picture, locator=found, revision=picture.revision + 1)
+        if action.levels is not None and action.action in ("replace_rack_levels", "set_levels"):
+            new = (action.levels.level, action.levels.locate, action.levels.ambient)
+            if new != levels.levels:
+                levels.level, levels.locate, levels.ambient = new
+                levels.revision += 1
+    state.shown[key] = (picture, levels)
+    state.send[key] = op
+    async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
 
 
 def rebalance(hass: HomeAssistant, *, settled: bool = False) -> None:
@@ -235,7 +315,16 @@ def _prune(state: _Power, coordinator: Any) -> None:
     Kept across an ordinary reload: the boards did not reload with it.
     """
     racks = {location_key(rack.location): rack for rack in getattr(coordinator, "racks", ())}
-    for table in (state.racks, state.displays, state.admitted, state.loads):
+    tables = (
+        state.racks,
+        state.displays,
+        state.admitted,
+        state.loads,
+        state.shown,
+        state.send,
+        state.deadlines,
+    )
+    for table in tables:
         for key in [key for key in table if key not in racks]:
             del table[key]
     for key in [key for key, d in state.displays.items() if d.last.rack != racks[key]]:
@@ -251,6 +340,90 @@ def _differs(sent: Picture, asked: Picture) -> bool:
     )
 
 
+def _driving_link(hass: HomeAssistant) -> Any:
+    """The board link, when it drives the racks (docs 8.6); else None."""
+    from .board_link import board_link
+
+    link = board_link(hass)
+    coordinator = _power(hass).coordinator
+    racks = list(getattr(coordinator, "racks", ()))
+    if link is None or not racks or link.driver(racks[0].location) is None:
+        return None
+    return link
+
+
+def rack_driver(hass: HomeAssistant, location: str) -> str:
+    """Who sends to the rack: ``boards`` (the integration calls its 0.0.48
+    boards), ``events`` (the power controller sends a legacy rack's actions as
+    events to the paint blueprint) or ``blueprint`` (as in 0.0.47)."""
+    from .board_link import board_link
+
+    link = board_link(hass)
+    found = None if link is None else link.driver(location)
+    return found or "blueprint"
+
+
+def _drive(
+    hass: HomeAssistant,
+    state: _Power,
+    coordinator: Any,
+    link: Any,
+    loads: dict[str, RackLoad],
+    requests: dict[str, Picture],
+    now: datetime,
+) -> None:
+    """Hand every rack to the power controller: what it is asked for, at
+    the effective levels. The controller admits and sends; nothing here
+    fires a rack event."""
+    ambient = _options(coordinator).ambient_rgb
+    budget_a = rack_budget_a(coordinator)
+    manual_keys = {key for key, load in loads.items() if load.fixed is not None}
+    held_a = link.reserved_for([loads[key].rack.location for key in sorted(manual_keys)])
+    room = budget_a - link.ctrl.external_a - held_a
+    automatic = {key: load for key, load in loads.items() if key not in manual_keys}
+    target_level = effective_levels(automatic, ambient, room) if automatic else {}
+    clock = link.clock()
+    changed = False
+    for key, load in loads.items():
+        asked = requests[key]
+        sent = state.racks.setdefault(key, _Sent())
+        if key not in manual_keys:
+            wanted = (target_level[key], load.locator_level, ambient)
+            if wanted != sent.levels:
+                sent.level, sent.locate, sent.ambient = wanted
+                sent.revision += 1
+                changed = True
+        if asked.grid is None:
+            continue
+        found = asked.locator
+        wanted_locator = None
+        if found is not None:
+            until = None
+            if found.until is not None:
+                # Converted once per locator: the two clocks are read a
+                # moment apart on every rebalance, and a deadline that moved
+                # by that moment would be a new request to the controller.
+                kept = state.deadlines.get(key)
+                if kept is not None and kept[:2] == (found.revision, found.until):
+                    until = kept[2]
+                else:
+                    until = clock + (found.until - now).total_seconds()
+                    state.deadlines[key] = (found.revision, found.until, until)
+            wanted_locator = WantLocator(found.bin, found.colour, until, found.revision)
+        if state.admitted.get(key) != asked:
+            state.admitted[key] = asked
+            changed = True
+        link.legacy_sink = lambda *sent: _legacy_shown(hass, *sent)
+        link.want(
+            load.rack.location,
+            Want(asked.grid, wanted_locator, BoardLevels(*sent.levels), manual=key in manual_keys),
+        )
+    if changed:
+        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
+    link.send_due()
+    _schedule_expiry(hass, state, requests, now)
+
+
 def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled: bool) -> None:
     options = _options(coordinator)
     ambient = options.ambient_rgb
@@ -258,7 +431,11 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
     loads, requests = _loads(hass, coordinator)
     state.loads = loads
     now = dt_util.utcnow()
-    budget_a = _budget_a(coordinator)
+    link = _driving_link(hass)
+    if link is not None:
+        _drive(hass, state, coordinator, link, loads, requests, now)
+        return
+    budget_a = rack_budget_a(coordinator)
     # A rack under Manual control keeps everything its boards may show
     # reserved, at the levels they have; the others share what is left.
     held = {key for key, load in loads.items() if load.fixed is not None and key in state.displays}
@@ -468,6 +645,8 @@ def send_event(hass: HomeAssistant, location: str, event_type: str, data: dict[s
     budget sends every rack what it is asked for itself (rebalance).
     """
     state = _power(hass)
+    if rack_driver(hass, location) != "blueprint":
+        return  # the power controller sends it (rebalance hands it over)
     if state.coordinator is None or location_key(location) not in state.displays:
         hass.bus.async_fire(event_type, data)
 
@@ -517,17 +696,46 @@ def estimate(hass: HomeAssistant) -> dict[str, Any]:
         if not manual(hass, rack.location)
         and levels(hass, rack.location) < lighting(hass, rack.location).brightness
     ]
+    amps, uncertain, unseen = _amps(state), [], 0.0
+    link = _driving_link(hass)
+    if link is not None:
+        # The controller decides what is admitted: its reservation is the
+        # estimate (Gustav's re-review of 62c7916, P2), boards and rows it
+        # cannot see included.
+        reserved, uncertain, unseen = link.estimate()
+        amps = round(reserved, 2)
     return {
         # Everything the boards may show until they settle, reserved.
-        "amps": _amps(state),
-        "budget": _budget_a(coordinator),
+        "amps": amps,
+        "budget": rack_budget_a(coordinator),
         "budget_configured": _options(coordinator).budget_a,
         # Rows set by hand under Manual control are not the integration's
-        # to know: their rack is counted as it was before.
-        "complete": not manual_racks,
+        # to know: their rack is counted as it was before. Nor is what a
+        # board shows that has not confirmed it (or cannot).
+        "complete": not manual_racks and not uncertain,
         "manual_racks": manual_racks,
         "limited_racks": limited,
+        "uncertain_racks": uncertain,
+        "unseen_a": round(unseen, 2),
     }
+
+
+def _drivers(hass: HomeAssistant, coordinator: Any) -> dict[str, str]:
+    return {r.location: rack_driver(hass, r.location) for r in getattr(coordinator, "racks", ())}
+
+
+def _ownership(hass: HomeAssistant) -> None:
+    """The board link reconfigured (ownership, topology, external
+    reservation): work the racks out again at once, and have the grid sensors
+    republish when who sends to a rack changed."""
+    state = _power(hass)
+    if state.coordinator is None:
+        return
+    rebalance(hass)
+    drivers = _drivers(hass, state.coordinator)
+    if drivers != state.drivers:
+        state.drivers = drivers
+        async_dispatcher_send(hass, SIGNAL_RACK_LIGHTS)
 
 
 def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[], None]:
@@ -540,9 +748,19 @@ def async_setup_rack_power(hass: HomeAssistant, coordinator: Any) -> Callable[[]
     add_listener = getattr(coordinator, "async_add_listener", None)
     if callable(add_listener):
         remove_listener = add_listener(lambda: rebalance(hass))
+
+    @callback
+    def _on_board_link() -> None:
+        # On the event loop (a plain function would be an executor job:
+        # Gustav's re-review of 7d0895e, P1).
+        _ownership(hass)
+
+    remove_link = async_dispatcher_connect(hass, SIGNAL_BOARD_LINK, _on_board_link)
+    state.drivers = _drivers(hass, coordinator)
     rebalance(hass)
 
     def undo() -> None:
+        remove_link()
         if remove_listener is not None:
             remove_listener()
         for cancel in (state.cancel_step, state.cancel_expiry):

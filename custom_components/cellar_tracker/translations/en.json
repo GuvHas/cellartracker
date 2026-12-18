@@ -169,6 +169,171 @@
           },
           "limited_racks": {
             "name": "Racks held back by the budget"
+          },
+          "uncertain_racks": {
+            "name": "Racks not confirmed"
+          },
+          "unseen_a": {
+            "name": "Reserved for boards not seen"
+          }
+        }
+      },
+      "board_delivery": {
+        "name": "Delivery",
+        "state": {
+          "confirmed": "Confirmed",
+          "pending": "Pending",
+          "unknown": "Unknown",
+          "unconfirmed": "Unconfirmed",
+          "offline": "Offline"
+        },
+        "state_attributes": {
+          "pending_reason": {
+            "name": "Pending reason",
+            "state": {
+              "awaiting_report": "Waiting for the board's report",
+              "dispatch_failed": "Call to the board failed",
+              "awaiting_session": "Connecting to the board",
+              "power_budget": "Waiting for power",
+              "contested": "Another controller is sending",
+              "topology_incomplete": "Placement not confirmed",
+              "awaiting_request": "Nothing asked yet",
+              "outside_action": "Painted from outside",
+              "awaiting_confirmation": "Waiting for the paint automation",
+              "awaiting_dispatch": "Queued for the board"
+            }
+          },
+          "rack": {
+            "name": "Rack"
+          },
+          "rows": {
+            "name": "Rows"
+          },
+          "firmware": {
+            "name": "Firmware"
+          },
+          "status": {
+            "name": "Directory status"
+          },
+          "reserved_a": {
+            "name": "Reserved current"
+          },
+          "behind": {
+            "name": "Behind"
+          },
+          "confirmed_picture": {
+            "name": "Confirmed picture"
+          },
+          "confirmed_levels": {
+            "name": "Confirmed levels"
+          },
+          "last_report_at": {
+            "name": "Last report"
+          },
+          "last_confirmed_at": {
+            "name": "Last confirmed"
+          },
+          "failing_since": {
+            "name": "Failing since"
+          },
+          "last_failure_at": {
+            "name": "Last failure"
+          },
+          "last_failure_reason": {
+            "name": "Last failure reason"
+          },
+          "last_confirmation_ms": {
+            "name": "Last confirmation time"
+          },
+          "slowest_confirmation_ms": {
+            "name": "Slowest confirmation time"
+          },
+          "slow_confirmations": {
+            "name": "Slow confirmations"
+          },
+          "sent": {
+            "name": "Sent"
+          },
+          "retried": {
+            "name": "Retried"
+          },
+          "failed": {
+            "name": "Failed calls"
+          },
+          "timed_out": {
+            "name": "Timed-out calls"
+          },
+          "dropped": {
+            "name": "Dropped commands"
+          },
+          "outside_actions": {
+            "name": "Outside actions"
+          },
+          "held_outside": {
+            "name": "Held outside the controller"
+          },
+          "suspect": {
+            "name": "Hardware in doubt"
+          },
+          "queued": {
+            "name": "Queued commands"
+          },
+          "unanswered": {
+            "name": "Commands awaiting a report"
+          }
+        }
+      },
+      "rack_delivery": {
+        "name": "{location} delivery",
+        "state": {
+          "confirmed": "Confirmed",
+          "pending": "Pending",
+          "unknown": "Unknown",
+          "unconfirmed": "Unconfirmed",
+          "offline": "Offline"
+        },
+        "state_attributes": {
+          "pending_reason": {
+            "name": "Pending reason",
+            "state": {
+              "awaiting_report": "Waiting for the board's report",
+              "dispatch_failed": "Call to the board failed",
+              "awaiting_session": "Connecting to the board",
+              "power_budget": "Waiting for power",
+              "contested": "Another controller is sending",
+              "topology_incomplete": "Placement not confirmed",
+              "awaiting_request": "Nothing asked yet",
+              "outside_action": "Painted from outside",
+              "awaiting_confirmation": "Waiting for the paint automation",
+              "awaiting_dispatch": "Queued for the board"
+            }
+          },
+          "reserved_a": {
+            "name": "Reserved current"
+          },
+          "awaiting_since": {
+            "name": "Awaiting since"
+          },
+          "last_send": {
+            "name": "Last send"
+          },
+          "last_confirmed": {
+            "name": "Last confirmed send"
+          },
+          "last_confirmed_at": {
+            "name": "Last confirmed"
+          },
+          "next_resend_at": {
+            "name": "Next resend"
+          },
+          "manual_delivery": {
+            "name": "Manual control delivery"
+          },
+          "sent": {
+            "name": "Sent"
+          },
+          "driver": {
+            "name": "Driven by"
           }
         }
       }
@@ -308,6 +473,20 @@
           "description": "The brightness of a located bin in percent, 1-100, whatever the rack's own brightness."
         }
       }
+    },
+    "forget_board": {
+      "name": "Forget a rack board",
+      "description": "Forgets a rack board that has been removed from Home Assistant for good, so its rows stop being held as unknown. Only a board shown as gone in Repairs can be forgotten; the Repairs notice names its key.",
+      "fields": {
+        "board": {
+          "name": "Board",
+          "description": "The board's key from the Repairs notice, for example mac:aa:bb:cc:dd:ee:ff."
+        }
+      }
+    },
+    "accept_board_history": {
+      "name": "Accept lost rack board records",
+      "description": "Use only after Repairs says what cellartracker knew about the rack boards was lost. Accepts that it cannot be restored: boards that are present place themselves again, and boards that are gone are no longer waited for. Restore .storage from a backup instead if you can."
     }
   },
   "exceptions": {
@@ -325,12 +504,84 @@
     },
     "custom_is_not_a_preset": {
       "message": "Custom is shown when the brightness matches no preset; pick a preset or set the brightness instead."
+    },
+    "board_not_missing": {
+      "message": "Board {board} is not one that has gone from Home Assistant, so there is nothing to forget. Only a board shown as gone in Repairs can be forgotten."
+    },
+    "board_forget_not_saved": {
+      "message": "Board {board} is forgotten for now, but that could not be saved and is being retried. If Home Assistant restarts before it is saved, the board comes back as missing; forget it again then."
+    },
+    "boards_not_recovered": {
+      "message": "Board {board} cannot be forgotten yet: what is known about the rack boards could not be read from storage, and forgetting now could erase other boards. This is retried automatically; try again in a few minutes."
+    },
+    "boards_not_recovered_yet": {
+      "message": "The rack board records cannot be read right now; this is retried automatically. Nothing is lost yet, so there is nothing to accept."
     }
   },
   "issues": {
     "firmware_outdated": {
       "title": "Re-flash {name}",
       "description": "The rack controller **{name}** runs the cellartracker {installed} configuration, but this release expects {expected}. Update its configuration in the ESPHome Device Builder to the {expected} example (or move its `packages:` tag to {expected}), then press Install. This notice goes away once the board reconnects with the new firmware."
+    },
+    "board_missing": {
+      "title": "{name} has gone from Home Assistant",
+      "description": "The rack board **{name}** used to report what it shows ({location}, rows {rows}), but it is no longer in Home Assistant. Until it returns, cellartracker treats those rows as unknown and keeps their full current reserved, so the rest of the rack is not dimmed by guesswork. Re-add the board in the ESPHome integration, or, if it is gone for good, call the `cellar_tracker.forget_board` action with board `{board}`. This notice goes away by itself either way."
+    },
+    "board_reporting_disabled": {
+      "title": "Display state of {name} is disabled",
+      "description": "The **Display state** sensor of the rack board **{name}** is disabled, so cellartracker cannot confirm what the board shows. Its rows ({rows}) are treated as unknown and keep their full current reserved. Enable the sensor under Settings > Devices & services > ESPHome > {name}. This notice goes away once the sensor is enabled."
+    },
+    "board_invalid_report": {
+      "title": "{name} sends a report cellartracker cannot read",
+      "description": "The rack board **{name}** publishes a Display state that cellartracker refuses (reason: {reason}). Its rows are treated as unknown and keep their full current reserved. Re-flash the board with the configuration of this release. This notice goes away once a readable report arrives."
+    },
+    "board_unknown_location": {
+      "title": "{name} reports a rack that is not set up",
+      "description": "The rack board **{name}** says it sits in **{location}**, but the LED racks option names no such rack. Fix the board's `rack_location` substitution to match a CellarTracker Location (for example `Rack 1`), or add the rack to the LED racks option. Until then cellartracker does not know which rows the board lights, so it treats them as unknown. This notice goes away once the two agree."
+    },
+    "board_wrong_dimensions": {
+      "title": "{name} disagrees about the size of {location}",
+      "description": "The rack board **{name}** reports {location} as {shape} (rows x columns), but the LED racks option says {expected}. Until they agree, cellartracker does not trust the board's rows and treats the whole rack as unknown. Correct the board's substitutions or the LED racks option. This notice goes away once they match."
+    },
+    "rack_rows_overlap": {
+      "title": "Two boards light the same rows of {location}",
+      "description": "In **{location}**, rows {rows} are claimed by more than one board ({boards}). cellartracker treats those rows as unknown and keeps their full current reserved. Check each board's `first_row` and `row_count` substitutions. This notice goes away once every row has one board."
+    },
+    "rack_rows_missing": {
+      "title": "No board lights rows {rows} of {location}",
+      "description": "In **{location}**, no board that reports its picture claims rows {rows}. cellartracker treats those rows as unknown and keeps their full current reserved. Check that every board of the rack is online, enabled and flashed with this release. This notice goes away once each row has a board."
+    },
+    "board_display_state_ambiguous": {
+      "title": "{name} has more than one Display state sensor",
+      "description": "The rack board **{name}** has several sensors that look like its Display state, so cellartracker cannot tell which report is the board's. Its rows are treated as unknown and keep their full current reserved. Remove the stale sensor under Settings > Devices & services > ESPHome > {name}. This notice goes away once one is left."
+    },
+    "board_unplaced": {
+      "title": "{name} has not said where it sits",
+      "description": "The rack board **{name}** runs firmware that reports what it shows, but cellartracker has no confirmed Location and rows for it yet. Until it does, the board is reserved at a full board's current and no rack it could be on falls back to the old 2 s settling. Check that the board is online and that its Display state sensor is enabled. This notice goes away once the board's report is confirmed."
+    },
+    "board_history_lost": {
+      "title": "Rack board records were lost",
+      "description": "What cellartracker knew about the rack boards could not be read back in full ({reason}). A board that is absent right now may still exist, so no rack falls back to the old 2 s settling and unplaced boards stay reserved at a full board's current. Restore both `.storage/cellar_tracker.boards` and `.storage/cellar_tracker.boards_mirror` from the same backup and restart, or, if that is not possible, call the `cellar_tracker.accept_board_history` action. This notice stays until one of the two is done."
+    },
+    "board_session_contested": {
+      "title": "Another controller keeps taking rack board {board}",
+      "description": "Rack board {board} was taken over by another controller several times in the last few minutes: something other than this Home Assistant (a second instance, a test system, a restored copy left running) is sending it commands. Commands from the other controller cannot land on this one's session, but two controllers cannot share one power budget, so while this lasts the board is held at its maximum power reservation and no rack is made brighter. Stop the other controller; this issue clears once the board has been held for 10 minutes without being taken. See docs/board-protocol.md, section 5.2."
+    },
+    "paint_blueprint_outdated": {
+      "title": "Re-import the CellarTracker paint blueprint",
+      "description": "An automation still uses a paint blueprint from before CellarTracker 0.0.48: {blueprints}. CellarTracker now sends to boards on 0.0.48 firmware itself, and to a rack of older boards through the new blueprint, which confirms every send. The older copy keeps sending to every board of its rack by itself, outside the power budget, and confirms nothing, so its rack's power stays reserved and its sends are repeated. Re-import the blueprint (Settings > Automations & scenes > Blueprints > the paint blueprint > Re-import blueprint); this issue clears once no automation uses an older copy. See docs/board-protocol.md, section 8.6."
+    },
+    "rack_sends_unconfirmed": {
+      "title": "The paint automation is not confirming sends",
+      "description": "Sends to {racks} have not been confirmed for over a minute. These racks' boards run older firmware, so CellarTracker sends to them through the rack's \"paint a wine rack\" automation, which confirms each send once it has made its calls. Until it does, everything the send may have lit stays reserved in the power budget and the send is repeated. Check that the rack has a paint automation from the current blueprint, that it is on, and that its boards are reachable (a call that fails is not confirmed). See docs/board-protocol.md, section 8.6."
+    },
+    "board_outside_actions": {
+      "title": "Something other than CellarTracker painted {boards}",
+      "description": "{boards} reported an action that CellarTracker did not send. CellarTracker sends to these boards itself; an older paint blueprint, or an automation of your own calling the board's light_rack, replace_rack, light_bin or similar actions, now paints outside the power budget. CellarTracker reserves everything the board may show until it has repainted it. Re-import the paint blueprint, or stop the automation; this issue clears after 10 minutes without another such action. See docs/board-protocol.md, section 8.6."
+    },
+    "board_unconfirmed": {
+      "title": "Boards are not confirming what they were sent",
+      "description": "{boards} have not confirmed what CellarTracker sent them for over a minute: their commands went unanswered, the calls to them failed, or their session could not be established while they report. Everything they may show stays reserved in the power budget and the commands are repeated. Check that the boards are powered and connected to Home Assistant (their ESPHome devices). This issue clears itself once they confirm. A board waiting for power never raises it. See docs/board-protocol.md, section 8.7."
     }
   },
   "selector": {

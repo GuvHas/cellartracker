@@ -180,11 +180,16 @@ class CellarTrackerLightingView(_CellarTrackerView):
         """Handle GET request for the racks' lighting."""
         # Imported here: sensor.py imports the coordinator, which this module
         # must not pull in at import time.
+        from .board_link import rack_boards
+        from .rack_power import estimate
         from .sensor import rack_slug
 
         coordinator = self._coordinator(request)
         if coordinator is None:
             return web.json_response({"racks": []}, headers=PRIVATE_HEADERS)
+        # Read from what the link last published: answering sends nothing to
+        # any board, however often the page asks (docs 8.7 section 5).
+        boards = rack_boards(self.hass)
         entries: list[CellarTrackerConfigEntry] = self.hass.config_entries.async_entries(DOMAIN)
         entry_id = next(
             (e.entry_id for e in entries if getattr(e, "runtime_data", None) is coordinator), ""
@@ -212,9 +217,21 @@ class CellarTrackerLightingView(_CellarTrackerView):
                     "lighting_sensor": registry.async_get_entity_id(
                         "sensor", DOMAIN, f"{entry_id}_rack_lighting_{slug}"
                     ),
+                    **boards["racks"].get(
+                        rack.location, {"boards": [], "uncovered_rows": "", "uncovered_a": 0.0}
+                    ),
                 }
             )
-        return web.json_response({"racks": racks}, headers=PRIVATE_HEADERS)
+        return web.json_response(
+            {
+                "racks": racks,
+                # The estimate and the effective budget, as the rack current
+                # sensor shows them.
+                "power": estimate(self.hass),
+                "unplaced_boards": boards["unplaced"],
+            },
+            headers=PRIVATE_HEADERS,
+        )
 
 
 class CellarTrackerDashboardView(HomeAssistantView):

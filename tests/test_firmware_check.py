@@ -186,6 +186,8 @@ def setup_hass(monkeypatch):
     import cellar_tracker
 
     class _Coordinator:
+        racks: list = []
+
         async def async_config_entry_first_refresh(self):
             return None
 
@@ -214,7 +216,20 @@ def test_a_board_that_reconnects_is_checked_again(setup_hass):
 def test_unloading_stops_listening(setup_hass):
     entry = ConfigEntry()
     asyncio.run(async_setup_entry(setup_hass, entry))
-    assert [kind for kind, _ in setup_hass.bus.listeners] == [REGISTRY_UPDATED]
+    # The board directory's own and the power link's first (0.0.48: who owns
+    # the racks is settled before anything is shown), then the firmware
+    # check's.
+    assert [kind for kind, _ in setup_hass.bus.listeners] == [
+        REGISTRY_UPDATED,
+        "entity_registry_updated",
+        "state_changed",
+        "state_changed",
+        REGISTRY_UPDATED,  # the power link follows older boards itself (4B)
+        "entity_registry_updated",
+        "cellartracker_rack_sent",  # and the paint blueprint's confirmations
+        "automation_reloaded",  # and older paint blueprints still in use
+        REGISTRY_UPDATED,
+    ]
     # The update listener is registered the same way but takes arguments;
     # what Home Assistant calls at unload are the argument-free callbacks.
     for unload in entry.unload_callbacks:
@@ -231,7 +246,8 @@ class _Loader(yaml.SafeLoader):
 
 
 _Loader.add_multi_constructor(
-    "!", lambda loader, suffix, node: loader.construct_scalar(node)  # type: ignore[arg-type]
+    "!",
+    lambda loader, suffix, node: loader.construct_scalar(node),  # type: ignore[arg-type]
 )
 
 
