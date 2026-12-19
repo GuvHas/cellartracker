@@ -928,6 +928,10 @@ tests connect, so in Home Assistant no boot is established yet.
   lands; a lost, damaged or unreadable file marks nothing (every rack
   installed, so held at its maximum) and raises `rack_boards_lost` until a
   choice is saved. Memory follows the switch at once either way.
+  The switch holds on both paths: with no rack board known (the 0.0.47
+  path) `rack_driver` answers `not_installed` and the rack takes no share
+  and gets no paint event; the link drives as soon as it names a driver
+  for any configured rack, whatever the LED racks option lists first.
 * **Reconfiguring** keeps everything of a board whose spec is unchanged. A
   changed spec starts the board unknown (maximum), keeping its boot and
   session. A board no longer listed (forgotten, or its rack gone) is dropped

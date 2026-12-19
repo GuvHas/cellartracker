@@ -342,13 +342,18 @@ def _differs(sent: Picture, asked: Picture) -> bool:
 
 
 def _driving_link(hass: HomeAssistant) -> Any:
-    """The board link, when it drives the racks (docs 8.6); else None."""
+    """The board link, when it drives the racks (docs 8.6); else None.
+
+    It drives when it names a driver for any configured rack - not only the
+    first one listed, so the LED racks option's order never decides who
+    sends (Gustav's review of PR 60). A rack whose boards are not installed
+    is left out by _rebalance either way."""
     from .board_link import board_link
 
     link = board_link(hass)
     coordinator = _power(hass).coordinator
     racks = list(getattr(coordinator, "racks", ()))
-    if link is None or not racks or link.driver(racks[0].location) is None:
+    if link is None or all(link.driver(rack.location) is None for rack in racks):
         return None
     return link
 

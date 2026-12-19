@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from cellar_tracker import async_setup
 from cellar_tracker.board_power import Want
 from cellar_tracker.const import DOMAIN
@@ -49,8 +51,15 @@ class FakeLink:
         return self.reserved if locations else 0.0
 
 
-def make(drivers, *, budget=14.0, reserved=0.0):
-    coordinator = FakeCoordinator(racks="Rack 1: 14x13\nRack 2: 7x7")
+RACK_LINES = "Rack 1: 14x13\nRack 2: 7x7"
+#: Either rack first in the LED racks option (Gustav's review of PR 60).
+ORDERS = pytest.mark.parametrize(
+    "racks", [RACK_LINES, "Rack 2: 7x7\nRack 1: 14x13"], ids=["rack1-first", "rack2-first"]
+)
+
+
+def make(drivers, *, budget=14.0, reserved=0.0, racks=RACK_LINES):
+    coordinator = FakeCoordinator(racks=racks)
     coordinator.lighting_options = LightingOptions(budget_a=budget)
     for rack in coordinator.racks:
         coordinator.data["racks"][rack.location]["grid"] = "U" * rack.cells
@@ -268,3 +277,56 @@ def test_without_rack_boards_known_a_rack_not_installed_is_left_out_too():
     r2 = coordinator2.racks[1]
     shared = rack_attributes(hass2, r2, "U" * r2.cells, 0, NOW)["levels"]["overview"]
     assert alone > shared, "rack 1 no longer shares the budget"
+
+
+@ORDERS
+@pytest.mark.parametrize("missing", ["Rack 1", "Rack 2"])
+def test_with_no_board_known_the_switch_holds_whichever_rack_comes_first(racks, missing):
+    """Gustav's review of PR 60: the switch must hold before any board is
+    discovered, whichever rack the LED racks option lists first."""
+    from cellar_tracker.rack_installed import set_installed
+    from cellar_tracker.rack_power import rack_driver
+
+    other = "Rack 2" if missing == "Rack 1" else "Rack 1"
+    # A budget the two racks must share, that the other one alone does not.
+    budget = 5.0 if missing == "Rack 1" else 20.0
+    hass, coordinator, link = make({}, budget=budget, racks=racks)
+    set_installed(hass, missing, False)
+    hass.bus.events.clear()
+    call(hass, "show_overview", {})
+    sent = [d for e, d in hass.bus.events if e.startswith("cellartracker_rack_")]
+    assert {d.get("location") for d in sent} == {other}, sent
+    assert link.wants == {}, "no board known: the blueprint sends, as in 0.0.47"
+    assert rack_driver(hass, missing) == "not_installed"
+    assert rack_driver(hass, other) == "blueprint"
+    by_name = {r.location: r for r in coordinator.racks}
+    attrs = rack_attributes(hass, by_name[missing], "U" * by_name[missing].cells, 0, NOW)
+    assert attrs["driver"] == "not_installed"
+    alone = rack_attributes(hass, by_name[other], "U" * by_name[other].cells, 0, NOW)
+    hass2, coordinator2, _ = make({}, budget=budget, racks=racks)
+    call(hass2, "show_overview", {})
+    r = {x.location: x for x in coordinator2.racks}[other]
+    shared = rack_attributes(hass2, r, "U" * r.cells, 0, NOW)
+    assert alone["levels"]["overview"] > shared["levels"]["overview"]
+
+
+@ORDERS
+@pytest.mark.parametrize("missing", ["Rack 1", "Rack 2"])
+def test_with_boards_known_the_controller_drives_whichever_rack_comes_first(racks, missing):
+    other = "Rack 2" if missing == "Rack 1" else "Rack 1"
+    hass, _, link = make({missing: "not_installed", other: "boards"}, racks=racks)
+    call(hass, "show_overview", {})
+    assert rack_events(hass) == [], "the controller sends, not the blueprint"
+    assert set(link.wants) == {other}
+
+
+@ORDERS
+def test_who_drives_does_not_hang_on_the_first_rack(racks):
+    """_driving_link asked only the first configured rack. The real link
+    answers None for every rack or for none, but ownership must not depend
+    on the option's order: any rack the link drives means it drives."""
+    hass, _, link = make({"Rack 2": "boards"}, racks=racks)
+    call(hass, "show_overview", {})
+    assert "Rack 2" in link.wants
+    assert all(d.get("location") != "Rack 2" for e, d in hass.bus.events
+               if e.startswith("cellartracker_rack_"))  # fmt: skip

@@ -325,3 +325,33 @@ def test_the_dashboard_api_says_a_rack_has_no_boards_installed():
         "not_installed": True,
     }
     assert racks["Rack 2"]["not_installed"] is False
+
+
+@pytest.mark.parametrize("order", ["rack1-first", "rack2-first"])
+def test_the_switch_holds_before_and_after_the_boards_are_discovered(order):
+    """Gustav's review of PR 60 (Codex finding): with no board discovered
+    yet the link drives nothing, and the rack was still counted. Now the
+    switch holds before discovery and after, with either rack first."""
+    from test_board_link import Cellar
+
+    from cellar_tracker.rack_power import rack_driver
+
+    cellar = Cellar(boards=())
+    if order == "rack2-first":
+        cellar.racks.reverse()
+    set_installed(cellar.hass, "Rack 1", False)
+    cellar.hass.settle()
+    assert cellar.link.driver("Rack 1") is None, "no board known: the 0.0.47 path"
+    assert rack_driver(cellar.hass, "Rack 1") == "not_installed"
+    assert rack_driver(cellar.hass, "Rack 2") == "blueprint"
+    # Rack 2's board and rack 1's older boards are discovered later.
+    add_older(cellar, "1a", "unavailable")
+    add_older(cellar, "1b", "unavailable", mac="AA:00:00:00:00:B2")
+    cellar.hass.bus.deliver("device_registry_updated", {"action": "create"})
+    cellar.hass.settle()
+    link = cellar.link
+    assert link.driver("Rack 1") == "not_installed"
+    assert rack_driver(cellar.hass, "Rack 1") == "not_installed"
+    assert "rack:rack 1" not in link.ctrl.board_keys()
+    assert "rack:rack 2" in link.ctrl.board_keys(), "rack 2, with no board heard, at its max"
+    assert link.estimate()[0] < 14 * 74 * 61 / 1000, "nothing of rack 1's 63 A"
