@@ -493,3 +493,22 @@ def test_nothing_is_written_before_the_store_has_been_read():
     asyncio.run(rack_installed.async_setup_installed(hass))
     assert absent(hass) == frozenset({"rack 1", "rack 2"})
     assert stored(hass)["generation"] == 16
+
+
+def test_a_choice_the_recovered_store_already_holds_clears_the_unsaved_warning():
+    """Codex on 8d5e3c0: turned off while unreadable, and the store, once
+    read, already says so: nothing to write, so the unsaved warning must
+    go too."""
+    hass, (rack1, _) = switches()
+    gen15(hass)
+    for key in [k for k in hass.data if k.startswith("cellar_tracker_racks_not_installed")]:
+        del hass.data[key]
+    hass.storage_load_error = OSError("disk")
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    asyncio.run(rack1.async_turn_off())
+    assert "rack_boards_not_saved" in issues(hass)
+    hass.storage_load_error = None
+    fire(retries(hass)[0])
+    assert absent(hass) == frozenset({"rack 1"})
+    assert stored(hass)["generation"] == 15, "already durable: nothing written"
+    assert issues(hass) == set() and retries(hass) == []

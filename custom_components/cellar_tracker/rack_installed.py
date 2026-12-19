@@ -192,6 +192,9 @@ async def _load(hass: HomeAssistant, marks: _Marks) -> None:
         async_dispatcher_send(hass, SIGNAL_RACK_INSTALLED)
     if marks.dirty:
         await _save(hass, marks)
+    else:
+        # Every choice made while unread is already what the store holds.
+        ir.async_delete_issue(hass, DOMAIN, ISSUE_NOT_SAVED)
 
 
 def _load_later(hass: HomeAssistant, marks: _Marks) -> None:
