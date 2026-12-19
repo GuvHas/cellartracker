@@ -225,7 +225,7 @@ _module(
     CONF_SCAN_INTERVAL="scan_interval",
     PERCENTAGE="%",
     EVENT_STATE_CHANGED="state_changed",
-    EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
+    EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic", CONFIG="config"),
 )
 _module(
     "homeassistant.config_entries",
@@ -301,7 +301,7 @@ _module(
 )
 _module(
     "homeassistant.helpers.entity",
-    EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
+    EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic", CONFIG="config"),
 )
 
 

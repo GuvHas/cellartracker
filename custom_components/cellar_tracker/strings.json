@@ -349,6 +349,9 @@
             "name": "Location"
           }
         }
+      },
+      "rack_boards_installed": {
+        "name": "{rack} boards installed"
       }
     },
     "number": {

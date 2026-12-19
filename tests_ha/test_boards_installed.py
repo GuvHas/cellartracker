@@ -1,0 +1,51 @@
+"""Scenario 22: rack 1's boards not installed yet (0.0.49).
+
+Gustav's cellar on 2026-12-18: rack 2 on 0.0.48, 1A and 1B known to Home
+Assistant from earlier firmware but not connected. Rack 1 was held at its
+maximum and rack 2 waited for power for ever. Rack 1's Boards installed
+switch turned off frees it; on again, rack 1 is held as before.
+"""
+
+from __future__ import annotations
+
+from conftest import add_board, issues, link, setup_cellar
+
+SWITCH = "switch.cellartracker_rack_1_boards_installed"
+
+
+async def test_22_a_rack_without_its_boards(hass, advance):
+    r2 = add_board(hass, "r2")
+    older = [add_board(hass, s, version="0.0.47") for s in ("1a", "1b")]
+    for board in older:
+        board.unavailable()
+    await setup_cellar(hass)
+    await advance(20)
+    ln = link(hass)
+    assert ln.driver("Rack 1") == "events"
+    assert ln.estimate()[0] > 14.0, "rack 1 held at its maximum"
+    await hass.services.async_call(
+        "cellar_tracker", "locate_bottle",
+        {"location": "Rack 2", "bin": "B2", "seconds": 0}, blocking=True,
+    )  # fmt: skip
+    await advance(10)
+    assert r2.model.locator is None, "the locator waits for power"
+    assert hass.states.get(SWITCH).state == "on"
+
+    await hass.services.async_call("switch", "turn_off", {"entity_id": SWITCH}, blocking=True)
+    await advance(10)
+    assert ln.driver("Rack 1") == "not_installed"
+    assert hass.states.get("sensor.cellartracker_rack_1_grid").attributes["driver"] == (
+        "not_installed"
+    )
+    reserved, uncertain, unseen = ln.estimate()
+    assert reserved < 14.0 and "Rack 1" not in uncertain and unseen == 0.0
+    assert r2.model.locator is not None and r2.model.locator.key()[0] == "B2"
+    assert hass.states.get("sensor.winerack2led_delivery").state == "confirmed"
+    assert all(b.calls == [] for b in older), "nothing sent to rack 1"
+    assert issues(hass, "rack_sends_unconfirmed") == []
+
+    # On again: rack 1 is held at its maximum until its boards are heard from.
+    await hass.services.async_call("switch", "turn_on", {"entity_id": SWITCH}, blocking=True)
+    await advance(5)
+    assert ln.driver("Rack 1") == "events"
+    assert ln.estimate()[0] > 14.0

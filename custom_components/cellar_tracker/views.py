@@ -218,7 +218,13 @@ class CellarTrackerLightingView(_CellarTrackerView):
                         "sensor", DOMAIN, f"{entry_id}_rack_lighting_{slug}"
                     ),
                     **boards["racks"].get(
-                        rack.location, {"boards": [], "uncovered_rows": "", "uncovered_a": 0.0}
+                        rack.location,
+                        {
+                            "boards": [],
+                            "uncovered_rows": "",
+                            "uncovered_a": 0.0,
+                            "not_installed": False,
+                        },
                     ),
                 }
             )

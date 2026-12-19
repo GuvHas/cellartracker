@@ -77,6 +77,7 @@ def test_one_switch_per_rack_named_after_it():
     entry.runtime_data = coordinator
     added: list = []
     asyncio.run(async_setup_entry(ViewHass({}), entry, added.extend))
+    added = [s for s in added if isinstance(s, RackManualControlSwitch)]
     assert [s.translation_placeholders for s in added] == [{"rack": "Cellar"}, {"rack": "Fridge"}]
     assert all(s.translation_key == "rack_manual_control" for s in added)
     assert len({s.unique_id for s in added}) == 2

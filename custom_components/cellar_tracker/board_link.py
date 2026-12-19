@@ -75,6 +75,7 @@ from .const import (
 from .firmware import version_key
 from .paint_blueprint import LEARN_MORE_URL, PaintBlueprintCheck
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
+from .rack_installed import SIGNAL_RACK_INSTALLED, absent
 from .rack_lights import SIGNAL_RACK_LIGHTS
 from .racks import Rack, location_key
 
@@ -112,6 +113,8 @@ ISSUE_BOARD_UNCONFIRMED = "board_unconfirmed"
 #: Who sends to a rack (BoardLink.driver).
 DRIVER_BOARDS = "boards"
 DRIVER_EVENTS = "events"
+#: A rack marked as having no boards installed: nothing sends to it.
+DRIVER_NOT_INSTALLED = "not_installed"
 
 
 def full_white_row_ma(cols: int) -> float:
@@ -132,6 +135,9 @@ class Accounting:
     held: dict[str, float] = field(default_factory=dict)
     #: location_key -> (uncovered row indexes, A).
     uncovered: dict[str, tuple[list[int], float]] = field(default_factory=dict)
+    #: Racks marked as having no boards installed, with no reporting board
+    #: placed on them (location_key): nothing reserved, nothing sent.
+    not_installed: frozenset[str] = frozenset()
 
 
 def _rows_text(rows: list[int]) -> str:
@@ -187,7 +193,9 @@ def older_strand_ma(result: Directory, rack: Rack) -> float:
     return min(full, float(shipped))
 
 
-def board_accounting(result: Directory, racks: list[Rack]) -> Accounting:
+def board_accounting(
+    result: Directory, racks: list[Rack], absent: frozenset[str] = frozenset()
+) -> Accounting:
     """The controller's boards, and what is reserved outside them, by part.
 
     One rule (docs/board-protocol.md 8.5): a reporting board with a trusted
@@ -197,6 +205,10 @@ def board_accounting(result: Directory, racks: list[Rack]) -> Accounting:
     full white; and every unplaced reporting board is reserved on its own at
     the largest board maximum any rack it could be on allows - full white on
     every row of the largest rack, never anything a report claims.
+
+    A rack in ``absent`` (its Boards installed switch off) has neither a
+    legacy spec nor uncovered rows - unless a reporting board places itself
+    on it: that board is there, so the rack counts as installed (0.0.49).
     """
     by_key = {location_key(rack.location): rack for rack in racks}
     specs: list[BoardSpec] = []
@@ -234,7 +246,10 @@ def board_accounting(result: Directory, racks: list[Rack]) -> Accounting:
     external_ma = 0.0
     held: dict[str, float] = {}
     uncovered_parts: dict[str, tuple[list[int], float]] = {}
+    not_installed = frozenset(loc for loc in absent if loc in by_key and not covered.get(loc))
     for loc, rack in sorted(by_key.items()):
+        if loc in not_installed:
+            continue
         rack_status = result.racks.get(loc)
         if rack_status is not None and rack_status.mode == "legacy":
             # Older firmware reports neither its limit nor its feed end.
@@ -264,7 +279,7 @@ def board_accounting(result: Directory, racks: list[Rack]) -> Accounting:
             mine = 0.0
         external_ma += max(largest, mine)
         held[key] = max(largest, mine) / 1000
-    return Accounting(specs, external_ma / 1000, held, uncovered_parts)
+    return Accounting(specs, external_ma / 1000, held, uncovered_parts, not_installed)
 
 
 class BoardLink:
@@ -346,6 +361,7 @@ class BoardLink:
     def start(self) -> None:
         self._removers = [
             async_dispatcher_connect(self.hass, SIGNAL_BOARDS, self.sync),
+            async_dispatcher_connect(self.hass, SIGNAL_RACK_INSTALLED, self.sync),
             self.hass.bus.async_listen(
                 EVENT_STATE_CHANGED, self._state_changed, event_filter=self._watching
             ),
@@ -389,7 +405,7 @@ class BoardLink:
         if tracker is None:
             return
         result = tracker.result
-        self._accounting = board_accounting(result, self._racks())
+        self._accounting = board_accounting(result, self._racks(), absent(self.hass))
         specs, external_a = self._accounting.specs, self._accounting.external_a
         self.ctrl.reconfigure(specs, budget_a=self._budget_a(), external_a=external_a)
         self._entities = dict(tracker.entities)
@@ -658,6 +674,8 @@ class BoardLink:
             return None
         if not tracker.result.known and tracker.history_complete:
             return None
+        if location_key(location) in self._accounting.not_installed:
+            return DRIVER_NOT_INSTALLED
         rack = tracker.result.racks.get(location_key(location))
         if rack is None:
             return None
@@ -991,6 +1009,7 @@ def board_chips(inventory: dict[str, Any]) -> dict[str, Any]:
             "boards": chips,
             "uncovered_rows": rack["uncovered_rows"],
             "uncovered_a": rack["uncovered_a"],
+            "not_installed": rack.get("driver") == DRIVER_NOT_INSTALLED,
         }
     return {"racks": racks, "unplaced": unplaced}
 

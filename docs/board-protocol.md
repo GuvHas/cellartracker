@@ -914,6 +914,14 @@ tests connect, so in Home Assistant no boot is established yet.
      not vouched for claims, so no delayed report lowers it.
   Rows of an unplaced board's own rack are counted in both 3 and 4: an
   overestimate, never an underestimate. 3 and 4 are `external_a`.
+  From 0.0.49, a rack whose **Boards installed** switch is off
+  (`rack_installed`) has neither a legacy spec (2) nor uncovered rows (3),
+  and is not driven (`driver` `not_installed`), unless a reporting board
+  places itself on it: such a board is there, so the rack counts as
+  installed. A legacy spec (2) is costed at the shipped strand limit (1300
+  mA for a 74-LED row, 750 for 40) instead of full white while every older
+  board the directory knows is present on 0.0.40 or later, which caps every
+  strand in firmware.
 * **Reconfiguring** keeps everything of a board whose spec is unchanged. A
   changed spec starts the board unknown (maximum), keeping its boot and
   session. A board no longer listed (forgotten, or its rack gone) is dropped

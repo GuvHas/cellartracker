@@ -377,6 +377,13 @@ def _drive(
     fires a rack event."""
     ambient = _options(coordinator).ambient_rgb
     budget_a = rack_budget_a(coordinator)
+    # A rack whose boards are not installed (0.0.49) is not driven and
+    # takes no share of the budget.
+    loads = {
+        key: load
+        for key, load in loads.items()
+        if link.driver(load.rack.location) != "not_installed"
+    }
     manual_keys = {key for key, load in loads.items() if load.fixed is not None}
     held_a = link.reserved_for([loads[key].rack.location for key in sorted(manual_keys)])
     room = budget_a - link.ctrl.external_a - held_a
