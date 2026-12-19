@@ -10,10 +10,13 @@ reporting board places itself on it, which is proof it is there.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from test_board_directory import RACKS
 from test_board_link import Cellar, add_older
 
+from cellar_tracker import rack_installed
 from cellar_tracker.board_link import board_accounting
 from cellar_tracker.board_topology import Directory, RackStatus
 from cellar_tracker.rack_installed import absent, set_installed
@@ -120,39 +123,190 @@ def test_one_boards_installed_switch_per_rack_on_by_default():
     assert all(s.entity_category == "config" for s in found)
 
 
-def test_turning_it_off_is_saved_and_read_back_after_a_restart():
-    import asyncio
+def restart(hass):
+    """Home Assistant restarts: memory gone, .storage kept."""
+    for key in [k for k in hass.data if k.startswith("cellar_tracker_racks_not_installed")]:
+        del hass.data[key]
+    hass.later.clear()
+    assert absent(hass) == frozenset()
+    asyncio.run(rack_installed.async_setup_installed(hass))
 
-    from cellar_tracker import rack_installed
 
+def backend(hass):
+    return hass.__dict__.setdefault("storage_backend", {})
+
+
+def issues(hass):
+    registry = getattr(hass, "issue_registry", None)
+    return {} if registry is None else {i for d, i in registry.issues if d == "cellar_tracker"}
+
+
+def retries(hass):
+    return [t for t in hass.later if not t[2]]
+
+
+def fire(timer):
+    timer[2] = True
+    asyncio.run(timer[1](None))
+
+
+def test_turning_it_off_is_saved_to_both_copies_and_read_back_after_a_restart():
     hass, (rack1, rack2) = switches()
     asyncio.run(rack1.async_turn_off())
     assert not rack1.is_on and rack2.is_on
     assert absent(hass) == frozenset({"rack 1"})
-    stored = hass.__dict__["storage_backend"][rack_installed.STORAGE_KEY]
-    assert stored == {"not_installed": ["rack 1"]}
-    # A restart: memory gone, the file read before the link starts.
-    for key in [k for k in hass.data if k.startswith("cellar_tracker_racks_not_installed")]:
-        del hass.data[key]
-    assert absent(hass) == frozenset()
-    asyncio.run(rack_installed.async_load_installed(hass))
+    stored = backend(hass)
+    primary = stored[rack_installed.STORAGE_KEY]
+    assert primary["not_installed"] == ["rack 1"]
+    assert stored[rack_installed.MIRROR_KEY] == primary
+    restart(hass)
     assert absent(hass) == frozenset({"rack 1"})
     asyncio.run(rack1.async_turn_on())
     assert absent(hass) == frozenset() and rack1.is_on
+    assert backend(hass)[rack_installed.STORAGE_KEY]["generation"] > primary["generation"]
 
 
-def test_an_unreadable_file_marks_nothing():
-    import asyncio
+def test_a_save_that_did_not_take_is_raised_in_repairs_and_retried():
+    """Gustav, 2026-12-19: rack marked not installed, turned back on, the
+    save fails silently, a restart brings back "not installed" and 0 A. Now
+    the failure is seen (read back), shown in Repairs and retried."""
+    hass, (rack1, _) = switches()
+    asyncio.run(rack1.async_turn_off())
+    hass.storage_write_fails = True
+    asyncio.run(rack1.async_turn_on())
+    assert rack1.is_on, "memory follows the switch at once"
+    assert "rack_boards_not_saved" in issues(hass)
+    (timer,) = retries(hass)
+    assert timer[0] == rack_installed.SAVE_RETRY
+    fire(timer)  # still failing: the wait doubles
+    (timer,) = retries(hass)
+    assert timer[0] == 2 * rack_installed.SAVE_RETRY
+    assert "rack_boards_not_saved" in issues(hass)
+    hass.storage_write_fails = False
+    fire(timer)
+    assert retries(hass) == []
+    assert "rack_boards_not_saved" not in issues(hass)
+    restart(hass)
+    assert absent(hass) == frozenset(), "installed again after the restart"
 
-    from cellar_tracker import rack_installed
+
+def test_the_retry_wait_is_capped_and_resets_after_a_save():
+    hass, (rack1, _) = switches()
+    hass.storage_write_fails = True
+    asyncio.run(rack1.async_turn_off())
+    waits = []
+    for _ in range(8):
+        (timer,) = retries(hass)
+        waits.append(timer[0])
+        fire(timer)
+    assert waits[:6] == [10, 20, 40, 80, 160, 300] and set(waits[6:]) == {300}
+    hass.storage_write_fails = False
+    fire(retries(hass)[0])
+    hass.storage_write_fails = True
+    asyncio.run(rack1.async_turn_on())
+    assert retries(hass)[0][0] == rack_installed.SAVE_RETRY
+
+
+def test_one_copy_failing_is_not_saved():
+    hass, (rack1, _) = switches()
+    hass.storage_write_fails = {rack_installed.MIRROR_KEY}
+    asyncio.run(rack1.async_turn_off())
+    assert "rack_boards_not_saved" in issues(hass)
+    assert len(retries(hass)) == 1
+
+
+def test_a_save_while_home_assistant_stops_is_not_called_saved():
+    from homeassistant.core import CoreState
+
+    hass, (rack1, _) = switches()
+    hass.state = CoreState.stopping
+    asyncio.run(rack1.async_turn_off())
+    assert "rack_boards_not_saved" in issues(hass)
+
+
+def test_quick_changes_end_with_the_last_one_saved():
+    hass, (rack1, rack2) = switches()
+
+    async def flip():
+        await asyncio.gather(rack1.async_turn_off(), rack2.async_turn_off(), rack1.async_turn_on())
+
+    asyncio.run(flip())
+    assert absent(hass) == frozenset({"rack 2"})
+    restart(hass)
+    assert absent(hass) == frozenset({"rack 2"})
+
+
+def test_unload_stops_the_retry_and_the_next_setup_saves():
+    hass, (rack1, _) = switches()
+    hass.storage_write_fails = True
+    asyncio.run(rack1.async_turn_off())
+    (timer,) = retries(hass)
+    stop = asyncio.run(rack_installed.async_setup_installed(hass))
+    stop()
+    assert timer[2], "a reload or removal leaves no timer behind"
+    hass.storage_write_fails = False
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    assert "rack_boards_not_saved" not in issues(hass)
+    restart(hass)
+    assert absent(hass) == frozenset({"rack 1"})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"generation": 1, "not_installed": "rack 1"},
+        {"generation": 1, "not_installed": ["rack 1", 7]},
+        {"not_installed": ["rack 1"]},
+    ],
+)
+def test_a_damaged_file_marks_nothing_and_says_so(stored):
     from conftest import ViewHass
 
     hass = ViewHass({})
-    hass.__dict__.setdefault("storage_backend", {})[rack_installed.STORAGE_KEY] = {
-        "not_installed": "rack 1"
-    }
-    asyncio.run(rack_installed.async_load_installed(hass))
+    backend(hass)[rack_installed.STORAGE_KEY] = stored
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    assert absent(hass) == frozenset(), "every rack installed: reserved at its maximum"
+    assert "rack_boards_lost" in issues(hass)
+
+
+def test_a_corrupt_file_marks_nothing_and_says_so_until_the_next_save():
+    hass, (rack1, _) = switches()
+    asyncio.run(rack1.async_turn_off())
+    hass.storage_corrupt = {rack_installed.STORAGE_KEY, rack_installed.MIRROR_KEY}
+    restart(hass)
     assert absent(hass) == frozenset()
+    assert "rack_boards_lost" in issues(hass)
+    asyncio.run(rack1.async_turn_off())
+    assert "rack_boards_lost" not in issues(hass)
+    restart(hass)
+    assert absent(hass) == frozenset({"rack 1"})
+
+
+def test_a_good_mirror_survives_a_corrupt_primary():
+    hass, (rack1, _) = switches()
+    asyncio.run(rack1.async_turn_off())
+    hass.storage_corrupt = {rack_installed.STORAGE_KEY}
+    restart(hass)
+    assert absent(hass) == frozenset({"rack 1"})
+    assert "rack_boards_lost" not in issues(hass)
+
+
+def test_an_unreadable_file_marks_nothing():
+    from conftest import ViewHass
+
+    hass = ViewHass({})
+    hass.storage_load_error = OSError("disk")
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    assert absent(hass) == frozenset()
+    assert "rack_boards_lost" in issues(hass)
+
+
+def test_a_first_installation_raises_nothing():
+    from conftest import ViewHass
+
+    hass = ViewHass({})
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    assert absent(hass) == frozenset() and issues(hass) == set()
 
 
 def test_the_dashboard_api_says_a_rack_has_no_boards_installed():

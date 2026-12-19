@@ -921,6 +921,13 @@ tests connect, so in Home Assistant no boot is established yet.
   installed. A legacy spec stays at full white whatever the boards'
   release: `strand_max_current_ma` is a substitution, so only a report
   proves a limit.
+  The switches are saved through VerifiedStore
+  (`cellar_tracker.rack_boards` + `_mirror`, generation-numbered, each
+  copy read back). A save that does not read back is retried (10 s
+  doubling to 300 s) and raises Repairs `rack_boards_not_saved` until it
+  lands; a lost, damaged or unreadable file marks nothing (every rack
+  installed, so held at its maximum) and raises `rack_boards_lost` until a
+  choice is saved. Memory follows the switch at once either way.
 * **Reconfiguring** keeps everything of a board whose spec is unchanged. A
   changed spec starts the board unknown (maximum), keeping its boot and
   session. A board no longer listed (forgotten, or its rack gone) is dropped

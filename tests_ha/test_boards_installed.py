@@ -13,7 +13,7 @@ from conftest import add_board, issues, link, setup_cellar
 SWITCH = "switch.cellartracker_rack_1_boards_installed"
 
 
-async def test_22_a_rack_without_its_boards(hass, advance):
+async def test_22_a_rack_without_its_boards(hass, advance, hass_storage):
     r2 = add_board(hass, "r2")
     older = [add_board(hass, s, version="0.0.47") for s in ("1a", "1b")]
     for board in older:
@@ -43,6 +43,10 @@ async def test_22_a_rack_without_its_boards(hass, advance):
     assert hass.states.get("sensor.winerack2led_delivery").state == "confirmed"
     assert all(b.calls == [] for b in older), "nothing sent to rack 1"
     assert issues(hass, "rack_sends_unconfirmed") == []
+    # Saved to both copies, read back: nothing in Repairs (0.0.49 review).
+    for key in ("cellar_tracker.rack_boards", "cellar_tracker.rack_boards_mirror"):
+        assert hass_storage[key]["data"]["not_installed"] == ["rack 1"]
+    assert issues(hass, "rack_boards") == []
 
     # On again: rack 1 is held at its maximum until its boards are heard from.
     await hass.services.async_call("switch", "turn_on", {"entity_id": SWITCH}, blocking=True)

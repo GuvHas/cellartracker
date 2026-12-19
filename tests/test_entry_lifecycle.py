@@ -152,8 +152,6 @@ def test_the_coordinator_lives_on_the_entry(hass):
         "cellar_tracker_rack_lighting_store",
         # Which racks have their boards installed: per run too (rack_installed.py).
         "cellar_tracker_racks_not_installed",
-        "cellar_tracker_racks_not_installed_loaded",
-        "cellar_tracker_racks_not_installed_store",
         "cellar_tracker_rack_lights_racks",
         # The power budget follows the loaded entry, and lets go of it on
         # unload (tests/test_rack_power.py).

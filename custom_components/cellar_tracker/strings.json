@@ -585,6 +585,14 @@
     "board_unconfirmed": {
       "title": "Boards are not confirming what they were sent",
       "description": "{boards} have not confirmed what CellarTracker sent them for over a minute: their commands went unanswered, the calls to them failed, or their session could not be established while they report. Everything they may show stays reserved in the power budget and the commands are repeated. Check that the boards are powered and connected to Home Assistant (their ESPHome devices). This issue clears itself once they confirm. A board waiting for power never raises it. See docs/board-protocol.md, section 8.7."
+    },
+    "rack_boards_not_saved": {
+      "title": "The Boards installed switches could not be saved",
+      "description": "CellarTracker could not save which racks have their boards installed: the write did not read back. Right now the racks marked not installed are: {racks}. That works until Home Assistant restarts, but after a restart an older choice could come back, and a rack whose boards are there could be reserved at 0 A. CellarTracker keeps retrying (every 10 s, up to every 5 minutes); check the disk Home Assistant writes `.storage` to. This issue clears itself once the save lands."
+    },
+    "rack_boards_lost": {
+      "title": "Which racks have their boards installed was lost",
+      "description": "CellarTracker could not read back which racks have their boards installed ({reason}), so every rack counts as installed and a rack whose boards are not there is reserved at its maximum current again. Turn the rack's Boards installed switch off again (Settings > Devices & services > CellarTracker), or restore both `.storage/cellar_tracker.rack_boards` and `.storage/cellar_tracker.rack_boards_mirror` from the same backup and restart. This issue clears once a choice is saved."
     }
   },
   "selector": {
