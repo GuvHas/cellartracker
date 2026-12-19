@@ -181,7 +181,7 @@ class CellarTrackerLightingView(_CellarTrackerView):
         # Imported here: sensor.py imports the coordinator, which this module
         # must not pull in at import time.
         from .board_link import rack_boards
-        from .rack_power import estimate
+        from .rack_power import estimate, rack_driver
         from .sensor import rack_slug
 
         coordinator = self._coordinator(request)
@@ -218,8 +218,16 @@ class CellarTrackerLightingView(_CellarTrackerView):
                         "sensor", DOMAIN, f"{entry_id}_rack_lighting_{slug}"
                     ),
                     **boards["racks"].get(
-                        rack.location, {"boards": [], "uncovered_rows": "", "uncovered_a": 0.0}
+                        rack.location,
+                        {
+                            "boards": [],
+                            "uncovered_rows": "",
+                            "uncovered_a": 0.0,
+                            "not_installed": False,
+                        },
                     ),
+                    # Whoever sends to the other racks (0.0.49).
+                    "not_installed": rack_driver(self.hass, rack.location) == "not_installed",
                 }
             )
         return web.json_response(

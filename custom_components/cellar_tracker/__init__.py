@@ -13,6 +13,7 @@ from .board_link import async_setup_board_link
 from .cellar_data import CellarTrackerConfigEntry, WineCellarData, async_remove_cache
 from .const import DASHBOARD_FILENAME, DASHBOARD_URL, DOMAIN, PLATFORMS
 from .firmware import async_setup_firmware_check
+from .rack_installed import async_load_installed
 from .rack_power import async_setup_rack_power, rack_budget_a
 from .rack_settings import async_load_lighting
 from .services import async_put_racks_out, async_setup_services
@@ -91,6 +92,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: CellarTrackerConfigEntry
     # Before any entity or paint, so the first picture and the first states
     # already have each rack's brightness and style.
     await async_load_lighting(hass)
+    # Before the board link: a rack whose boards are not installed is left
+    # out of the first reservation already (0.0.49).
+    await async_load_installed(hass)
 
     # Who owns the racks is settled before anything is worked out or shown
     # (docs 8.6; Gustav, 2026-12-17 20:18Z): which physical board is which,

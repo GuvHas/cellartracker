@@ -110,6 +110,7 @@ def test_each_rack_says_what_it_is_showing():
         "boards": [],
         "uncovered_rows": "",
         "uncovered_a": 0.0,
+        "not_installed": False,
     }
 
 
@@ -185,3 +186,13 @@ def test_before_the_first_sync_nothing_is_counted():
     _, _, view = make(data=False)
     _, payload = get(view)
     assert payload["racks"][0]["lit_bins"] is None
+
+
+def test_a_rack_without_boards_installed_is_named_even_with_no_board_known():
+    """Codex review of PR 60: the card says so on the 0.0.47 path too."""
+    from cellar_tracker.rack_installed import set_installed
+
+    hass, _, view = make()
+    set_installed(hass, "Rack 1", False)
+    _, payload = get(view)
+    assert [r["not_installed"] for r in payload["racks"]] == [True, False]

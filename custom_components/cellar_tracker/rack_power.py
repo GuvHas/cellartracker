@@ -57,6 +57,7 @@ from .power import (
     picture_of,
     step_levels,
 )
+from .rack_installed import installed
 from .rack_lights import (
     SIGNAL_RACK_LIGHTS,
     Locator,
@@ -352,6 +353,10 @@ def _driving_link(hass: HomeAssistant) -> Any:
     return link
 
 
+def _not_installed(hass: HomeAssistant, location: str) -> bool:
+    return rack_driver(hass, location) == "not_installed"
+
+
 def rack_driver(hass: HomeAssistant, location: str) -> str:
     """Who sends to the rack: ``boards`` (the integration calls its 0.0.48
     boards), ``events`` (the power controller sends a legacy rack's actions as
@@ -360,6 +365,10 @@ def rack_driver(hass: HomeAssistant, location: str) -> str:
 
     link = board_link(hass)
     found = None if link is None else link.driver(location)
+    if found is None and not installed(hass, location):
+        # No rack board known at all (the 0.0.47 path): the switch still
+        # leaves the rack out (0.0.49).
+        return "not_installed"
     return found or "blueprint"
 
 
@@ -429,6 +438,13 @@ def _rebalance(hass: HomeAssistant, state: _Power, coordinator: Any, *, settled:
     ambient = options.ambient_rgb
     _prune(state, coordinator)
     loads, requests = _loads(hass, coordinator)
+    # A rack whose boards are not installed (0.0.49) is sent nothing and
+    # takes no share of the budget, whoever sends to the others.
+    for key in [k for k, load in loads.items() if _not_installed(hass, load.rack.location)]:
+        del loads[key]
+        del requests[key]
+        state.displays.pop(key, None)
+        state.admitted.pop(key, None)
     state.loads = loads
     now = dt_util.utcnow()
     link = _driving_link(hass)

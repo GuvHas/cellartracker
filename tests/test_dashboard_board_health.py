@@ -404,3 +404,16 @@ def test_chips_with_the_same_label_open_separately():
         ),
         lighting=data,
     )
+
+
+def test_a_rack_without_boards_installed_says_so():
+    data = lighting([], [board("Rack 2")])
+    data["racks"][0]["not_installed"] = True
+    loaded(
+        """
+        const list = document.getElementById('rack-status');
+        const texts = (el) => [el.textContent, ...el.children.flatMap(texts)];
+        """
+        + check("texts(list).includes('Boards not installed')", "named on the card"),
+        lighting=data,
+    )

@@ -230,3 +230,41 @@ def test_an_unchanged_locator_keeps_its_deadline_across_rebalances(monkeypatch):
     again = link.wants["Rack 2"].locator
     assert again is not None and again.ident != first.ident
     assert 28 <= again.until - link.clock() <= 30, "a new locator gets its own deadline"
+
+
+def test_a_rack_without_boards_installed_gets_no_want_and_no_share_of_the_budget():
+    """0.0.49: a rack marked "boards not installed" is not handed to the
+    controller, and its picture does not dim the others."""
+    hass, _, link = make({"Rack 1": "not_installed", "Rack 2": "boards"}, budget=3.0)
+    call(hass, "show_overview", {})
+    assert set(link.wants) == {"Rack 2"}
+    alone = link.wants["Rack 2"].levels.level
+    hass2, _, link2 = make(BOARDS, budget=3.0)
+    call(hass2, "show_overview", {})
+    assert alone > link2.wants["Rack 2"].levels.level, "rack 1 no longer shares the budget"
+
+
+def test_without_rack_boards_known_a_rack_not_installed_is_left_out_too():
+    """Codex review of PR 60: with no rack board ever seen (the 0.0.47 path,
+    the paint blueprint sends), the switch still leaves the rack out: no
+    rack event for it, no share of the budget, and its grid sensor's driver
+    stops the blueprint."""
+    from cellar_tracker.rack_installed import set_installed
+    from cellar_tracker.rack_power import rack_driver
+
+    hass, coordinator, link = make({}, budget=5.0)
+    set_installed(hass, "Rack 1", False)
+    hass.bus.events.clear()
+    call(hass, "show_overview", {})
+    sent = [d for e, d in hass.bus.events if e.startswith("cellartracker_rack_")]
+    assert sent and all(d.get("location") != "Rack 1" for d in sent), sent
+    assert rack_driver(hass, "Rack 1") == "not_installed"
+    assert rack_driver(hass, "Rack 2") == "blueprint"
+    rack1, rack2 = coordinator.racks
+    assert rack_attributes(hass, rack1, "U" * rack1.cells, 0, NOW)["driver"] == "not_installed"
+    alone = rack_attributes(hass, rack2, "U" * rack2.cells, 0, NOW)["levels"]["overview"]
+    hass2, coordinator2, _ = make({}, budget=5.0)
+    call(hass2, "show_overview", {})
+    r2 = coordinator2.racks[1]
+    shared = rack_attributes(hass2, r2, "U" * r2.cells, 0, NOW)["levels"]["overview"]
+    assert alone > shared, "rack 1 no longer shares the budget"

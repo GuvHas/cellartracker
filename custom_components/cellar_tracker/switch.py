@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -32,6 +33,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .cellar_data import CellarTrackerConfigEntry, WineCellarData
+from .rack_installed import SIGNAL_RACK_INSTALLED, async_store_installed, installed
 from .rack_lights import SIGNAL_RACK_LIGHTS, manual, manual_changed_by, set_manual
 from .racks import Rack
 from .sensor import cellar_device_info, rack_slug
@@ -47,8 +49,16 @@ async def async_setup_entry(
     coordinator: WineCellarData = entry.runtime_data
     device_info = cellar_device_info(entry)
     async_add_entities(
-        RackManualControlSwitch(coordinator, device_info, entry.entry_id, rack)
-        for rack in coordinator.racks
+        [
+            *(
+                RackManualControlSwitch(coordinator, device_info, entry.entry_id, rack)
+                for rack in coordinator.racks
+            ),
+            *(
+                RackBoardsInstalledSwitch(device_info, entry.entry_id, rack)
+                for rack in coordinator.racks
+            ),
+        ]
     )
 
 
@@ -106,3 +116,41 @@ class RackManualControlSwitch(SwitchEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         async_set_manual_control(self.hass, self._coordinator, self._rack, False)
+
+
+class RackBoardsInstalledSwitch(SwitchEntity):
+    """Whether a rack's boards are installed (rack_installed). Off, the rack
+    reserves nothing in the power budget and is sent nothing - unless one of
+    its boards reports anyway, which proves it is there."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "rack_boards_installed"
+    _attr_icon = "mdi:led-strip-variant"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_should_poll = False
+
+    def __init__(self, device_info: DeviceInfo, entry_id: str, rack: Rack) -> None:
+        self._rack = rack
+        self._attr_unique_id = f"{entry_id}_rack_boards_installed_{rack_slug(rack.location)}"
+        self._attr_device_info = device_info
+        self._attr_translation_placeholders = {"rack": rack.location}
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, SIGNAL_RACK_INSTALLED, self.async_write_ha_state)
+        )
+
+    @property
+    def is_on(self) -> bool:
+        hass: HomeAssistant | None = self.hass
+        return hass is None or installed(hass, self._rack.location)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"location": self._rack.location}
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await async_store_installed(self.hass, self._rack.location, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await async_store_installed(self.hass, self._rack.location, False)

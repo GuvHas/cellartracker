@@ -1893,10 +1893,14 @@
 
     // A chip per board; tapping one shows (or hides) its details. Only the
     // page changes: nothing is sent.
-    function appendBoardChips(parent, place, boards, uncovered, uncoveredA) {
+    function appendBoardChips(parent, place, boards, uncovered, uncoveredA, notInstalled) {
         if (!Array.isArray(boards)) boards = [];
-        if (boards.length === 0 && !uncovered) return;
+        if (boards.length === 0 && !uncovered && !notInstalled) return;
         const chips = element('div', 'board-chips');
+        if (notInstalled) {
+            // Its Boards installed switch is off: nothing reserved or sent.
+            chips.appendChild(element('span', 'board-uncovered', 'Boards not installed'));
+        }
         let details = null;
         boards.forEach((board) => {
             // The chip's own id: two boards can share a label.
@@ -1965,7 +1969,8 @@
         text.appendChild(element('strong', null, String(rack.location || '')));
         text.appendChild(element('span', 'status-label', summary.label));
         text.appendChild(element('span', 'status-detail', summary.detail));
-        appendBoardChips(text, rack.location, rack.boards, rack.uncovered_rows, rack.uncovered_a);
+        appendBoardChips(text, rack.location, rack.boards, rack.uncovered_rows, rack.uncovered_a,
+            rack.not_installed === true);
         if (Array.isArray(rack.boards) && rack.boards.length) {
             // A dot that says all is well only when every board confirmed.
             const sure = !rack.uncovered_rows

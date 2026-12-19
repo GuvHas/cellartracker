@@ -106,6 +106,7 @@ reach that data.
 | *&lt;rack&gt;* bottles off the rack | `0` | `bottles` | — | `measurement` |
 | *&lt;rack&gt;* lighting | `locate` | — | `enum` | — |
 | *&lt;rack&gt;* manual control (switch) | `off` | — | — | — |
+| *&lt;rack&gt;* boards installed (switch) | `on` | — | — | configuration |
 | *&lt;rack&gt;* brightness (number) | `50` | `%` | — | — |
 | *&lt;rack&gt;* locator brightness (number) | `100` | `%` | — | — |
 | *&lt;rack&gt;* lighting preset (select) | `normal` | — | — | — |
@@ -1053,6 +1054,16 @@ showing reserved in the power budget until that board confirms it. The full prot
 | `boards` | run 0.0.48 firmware | The integration, directly. The paint automation sends nothing to this rack. |
 | `events` | all run older firmware | The paint automation, and only the integration's own numbered sends, which it confirms back (`cellartracker_rack_sent`). Delivery is never confirmed by the boards themselves; the 2 s schedule of 0.0.47 is kept, marked *unconfirmed*. |
 | none | no rack board has ever been seen | Everything as in 0.0.47. |
+| `not_installed` | the rack's **Boards installed** switch is off and no board reports from it | Nobody. Nothing is reserved for the rack and it takes no share of the brightness. |
+
+**A rack whose boards are not installed yet.** The integration cannot tell an unpowered board
+from one that dropped off Wi-Fi with its LEDs lit, so a board Home Assistant knows but cannot reach
+stays reserved at everything it may show, and for a rack of older boards that is the rack's maximum.
+For boards that are simply not there yet, turn off the rack's **Boards installed** switch (on the
+CellarTracker device, under Configuration): the rack then reserves nothing, takes no share of the
+brightness and is sent nothing, and its dashboard card says *Boards not installed*. A board that
+reports from that rack anyway counts as installed, whatever the switch says. Turn the switch back
+on once the boards are in.
 
 **Do not mix firmware on one rack.** With 1A on 0.0.48 and 1B still older, rack 1 is driven by 1A,
 and 1B's seven rows have no owner whose delivery the integration can confirm: they are reserved at
@@ -1096,7 +1107,8 @@ each board and row, the brightest thing it may be showing:
 | A board whose boot or session is not confirmed (after a reboot, a restart of Home Assistant, a lost session) | Its maximum: its rows at full white within its strand limit |
 | A board whose placement or hardware is in doubt (unplaced, reflashed with other rows, reporting what does not match) | Held outside its rack at the largest board's maximum, until a fresh report is vouched for |
 | Rows no board covers (a board not yet seen, the older half of a mixed rack) | Full white |
-| A rack of older boards | What the paint automation confirmed it sent, settled 2 s later; everything while its boards are unavailable |
+| A rack of older boards | What the paint automation confirmed it sent, settled 2 s later; everything while its boards are unavailable (from 0.0.40 firmware within its strand limit) |
+| A rack whose **Boards installed** switch is off | Nothing |
 | A rack under Manual control | Everything its boards may show when the switch went on |
 
 While every board is confirmed the reservation equals the estimate of what the racks draw
