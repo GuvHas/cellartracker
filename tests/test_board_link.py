@@ -403,6 +403,48 @@ def test_a_legacy_rack_is_one_legacy_spec_over_all_its_rows():
     assert external * 1000 == pytest.approx(14 * 74 * 61), "rack 1's rows, no board yet"
 
 
+def legacy_rack_2(*older):
+    """Rack 2 settled as legacy; ``older``: (firmware or None if the board is
+    gone, ...) for each older board the directory knows."""
+    from cellar_tracker.board_topology import LEGACY, BoardStatus, Directory, Known, RackStatus
+
+    known, boards = {}, {}
+    for n, firmware in enumerate(older):
+        key = f"mac:older{n}"
+        known[key] = Known(key, f"older{n}", LEGACY)
+        if firmware is not None:
+            boards[key] = BoardStatus(key, f"older{n}", "legacy", LEGACY, firmware=firmware)
+    return Directory(
+        boards=boards,
+        known=known,
+        racks={
+            "rack 2": RackStatus("rack 2", "legacy", frozenset(), frozenset(), ()),
+            "rack 1": RackStatus("rack 1", "unknown", frozenset(), frozenset(range(14)), ()),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("older", "strand"),
+    [
+        (("0.0.47", "0.0.40"), 750),  # the shipped limit since 0.0.40
+        (("0.0.47", "0.0.39"), 40 * 61),  # one board without a limiter
+        (("0.0.47", None), 40 * 61),  # one board gone: its firmware unknown
+        (("0.0.47", "custom"), 40 * 61),  # a version that cannot be read
+    ],
+)
+def test_older_boards_with_the_strand_limiter_reserve_within_it(older, strand):
+    """Older firmware reports no limit, but every release from 0.0.40 caps
+    each strand at the example YAML's limit (1300 mA for a 74-LED row, 750
+    for a 40-LED one). Which rack an older board drives is unknown, so the
+    cap applies only while every older board the directory knows is present
+    on such a release."""
+    specs, _ = board_specs(legacy_rack_2(*older), RACKS)
+    assert [(s.key, s.strand_ma, s.strand_known) for s in specs] == [
+        ("rack:rack 2", strand, False)
+    ], "the cap bounds the most; the least stays the standing current"
+
+
 def test_mixed_firmware_rack2_older_while_rack1_reports():
     cellar = Cellar(boards=("1a", "1b"))
     add_older(cellar, "r2", "on")  # connected (stage 4B: real availability)

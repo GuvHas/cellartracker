@@ -155,6 +155,8 @@ class BoardStatus:
     din_column: int | None = None
     #: Its trusted limits are in doubt (Known.suspect).
     suspect: bool = False
+    #: An older board's release, as its device reports it (legacy only).
+    firmware: str | None = None
 
 
 @dataclass(frozen=True)
@@ -330,7 +332,7 @@ def _status_seen(
     record = replace(record, name=board.name, capability=capability, device_id=board.device_id)
     if capability == LEGACY:
         record = Known(board.key, board.name, LEGACY, device_id=board.device_id)
-        return BoardStatus(board.key, board.name, "legacy", LEGACY), record
+        return BoardStatus(board.key, board.name, "legacy", LEGACY, firmware=board.firmware), record
     if fresh is not None and _fits(fresh, shapes) and (confirmed or not record.suspect):
         # The freshness tracker vouches for this report: its placement is
         # the board's own now (a relocation commits here, atomically). A
