@@ -18,8 +18,15 @@ plain Store: Home Assistant's async_save swallows write errors, and a lost
 "installed again" would bring a rack back at 0 A after a restart (Gustav,
 2026-12-19). A save that did not take is shown in Repairs
 (rack_boards_not_saved) and retried, 10 s doubling to 5 min, until it lands.
-A file that cannot be read whole marks nothing - every rack installed and
-reserved at its maximum - and says so (rack_boards_lost).
+A copy that is missing or behind is written again at setup, through the
+same retry and Repairs. A store that cannot be read at all marks nothing -
+every rack installed and reserved at its maximum - says so
+(rack_boards_lost), is never written over, and is read again (10 s doubling
+to 5 min, and at every reload) until it can be; choices the person makes
+meanwhile are applied on top of what it holds. A store read whole-but-lost
+(corrupt, damaged) marks nothing too, and is written again only when the
+person makes a choice: a reload never acknowledges a loss (Gustav's
+re-review of PR 61).
 """
 
 from __future__ import annotations
@@ -62,16 +69,25 @@ class _Marks:
     def __init__(self, hass: HomeAssistant) -> None:
         self.store = VerifiedStore(hass, STORAGE_VERSION, STORAGE_KEY, MIRROR_KEY)
         self.absent: frozenset[str] = frozenset()
-        #: What both copies were last read back holding; None when unknown.
+        #: What both copies were last read back holding; None when unknown
+        #: (a copy is missing, behind or may disagree): write both again.
         self.durable: frozenset[str] | None = None
         self.generation = 0
+        #: The store has not been read (yet, or could not be): what it holds
+        #: is unknown, so nothing is written over it until a read succeeds.
+        self.unreadable = True
+        #: Choices the person made while the store was unreadable, applied
+        #: on top of what the read finds (location_key -> installed).
+        self.decisions: dict[str, bool] = {}
         self.lock = asyncio.Lock()
         self.retry_in = SAVE_RETRY
         self.cancel_retry: Callable[[], None] | None = None
+        self.load_retry_in = SAVE_RETRY
+        self.cancel_load: Callable[[], None] | None = None
 
     @property
     def dirty(self) -> bool:
-        return self.absent != self.durable
+        return not self.unreadable and self.absent != self.durable
 
 
 def _marks(hass: HomeAssistant) -> _Marks | None:
@@ -103,6 +119,8 @@ def set_installed(hass: HomeAssistant, location: str, value: bool) -> bool:
     if marks is None:
         marks = hass.data[_DATA] = _Marks(hass)
     key = location_key(location)
+    if marks.unreadable:
+        marks.decisions[key] = value
     now = marks.absent
     new = now - {key} if value else now | {key}
     if new == now:
@@ -113,45 +131,86 @@ def set_installed(hass: HomeAssistant, location: str, value: bool) -> bool:
 
 
 async def async_setup_installed(hass: HomeAssistant) -> Callable[[], None]:
-    """Read the marks once per Home Assistant run (a reload keeps memory)
-    and save any change still waiting; returns what stops the retry."""
+    """Read the marks once per Home Assistant run (a reload keeps memory,
+    and reads again only a store that could not be read), then write back
+    a copy that is missing or behind, or a change still waiting; returns
+    what stops the retries."""
     marks = _marks(hass)
     if marks is None:
         marks = hass.data[_DATA] = _Marks(hass)
+    if marks.unreadable:
         await _load(hass, marks)
     elif marks.dirty:
         await _save(hass, marks)
 
     @callback
     def _stop() -> None:
-        if marks.cancel_retry is not None:
-            marks.cancel_retry()
-            marks.cancel_retry = None
+        for cancel in (marks.cancel_retry, marks.cancel_load):
+            if cancel is not None:
+                cancel()
+        marks.cancel_retry = marks.cancel_load = None
 
     return _stop
 
 
 async def _load(hass: HomeAssistant, marks: _Marks) -> None:
+    """Read the store. Unreadable: keep every rack installed (plus the
+    person's own choices), write nothing, read again later. Lost or damaged:
+    the same, but nothing is written until the person decides again."""
+    if marks.cancel_load is not None:
+        marks.cancel_load()
+        marks.cancel_load = None
     try:
         loaded = await marks.store.load(_parse)
     except Unreadable as err:
         _LOGGER.warning("Could not read which racks have their boards installed: %s", err)
         _issue(hass, ISSUE_LOST, {"reason": "unreadable"})
+        _load_later(hass, marks)
         return
-    marks.generation = loaded.generation
+    marks.unreadable = False
+    marks.load_retry_in = SAVE_RETRY
+    marks.generation = max(marks.generation, loaded.generation)
+    decisions, marks.decisions = marks.decisions, {}
+    before = marks.absent
     if loaded.lost:
         _LOGGER.warning(
             "Which racks have their boards installed was lost (%s): every rack is installed",
             loaded.reason,
         )
         _issue(hass, ISSUE_LOST, {"reason": loaded.reason or "unknown"})
-        return
-    marks.absent = loaded.value or frozenset()
-    marks.durable = None if loaded.restore else marks.absent
+        # Nothing to write back: only a choice the person makes is.
+        marks.durable = frozenset()
+        found: frozenset[str] = frozenset()
+    else:
+        ir.async_delete_issue(hass, DOMAIN, ISSUE_LOST)
+        found = loaded.value or frozenset()
+        marks.durable = None if loaded.restore else found
+    for key, value in decisions.items():
+        found = found - {key} if value else found | {key}
+    marks.absent = found
+    if found != before:
+        async_dispatcher_send(hass, SIGNAL_RACK_INSTALLED)
+    if marks.dirty:
+        await _save(hass, marks)
+
+
+def _load_later(hass: HomeAssistant, marks: _Marks) -> None:
+    async def _retry(_now: Any) -> None:
+        marks.cancel_load = None
+        if marks.unreadable:
+            await _load(hass, marks)
+
+    marks.cancel_load = async_call_later(hass, marks.load_retry_in, _retry)
+    marks.load_retry_in = min(marks.load_retry_in * 2, SAVE_RETRY_MAX)
 
 
 async def _save(hass: HomeAssistant, marks: _Marks) -> bool:
     """Write the marks as they are now; True once both copies read them back."""
+    if marks.unreadable:
+        # Unread history is never written over: the read retry saves the
+        # person's choices once it has recovered what is there.
+        _issue(hass, ISSUE_NOT_SAVED, {"racks": _names(marks.absent)})
+        return False
     async with marks.lock:
         snapshot = marks.absent
         if snapshot == marks.durable:

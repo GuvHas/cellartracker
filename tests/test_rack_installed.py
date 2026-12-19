@@ -106,6 +106,7 @@ def switches():
     entry = ConfigEntry(entry_id="e1", data={})
     entry.runtime_data = coordinator
     added: list = []
+    asyncio.run(rack_installed.async_setup_installed(hass))
     asyncio.run(async_setup_entry(hass, entry, added.extend))
     found = [s for s in added if isinstance(s, RackBoardsInstalledSwitch)]
     for switch in found:
@@ -355,3 +356,140 @@ def test_the_switch_holds_before_and_after_the_boards_are_discovered(order):
     assert "rack:rack 1" not in link.ctrl.board_keys()
     assert "rack:rack 2" in link.ctrl.board_keys(), "rack 2, with no board heard, at its max"
     assert link.estimate()[0] < 14 * 74 * 61 / 1000, "nothing of rack 1's 63 A"
+
+
+# --- recovery (Gustav's re-review of PR 61) ---------------------------------
+
+
+def stored(hass, key=None):
+    return backend(hass).get(key or rack_installed.STORAGE_KEY)
+
+
+def test_a_stale_mirror_is_repaired_at_setup_and_retried_until_it_lands():
+    """P2-1: installed again, the primary took generation 2 and the mirror
+    failed; a restart before the retry read generation 2 but never repaired
+    the mirror, so losing the primary later brought back "not installed"."""
+    hass, (rack1, _) = switches()
+    asyncio.run(rack1.async_turn_off())  # both copies: generation 1
+    hass.storage_write_fails = {rack_installed.MIRROR_KEY}
+    asyncio.run(rack1.async_turn_on())  # primary 2, mirror still 1
+    assert stored(hass)["not_installed"] == []
+    assert stored(hass, rack_installed.MIRROR_KEY)["not_installed"] == ["rack 1"]
+    restart(hass)  # before the retry; the mirror still fails
+    assert absent(hass) == frozenset()
+    assert "rack_boards_not_saved" in issues(hass), "the repair did not take: say so"
+    (timer,) = retries(hass)
+    hass.storage_write_fails = False
+    fire(timer)
+    assert "rack_boards_not_saved" not in issues(hass)
+    assert stored(hass, rack_installed.MIRROR_KEY) == stored(hass)
+    assert stored(hass, rack_installed.MIRROR_KEY)["not_installed"] == []
+    del backend(hass)[rack_installed.STORAGE_KEY]  # the primary is lost
+    restart(hass)
+    assert absent(hass) == frozenset(), "installed: the mirror was repaired"
+
+
+@pytest.mark.parametrize("gone", [rack_installed.STORAGE_KEY, rack_installed.MIRROR_KEY])
+def test_a_missing_copy_is_written_again_at_setup(gone):
+    hass, (rack1, _) = switches()
+    asyncio.run(rack1.async_turn_off())
+    del backend(hass)[gone]
+    restart(hass)
+    assert absent(hass) == frozenset({"rack 1"})
+    assert stored(hass, gone)["not_installed"] == ["rack 1"]
+    assert issues(hass) == set()
+
+
+def gen15(hass):
+    for key in (rack_installed.STORAGE_KEY, rack_installed.MIRROR_KEY):
+        backend(hass)[key] = {"generation": 15, "not_installed": ["rack 1"]}
+
+
+def test_a_reload_after_an_unreadable_store_never_overwrites_it():
+    """P2-2: a read that failed fell back to every rack installed (right),
+    then a reload wrote that as generation 1 over the readable files and
+    cleared the warning, without anyone deciding anything."""
+    from conftest import ViewHass
+
+    hass = ViewHass({})
+    gen15(hass)
+    hass.storage_load_error = OSError("disk")
+    stop = asyncio.run(rack_installed.async_setup_installed(hass))
+    assert absent(hass) == frozenset(), "conservative: every rack installed"
+    assert "rack_boards_lost" in issues(hass)
+    hass.storage_load_error = None
+    stop()
+    asyncio.run(rack_installed.async_setup_installed(hass))  # a reload
+    assert stored(hass)["generation"] == 15, "nothing written"
+    assert stored(hass, rack_installed.MIRROR_KEY)["generation"] == 15
+    assert absent(hass) == frozenset({"rack 1"}), "read again, recovered"
+    assert issues(hass) == set(), "recovered, not acknowledged as lost"
+
+
+def test_an_unreadable_store_is_read_again_until_it_can_be():
+    from conftest import ViewHass
+
+    hass = ViewHass({})
+    gen15(hass)
+    hass.storage_load_error = OSError("disk")
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    waits = []
+    for _ in range(2):
+        (timer,) = retries(hass)
+        waits.append(timer[0])
+        fire(timer)
+    assert waits == [10, 20]
+    assert stored(hass)["generation"] == 15 and "rack_boards_lost" in issues(hass)
+    hass.storage_load_error = None
+    fire(retries(hass)[0])
+    assert absent(hass) == frozenset({"rack 1"})
+    assert stored(hass)["generation"] == 15 and issues(hass) == set()
+    assert retries(hass) == []
+
+
+def test_a_choice_made_while_the_store_is_unreadable_waits_and_then_wins():
+    hass, (rack1, rack2) = switches()
+    gen15(hass)
+    for key in [k for k in hass.data if k.startswith("cellar_tracker_racks_not_installed")]:
+        del hass.data[key]
+    hass.storage_load_error = OSError("disk")
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    asyncio.run(rack2.async_turn_off())
+    asyncio.run(rack1.async_turn_off())
+    asyncio.run(rack1.async_turn_on())  # rack 1: the person says installed
+    assert absent(hass) == frozenset({"rack 2"})
+    assert stored(hass)["generation"] == 15, "unread history is never written over"
+    assert {"rack_boards_lost", "rack_boards_not_saved"} <= issues(hass)
+    hass.storage_load_error = None
+    fire(retries(hass)[0])
+    assert absent(hass) == frozenset({"rack 2"}), "the choices made meanwhile win"
+    assert stored(hass)["generation"] == 16
+    assert stored(hass)["not_installed"] == ["rack 2"]
+    assert stored(hass, rack_installed.MIRROR_KEY) == stored(hass)
+    assert issues(hass) == set()
+
+
+def test_a_damaged_store_is_not_written_over_or_acknowledged_by_a_reload():
+    from conftest import ViewHass
+
+    hass = ViewHass({})
+    damaged = {"generation": 4, "not_installed": "rack 1"}
+    for key in (rack_installed.STORAGE_KEY, rack_installed.MIRROR_KEY):
+        backend(hass)[key] = dict(damaged)
+    stop = asyncio.run(rack_installed.async_setup_installed(hass))
+    stop()
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    assert stored(hass) == damaged and stored(hass, rack_installed.MIRROR_KEY) == damaged
+    assert "rack_boards_lost" in issues(hass), "only a choice the person saves clears it"
+
+
+def test_nothing_is_written_before_the_store_has_been_read():
+    from conftest import ViewHass
+
+    hass = ViewHass({})
+    gen15(hass)
+    asyncio.run(rack_installed.async_store_installed(hass, "Rack 2", False))
+    assert stored(hass)["generation"] == 15
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    assert absent(hass) == frozenset({"rack 1", "rack 2"})
+    assert stored(hass)["generation"] == 16

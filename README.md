@@ -1065,7 +1065,8 @@ brightness and is sent nothing, and its dashboard card says *Boards not installe
 reports from that rack anyway counts as installed, whatever the switch says. Turn the switch back
 on once the boards are in. The choice is saved twice (`.storage/cellar_tracker.rack_boards`
 and its `_mirror`) and read back; a save that does not take is retried and raised in Repairs, and a
-file that cannot be read counts every rack as installed again.
+file that cannot be read counts every rack as installed, is left untouched and is read again until it
+can be.
 
 **Do not mix firmware on one rack.** With 1A on 0.0.48 and 1B still older, rack 1 is driven by 1A,
 and 1B's seven rows have no owner whose delivery the integration can confirm: they are reserved at

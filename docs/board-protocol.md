@@ -925,9 +925,15 @@ tests connect, so in Home Assistant no boot is established yet.
   (`cellar_tracker.rack_boards` + `_mirror`, generation-numbered, each
   copy read back). A save that does not read back is retried (10 s
   doubling to 300 s) and raises Repairs `rack_boards_not_saved` until it
-  lands; a lost, damaged or unreadable file marks nothing (every rack
-  installed, so held at its maximum) and raises `rack_boards_lost` until a
-  choice is saved. Memory follows the switch at once either way.
+  lands. A copy that is missing or behind is written again at setup the
+  same way. A file that cannot be read at all marks nothing (every rack
+  installed, so held at its maximum), raises `rack_boards_lost`, is never
+  written over, and is read again (10 s doubling to 300 s, and at every
+  reload); once read, its own generation and marks come back, with any
+  choice the person made meanwhile on top, and the issue clears. A lost or
+  damaged file marks nothing too and keeps `rack_boards_lost` until the
+  person makes a choice that is saved: a reload alone writes nothing.
+  Memory follows the switch at once either way.
   The switch holds on both paths: with no rack board known (the 0.0.47
   path) `rack_driver` answers `not_installed` and the rack takes no share
   and gets no paint event; the link drives as soon as it names a driver
