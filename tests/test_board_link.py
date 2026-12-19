@@ -413,7 +413,7 @@ def legacy_rack_2(*older):
         key = f"mac:older{n}"
         known[key] = Known(key, f"older{n}", LEGACY)
         if firmware is not None:
-            boards[key] = BoardStatus(key, f"older{n}", "legacy", LEGACY, firmware=firmware)
+            boards[key] = BoardStatus(key, f"older{n}", "legacy", LEGACY)
     return Directory(
         boards=boards,
         known=known,
@@ -425,24 +425,17 @@ def legacy_rack_2(*older):
 
 
 @pytest.mark.parametrize(
-    ("older", "strand"),
-    [
-        (("0.0.47", "0.0.40"), 750),  # the shipped limit since 0.0.40
-        (("0.0.47", "0.0.39"), 40 * 61),  # one board without a limiter
-        (("0.0.47", None), 40 * 61),  # one board gone: its firmware unknown
-        (("0.0.47", "custom"), 40 * 61),  # a version that cannot be read
-    ],
+    "older", [("0.0.47", "0.0.40"), ("0.0.47", "0.0.39"), ("0.0.47", None)]
 )
-def test_older_boards_with_the_strand_limiter_reserve_within_it(older, strand):
-    """Older firmware reports no limit, but every release from 0.0.40 caps
-    each strand at the example YAML's limit (1300 mA for a 74-LED row, 750
-    for a 40-LED one). Which rack an older board drives is unknown, so the
-    cap applies only while every older board the directory knows is present
-    on such a release."""
+def test_older_boards_are_reserved_at_full_white_whatever_their_release(older):
+    """Older firmware reports no limit, and strand_max_current_ma is a
+    substitution anyone can change without changing the release: nothing but
+    a report proves a limit, so a legacy rack stays at full white (Gustav's
+    review of PR 60, P1; the 0.0.48 rule)."""
     specs, _ = board_specs(legacy_rack_2(*older), RACKS)
     assert [(s.key, s.strand_ma, s.strand_known) for s in specs] == [
-        ("rack:rack 2", strand, False)
-    ], "the cap bounds the most; the least stays the standing current"
+        ("rack:rack 2", 40 * 61, False)
+    ]
 
 
 def test_mixed_firmware_rack2_older_while_rack1_reports():

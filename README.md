@@ -1107,7 +1107,7 @@ each board and row, the brightest thing it may be showing:
 | A board whose boot or session is not confirmed (after a reboot, a restart of Home Assistant, a lost session) | Its maximum: its rows at full white within its strand limit |
 | A board whose placement or hardware is in doubt (unplaced, reflashed with other rows, reporting what does not match) | Held outside its rack at the largest board's maximum, until a fresh report is vouched for |
 | Rows no board covers (a board not yet seen, the older half of a mixed rack) | Full white |
-| A rack of older boards | What the paint automation confirmed it sent, settled 2 s later; everything while its boards are unavailable (from 0.0.40 firmware within its strand limit) |
+| A rack of older boards | What the paint automation confirmed it sent, settled 2 s later; everything while its boards are unavailable |
 | A rack whose **Boards installed** switch is off | Nothing |
 | A rack under Manual control | Everything its boards may show when the switch went on |
 

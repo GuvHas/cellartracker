@@ -918,10 +918,9 @@ tests connect, so in Home Assistant no boot is established yet.
   (`rack_installed`) has neither a legacy spec (2) nor uncovered rows (3),
   and is not driven (`driver` `not_installed`), unless a reporting board
   places itself on it: such a board is there, so the rack counts as
-  installed. A legacy spec (2) is costed at the shipped strand limit (1300
-  mA for a 74-LED row, 750 for 40) instead of full white while every older
-  board the directory knows is present on 0.0.40 or later, which caps every
-  strand in firmware.
+  installed. A legacy spec stays at full white whatever the boards'
+  release: `strand_max_current_ma` is a substitution, so only a report
+  proves a limit.
 * **Reconfiguring** keeps everything of a board whose spec is unchanged. A
   changed spec starts the board unknown (maximum), keeping its boot and
   session. A board no longer listed (forgotten, or its rack gone) is dropped
