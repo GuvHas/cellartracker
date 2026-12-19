@@ -110,6 +110,7 @@ def test_each_rack_says_what_it_is_showing():
         "boards": [],
         "uncovered_rows": "",
         "uncovered_a": 0.0,
+        "not_installed": False,
     }
 
 
