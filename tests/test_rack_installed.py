@@ -572,3 +572,53 @@ def test_a_reload_during_a_recovery_read_never_undoes_a_choice(meanwhile):
     assert issues(hass) == set()
     restart(hass)
     assert absent(hass) == frozenset(final)
+
+
+@pytest.mark.parametrize("step", ["read", "write"])
+def test_an_unload_during_a_retry_schedules_no_more_retries(step):
+    """Codex on 3ba9699: a retry already running when the entry unloads
+    used to schedule the next one when it failed, so reads, writes and
+    Repairs went on after removal. The next setup takes over."""
+    hass, (rack1, _) = switches()
+    gen15(hass)
+    marks = hass.data["cellar_tracker_racks_not_installed"]
+    if step == "read":
+        for key in [k for k in hass.data if k.startswith("cellar_tracker_racks_not_installed")]:
+            del hass.data[key]
+        hass.storage_load_error = OSError("disk")
+        stop = asyncio.run(rack_installed.async_setup_installed(hass))
+        marks = hass.data["cellar_tracker_racks_not_installed"]
+        held = marks.store._stores[0]
+    else:
+        stop = asyncio.run(rack_installed.async_setup_installed(hass))
+        hass.storage_write_fails = True
+        asyncio.run(rack1.async_turn_off())
+        held = marks.store._readers[0]
+    (timer,) = retries(hass)
+    real = held.async_load
+
+    async def run():
+        gate = asyncio.Event()
+        paused = asyncio.Event()
+
+        async def gated():
+            paused.set()
+            await gate.wait()
+            return await real()
+
+        held.async_load = gated
+        timer[2] = True
+        retry = asyncio.ensure_future(timer[1](None))
+        await paused.wait()
+        stop()  # the entry unloads while the retry waits on storage
+        gate.set()
+        await retry
+
+    asyncio.run(run())
+    held.async_load = real
+    assert retries(hass) == [], "nothing scheduled after the unload"
+    hass.storage_load_error = None
+    hass.storage_write_fails = False
+    asyncio.run(rack_installed.async_setup_installed(hass))  # set up again
+    assert absent(hass) == frozenset({"rack 1"})
+    assert issues(hass) == set()

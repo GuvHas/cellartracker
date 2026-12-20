@@ -84,6 +84,9 @@ class _Marks:
         self.cancel_retry: Callable[[], None] | None = None
         self.load_retry_in = SAVE_RETRY
         self.cancel_load: Callable[[], None] | None = None
+        #: An entry is set up: retries may be scheduled. Cleared on unload,
+        #: so a retry already running then schedules no next one.
+        self.running = False
 
     @property
     def dirty(self) -> bool:
@@ -138,6 +141,7 @@ async def async_setup_installed(hass: HomeAssistant) -> Callable[[], None]:
     marks = _marks(hass)
     if marks is None:
         marks = hass.data[_DATA] = _Marks(hass)
+    marks.running = True
     if marks.unreadable:
         await _load(hass, marks)
     elif marks.dirty:
@@ -145,6 +149,7 @@ async def async_setup_installed(hass: HomeAssistant) -> Callable[[], None]:
 
     @callback
     def _stop() -> None:
+        marks.running = False
         for cancel in (marks.cancel_retry, marks.cancel_load):
             if cancel is not None:
                 cancel()
@@ -209,6 +214,9 @@ async def _load(hass: HomeAssistant, marks: _Marks) -> None:
 
 
 def _load_later(hass: HomeAssistant, marks: _Marks) -> None:
+    if not marks.running:
+        return  # unloaded: the next setup reads again
+
     async def _retry(_now: Any) -> None:
         marks.cancel_load = None
         if marks.unreadable:
@@ -258,8 +266,8 @@ async def _after_save(hass: HomeAssistant, marks: _Marks) -> bool:
 
 
 def _retry_later(hass: HomeAssistant, marks: _Marks) -> None:
-    if marks.cancel_retry is not None:
-        return
+    if marks.cancel_retry is not None or not marks.running:
+        return  # one at a time; unloaded: the next setup saves
 
     async def _retry(_now: Any) -> None:
         marks.cancel_retry = None
