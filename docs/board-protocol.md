@@ -918,10 +918,30 @@ tests connect, so in Home Assistant no boot is established yet.
   (`rack_installed`) has neither a legacy spec (2) nor uncovered rows (3),
   and is not driven (`driver` `not_installed`), unless a reporting board
   places itself on it: such a board is there, so the rack counts as
-  installed. A legacy spec (2) is costed at the shipped strand limit (1300
-  mA for a 74-LED row, 750 for 40) instead of full white while every older
-  board the directory knows is present on 0.0.40 or later, which caps every
-  strand in firmware.
+  installed. A legacy spec stays at full white whatever the boards'
+  release: `strand_max_current_ma` is a substitution, so only a report
+  proves a limit.
+  The switches are saved through VerifiedStore
+  (`cellar_tracker.rack_boards` + `_mirror`, generation-numbered, each
+  copy read back). A save that does not read back is retried (10 s
+  doubling to 300 s) and raises Repairs `rack_boards_not_saved` until it
+  lands. A copy that is missing or behind is written again at setup the
+  same way. A file that cannot be read at all marks nothing (every rack
+  installed, so held at its maximum), raises `rack_boards_lost`, is never
+  written over, and is read again (10 s doubling to 300 s, and at every
+  reload); once read, its own generation and marks come back, with any
+  choice the person made meanwhile on top, and the issue clears. A lost or
+  damaged file marks nothing too and keeps `rack_boards_lost` until the
+  person makes a choice that is saved: a reload alone writes nothing.
+  Reads that recover the store and every write share one lock, and a
+  read is done only while the store is still unread: a read retry and a
+  reload that overlap recover once, so a late read can never put an older
+  store back over a newer choice.
+  Memory follows the switch at once either way.
+  The switch holds on both paths: with no rack board known (the 0.0.47
+  path) `rack_driver` answers `not_installed` and the rack takes no share
+  and gets no paint event; the link drives as soon as it names a driver
+  for any configured rack, whatever the LED racks option lists first.
 * **Reconfiguring** keeps everything of a board whose spec is unchanged. A
   changed spec starts the board unknown (maximum), keeping its boot and
   session. A board no longer listed (forgotten, or its rack gone) is dropped

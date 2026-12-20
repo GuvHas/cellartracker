@@ -72,7 +72,6 @@ from .const import (
     SIGNAL_BOARD_HEALTH,
     SIGNAL_BOARD_LINK,
 )
-from .firmware import version_key
 from .paint_blueprint import LEARN_MORE_URL, PaintBlueprintCheck
 from .power import IDLE_MA_PER_LED, MA_PER_FULL_CHANNEL, row_leds
 from .rack_installed import SIGNAL_RACK_INSTALLED, absent
@@ -163,36 +162,6 @@ def board_specs(result: Directory, racks: list[Rack]) -> tuple[list[BoardSpec], 
     return found.specs, found.external_a
 
 
-#: The strand limit every release from 0.0.40 ships in its example YAML
-#: (``strand_max_current_ma``), by LEDs per row: rack 1's 74, rack 2's 40.
-SHIPPED_STRAND_MA = {74: 1300, 40: 750}
-#: The first release whose firmware caps each strand (ESPHome's
-#: power-estimation limit on every row light).
-STRAND_LIMIT_SINCE = (0, 0, 40)
-
-
-def older_strand_ma(result: Directory, rack: Rack) -> float:
-    """The most a strand of a legacy rack may draw.
-
-    Older firmware reports no limit, but every release from 0.0.40 caps each
-    strand at its example YAML's limit. Which rack an older board drives is
-    not known, so the cap holds only while every older board the directory
-    knows is present on such a release; otherwise full white.
-    """
-    full = full_white_row_ma(rack.cols)
-    shipped = SHIPPED_STRAND_MA.get(row_leds(rack))
-    older = [key for key, record in result.known.items() if record.capability == LEGACY]
-    if shipped is None or not older:
-        return full
-    for key in older:
-        status = result.boards.get(key)
-        firmware = status.firmware if status is not None else None
-        have = version_key(firmware) if firmware else None
-        if have is None or have[:3] < STRAND_LIMIT_SINCE:
-            return full
-    return min(full, float(shipped))
-
-
 def board_accounting(
     result: Directory, racks: list[Rack], absent: frozenset[str] = frozenset()
 ) -> Accounting:
@@ -259,7 +228,7 @@ def board_accounting(
                     rack,
                     0,
                     rack.rows,
-                    older_strand_ma(result, rack),
+                    full_white_row_ma(rack.cols),
                     legacy=True,
                     strand_known=False,
                 )

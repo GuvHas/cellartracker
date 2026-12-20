@@ -1063,7 +1063,10 @@ For boards that are simply not there yet, turn off the rack's **Boards installed
 CellarTracker device, under Configuration): the rack then reserves nothing, takes no share of the
 brightness and is sent nothing, and its dashboard card says *Boards not installed*. A board that
 reports from that rack anyway counts as installed, whatever the switch says. Turn the switch back
-on once the boards are in.
+on once the boards are in. The choice is saved twice (`.storage/cellar_tracker.rack_boards`
+and its `_mirror`) and read back; a save that does not take is retried and raised in Repairs, and a
+file that cannot be read counts every rack as installed, is left untouched and is read again until it
+can be.
 
 **Do not mix firmware on one rack.** With 1A on 0.0.48 and 1B still older, rack 1 is driven by 1A,
 and 1B's seven rows have no owner whose delivery the integration can confirm: they are reserved at
@@ -1107,7 +1110,7 @@ each board and row, the brightest thing it may be showing:
 | A board whose boot or session is not confirmed (after a reboot, a restart of Home Assistant, a lost session) | Its maximum: its rows at full white within its strand limit |
 | A board whose placement or hardware is in doubt (unplaced, reflashed with other rows, reporting what does not match) | Held outside its rack at the largest board's maximum, until a fresh report is vouched for |
 | Rows no board covers (a board not yet seen, the older half of a mixed rack) | Full white |
-| A rack of older boards | What the paint automation confirmed it sent, settled 2 s later; everything while its boards are unavailable (from 0.0.40 firmware within its strand limit) |
+| A rack of older boards | What the paint automation confirmed it sent, settled 2 s later; everything while its boards are unavailable |
 | A rack whose **Boards installed** switch is off | Nothing |
 | A rack under Manual control | Everything its boards may show when the switch went on |
 
