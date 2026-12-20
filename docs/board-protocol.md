@@ -933,6 +933,10 @@ tests connect, so in Home Assistant no boot is established yet.
   choice the person made meanwhile on top, and the issue clears. A lost or
   damaged file marks nothing too and keeps `rack_boards_lost` until the
   person makes a choice that is saved: a reload alone writes nothing.
+  Reads that recover the store and every write share one lock, and a
+  read is done only while the store is still unread: a read retry and a
+  reload that overlap recover once, so a late read can never put an older
+  store back over a newer choice.
   Memory follows the switch at once either way.
   The switch holds on both paths: with no rack board known (the 0.0.47
   path) `rack_driver` answers `not_installed` and the rack takes no share

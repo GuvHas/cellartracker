@@ -156,45 +156,56 @@ async def async_setup_installed(hass: HomeAssistant) -> Callable[[], None]:
 async def _load(hass: HomeAssistant, marks: _Marks) -> None:
     """Read the store. Unreadable: keep every rack installed (plus the
     person's own choices), write nothing, read again later. Lost or damaged:
-    the same, but nothing is written until the person decides again."""
-    if marks.cancel_load is not None:
-        marks.cancel_load()
-        marks.cancel_load = None
-    try:
-        loaded = await marks.store.load(_parse)
-    except Unreadable as err:
-        _LOGGER.warning("Could not read which racks have their boards installed: %s", err)
-        _issue(hass, ISSUE_LOST, {"reason": "unreadable"})
-        _load_later(hass, marks)
-        return
-    marks.unreadable = False
-    marks.load_retry_in = SAVE_RETRY
-    marks.generation = max(marks.generation, loaded.generation)
-    decisions, marks.decisions = marks.decisions, {}
-    before = marks.absent
-    if loaded.lost:
-        _LOGGER.warning(
-            "Which racks have their boards installed was lost (%s): every rack is installed",
-            loaded.reason,
-        )
-        _issue(hass, ISSUE_LOST, {"reason": loaded.reason or "unknown"})
-        # Nothing to write back: only a choice the person makes is.
-        marks.durable = frozenset()
-        found: frozenset[str] = frozenset()
-    else:
-        ir.async_delete_issue(hass, DOMAIN, ISSUE_LOST)
-        found = loaded.value or frozenset()
-        marks.durable = None if loaded.restore else found
-    for key, value in decisions.items():
-        found = found - {key} if value else found | {key}
-    marks.absent = found
-    if found != before:
-        async_dispatcher_send(hass, SIGNAL_RACK_INSTALLED)
-    if marks.dirty:
-        await _save(hass, marks)
-    else:
-        # Every choice made while unread is already what the store holds.
-        ir.async_delete_issue(hass, DOMAIN, ISSUE_NOT_SAVED)
+    the same, but nothing is written until the person decides again.
+
+    Under the same lock as every write, and only while still unread: a read
+    retry and a reload that overlap recover once, and a recovery that
+    finishes late can never apply an older store over a newer choice
+    (Gustav's re-review of 2516902)."""
+    async with marks.lock:
+        if not marks.unreadable:
+            return  # recovered meanwhile: what is in memory is newer
+        if marks.cancel_load is not None:
+            marks.cancel_load()
+            marks.cancel_load = None
+        try:
+            loaded = await marks.store.load(_parse)
+        except Unreadable as err:
+            _LOGGER.warning("Could not read which racks have their boards installed: %s", err)
+            _issue(hass, ISSUE_LOST, {"reason": "unreadable"})
+            _load_later(hass, marks)
+            return
+        marks.unreadable = False
+        marks.load_retry_in = SAVE_RETRY
+        marks.generation = max(marks.generation, loaded.generation)
+        # Taken after the read: a choice made while it ran is applied too.
+        decisions, marks.decisions = marks.decisions, {}
+        before = marks.absent
+        if loaded.lost:
+            _LOGGER.warning(
+                "Which racks have their boards installed was lost (%s): every rack is installed",
+                loaded.reason,
+            )
+            _issue(hass, ISSUE_LOST, {"reason": loaded.reason or "unknown"})
+            # Nothing to write back: only a choice the person makes is.
+            marks.durable = frozenset()
+            found: frozenset[str] = frozenset()
+        else:
+            ir.async_delete_issue(hass, DOMAIN, ISSUE_LOST)
+            found = loaded.value or frozenset()
+            marks.durable = None if loaded.restore else found
+        for key, value in decisions.items():
+            found = found - {key} if value else found | {key}
+        marks.absent = found
+        if found != before:
+            async_dispatcher_send(hass, SIGNAL_RACK_INSTALLED)
+        if not marks.dirty:
+            # Every choice made while unread is already what the store holds.
+            ir.async_delete_issue(hass, DOMAIN, ISSUE_NOT_SAVED)
+            return
+        saved = await _write(hass, marks)
+    if saved:
+        await _after_save(hass, marks)
 
 
 def _load_later(hass: HomeAssistant, marks: _Marks) -> None:
@@ -215,18 +226,30 @@ async def _save(hass: HomeAssistant, marks: _Marks) -> bool:
         _issue(hass, ISSUE_NOT_SAVED, {"racks": _names(marks.absent)})
         return False
     async with marks.lock:
-        snapshot = marks.absent
-        if snapshot == marks.durable:
-            return True
-        marks.generation += 1  # never reused, even if this write fails
-        marks.durable = None  # the copies may disagree from here
-        payload = {"generation": marks.generation, "not_installed": sorted(snapshot)}
-        if not await marks.store.save(payload):
-            _issue(hass, ISSUE_NOT_SAVED, {"racks": _names(snapshot)})
-            _retry_later(hass, marks)
-            return False
-        marks.durable = snapshot
-        marks.retry_in = SAVE_RETRY
+        saved = await _write(hass, marks)
+    if not saved:
+        return False
+    return await _after_save(hass, marks)
+
+
+async def _write(hass: HomeAssistant, marks: _Marks) -> bool:
+    """One write of the marks as they are now. Hold marks.lock."""
+    snapshot = marks.absent
+    if snapshot == marks.durable:
+        return True
+    marks.generation += 1  # never reused, even if this write fails
+    marks.durable = None  # the copies may disagree from here
+    payload = {"generation": marks.generation, "not_installed": sorted(snapshot)}
+    if not await marks.store.save(payload):
+        _issue(hass, ISSUE_NOT_SAVED, {"racks": _names(snapshot)})
+        _retry_later(hass, marks)
+        return False
+    marks.durable = snapshot
+    marks.retry_in = SAVE_RETRY
+    return True
+
+
+async def _after_save(hass: HomeAssistant, marks: _Marks) -> bool:
     for issue_id in (ISSUE_NOT_SAVED, ISSUE_LOST):
         ir.async_delete_issue(hass, DOMAIN, issue_id)
     if marks.dirty:  # changed again while this write ran

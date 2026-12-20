@@ -512,3 +512,63 @@ def test_a_choice_the_recovered_store_already_holds_clears_the_unsaved_warning()
     assert absent(hass) == frozenset({"rack 1"})
     assert stored(hass)["generation"] == 15, "already durable: nothing written"
     assert issues(hass) == set() and retries(hass) == []
+
+
+@pytest.mark.parametrize("meanwhile", ["reload", "reload_and_choice"])
+def test_a_reload_during_a_recovery_read_never_undoes_a_choice(meanwhile):
+    """Gustav's re-review of 2516902: the read retry recovers while a reload
+    reads too; the first applies the person's choice, the second, finishing
+    later with the same old generation, brought back the stored value
+    without it (rack 1 not installed, 0 A). Recovery is now serialized with
+    writes and rechecked under the lock."""
+    hass, (rack1, _) = switches()
+    gen15(hass)
+    for key in [k for k in hass.data if k.startswith("cellar_tracker_racks_not_installed")]:
+        del hass.data[key]
+    hass.storage_load_error = OSError("disk")
+    asyncio.run(rack_installed.async_setup_installed(hass))
+    asyncio.run(rack1.async_turn_off())
+    asyncio.run(rack1.async_turn_on())  # the person: rack 1 IS installed
+    assert absent(hass) == frozenset()
+    hass.storage_load_error = None
+    (timer,) = retries(hass)
+    marks = hass.data["cellar_tracker_racks_not_installed"]
+    mirror = marks.store._stores[1]
+    read = mirror.async_load
+
+    async def run():
+        gate = asyncio.Event()
+        paused = asyncio.Event()
+        calls = 0
+
+        async def gated():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                paused.set()
+                await gate.wait()
+            return await read()
+
+        mirror.async_load = gated
+        timer[2] = True
+        recovery = asyncio.ensure_future(timer[1](None))
+        await paused.wait()  # the retry's mirror read is held
+        reload = asyncio.ensure_future(rack_installed.async_setup_installed(hass))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        if meanwhile == "reload_and_choice":
+            # Decided while the read is held: applied on top of what it finds.
+            await rack1.async_turn_off()
+        gate.set()
+        await asyncio.gather(recovery, reload)
+
+    asyncio.run(run())
+    final = [] if meanwhile == "reload" else ["rack 1"]
+    assert absent(hass) == frozenset(final), "the person's last choice stands"
+    # Off again is what the store already held: nothing new to write.
+    generation = 16 if meanwhile == "reload" else 15
+    assert stored(hass) == {"generation": generation, "not_installed": final}
+    assert stored(hass, rack_installed.MIRROR_KEY) == stored(hass)
+    assert issues(hass) == set()
+    restart(hass)
+    assert absent(hass) == frozenset(final)
